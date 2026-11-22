@@ -14,7 +14,6 @@ dependencies = [
     "httpx>=0.27.0",
     "aiosqlite>=0.20.0",
     "numpy>=1.26.0",
-    "pandas>=2.2.0",
     "eth-account>=0.11.0",
 ]
 
@@ -35,6 +34,7 @@ include = ["src*"]
 
 [tool.pytest.ini_options]
 addopts = "-p no:pytest_ethereum"
+asyncio_mode = "auto"
 testpaths = ["tests"]
 pythonpath = ["."]
 markers = [

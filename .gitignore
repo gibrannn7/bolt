@@ -9,6 +9,10 @@
 *.db-shm
 *.sqlite
 *.sqlite3
+data/*.db
+data/*.db-wal
+data/*.db-shm
+!data/.gitkeep
 
 # Python Bytecode & Virtual Environments
 __pycache__/
@@ -27,5 +31,8 @@ dist/
 # Generated Audit Reports & Logs
 reports/*.csv
 reports/*.xlsx
-logs/
+!reports/.gitkeep
+logs/*.log
+logs/*.log.*
+!logs/.gitkeep
 *.log

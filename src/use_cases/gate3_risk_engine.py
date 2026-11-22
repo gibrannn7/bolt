@@ -1,17 +1,30 @@
 import logging
+import math
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
-from typing import Optional
+from typing import Any, Callable, Coroutine, Optional, Sequence
 
 from src.domain.dtos import (
     AIVerificationResultDTO,
     ApprovedOrderDTO,
     CircuitBreakerStateDTO,
     MarketAnomalyDTO,
+    RiskStateDTO,
+    TradeRecordDTO,
 )
 from src.domain.enums import SignalDirection, VenueType
-from src.domain.interfaces import AccountLedgerRepositoryProtocol, TradeRepositoryProtocol
+from src.domain.interfaces import (
+    AccountLedgerRepositoryProtocol,
+    RiskStateRepositoryProtocol,
+    TradeRepositoryProtocol,
+)
+from src.domain.precision import (
+    hyperliquid_size_quantum,
+    infer_sz_decimals_from_step,
+    round_hyperliquid_price,
+    round_polymarket_price,
+)
 from src.use_cases.gate2_ai_verifier import Gate2AIVerifier
 
 logger = logging.getLogger(__name__)
@@ -19,16 +32,17 @@ logger = logging.getLogger(__name__)
 
 class Gate3RiskEngine:
     """
-    Gate 3 Pure Python Mathematical Risk Engine & Automated Circuit Breaker.
+    Gate 3 Pure Python Mathematical Risk Engine & Persistent Automated Circuit Breaker.
     Strictly implements Section 6.4 of @docs/blueprint.md plus exchange minimum
-    order notional guardrails:
-    - Hyperliquid: 2% equity risk at 1.8x ATR-14 stop distance, 1:3 R:R TP, 2.0x max leverage cap,
-      $10.00 minimum notional floor (scales up only if risk at SL <= 3.0% of equity and margin suffices),
-      and +1.5x stop-distance trailing stop to breakeven.
-    - Polymarket: Symmetric BUY_YES / BUY_NO Quarter-Kelly sizing (min 0.12 edge, 5% max bankroll cap,
-      minimum 5 shares and $1.00 notional floor).
-    - Circuit Breaker: 3 consecutive closed losses OR <= -5.0% rolling 24h drawdown locks trading for 24h
-      and cancels open entry orders.
+    order notional & precision guardrails:
+    - Hyperliquid: 2% equity risk at 1.8x ATR-14 stop distance, 1:2 R:R TP (3.6x ATR-14),
+      2.0x max leverage cap, $10.00 minimum notional floor (scales up only if risk at SL <= 3.0%
+      of equity and margin suffices), exact szDecimals lot-size and 5-sig-fig / (6 - szDecimals)
+      price rounding, and +1.25x stop-distance trailing stop to breakeven.
+    - Polymarket: Symmetric BUY_YES / BUY_NO Quarter-Kelly sizing (min 0.12 edge, strict 5% max bankroll cap,
+      minimum 5 shares and $1.00 notional floor, dynamic `minimum_tick_size` rounding).
+    - Circuit Breaker: Persistent SQLite `risk_state` with deadlock-free 3 consecutive closed losses
+      OR <= -5.0% rolling 24h realized + unrealized drawdown against daily UTC equity anchor.
     """
 
     RISK_PER_TRADE_PCT: Decimal = Decimal("0.02")
@@ -36,8 +50,11 @@ class Gate3RiskEngine:
     MAX_MARGIN_ALLOCATION_PER_TRADE_PCT: Decimal = Decimal("0.35")
     MAX_CONCURRENT_OPEN_POSITIONS: int = 3
     ATR_STOP_MULTIPLIER: Decimal = Decimal("1.8")
-    TP_R_MULTIPLIER: Decimal = Decimal("3.0")
-    TRAILING_BE_MULTIPLIER: Decimal = Decimal("1.5")
+    TP_SL_RATIO: Decimal = Decimal("2.0")
+    TP_R_MULTIPLIER: Decimal = Decimal("2.0")
+    TRAILING_BE_MULTIPLIER: Decimal = Decimal("1.25")
+    TRAILING_BE_SLIPPAGE_BUFFER: Decimal = Decimal("0.0004")
+    BREAKEVEN_SCRATCH_TOLERANCE_PCT: Decimal = Decimal("0.002")
     MAX_LEVERAGE_MULTIPLIER: Decimal = Decimal("2.0")
 
     MIN_POLYMARKET_EDGE: float = 0.12
@@ -53,33 +70,152 @@ class Gate3RiskEngine:
         self,
         trade_repo: Optional[TradeRepositoryProtocol] = None,
         ledger_repo: Optional[AccountLedgerRepositoryProtocol] = None,
+        risk_state_repo: Optional[RiskStateRepositoryProtocol] = None,
         starting_daily_equity_usd: Decimal = Decimal("100.00"),
         hl_min_order_usd: Decimal = Decimal("10.00"),
         polymarket_min_shares: Decimal = Decimal("5.0"),
         max_margin_allocation_per_trade_pct: Decimal = Decimal("0.35"),
         max_concurrent_open_positions: int = 3,
+        hyperliquid_allocation_pct: Decimal = Decimal("0.70"),
+        polymarket_allocation_pct: Decimal = Decimal("0.30"),
+        tp_sl_ratio: Optional[Decimal] = None,
+        trailing_be_multiplier: Optional[Decimal] = None,
+        on_emergency_halt: Optional[
+            Callable[[datetime, str], Coroutine[Any, Any, int]]
+        ] = None,
     ) -> None:
         self._trade_repo = trade_repo
         self._ledger_repo = ledger_repo
+        self._risk_state_repo = risk_state_repo
         self._starting_daily_equity_usd = starting_daily_equity_usd
         self._hl_min_order_usd = hl_min_order_usd
         self._polymarket_min_shares = polymarket_min_shares
         self._max_margin_allocation_per_trade_pct = max_margin_allocation_per_trade_pct
         self._max_concurrent_open_positions = max_concurrent_open_positions
-        self._circuit_breaker_until_utc: Optional[datetime] = None
-        self._circuit_breaker_reason: str = ""
+        self._hyperliquid_allocation_pct = hyperliquid_allocation_pct
+        self._polymarket_allocation_pct = polymarket_allocation_pct
+        self._tp_sl_ratio = (
+            tp_sl_ratio if tp_sl_ratio is not None else self.TP_SL_RATIO
+        )
+        self._trailing_be_multiplier = (
+            trailing_be_multiplier
+            if trailing_be_multiplier is not None
+            else self.TRAILING_BE_MULTIPLIER
+        )
+        self._on_emergency_halt = on_emergency_halt
 
-    def trigger_manual_halt(
+        # Fallback in-memory state when no risk_state_repo is injected (e.g. pure unit tests)
+        self._memory_state: RiskStateDTO = RiskStateDTO(
+            circuit_breaker_until_utc=None,
+            circuit_breaker_reason="",
+            last_loss_streak_closed_at_utc=None,
+            daily_equity_anchor_usd=starting_daily_equity_usd,
+            daily_equity_anchor_date_utc="",
+            updated_at_utc=datetime.now(timezone.utc),
+        )
+
+    def set_emergency_halt_handler(
+        self,
+        handler: Optional[Callable[[datetime, str], Coroutine[Any, Any, int]]],
+    ) -> None:
+        self._on_emergency_halt = handler
+
+    def get_venue_allocation_pct(self, venue: VenueType) -> Decimal:
+        if venue == VenueType.HYPERLIQUID:
+            return self._hyperliquid_allocation_pct
+        return self._polymarket_allocation_pct
+
+    @classmethod
+    def compute_venue_locked_margin_usd(
+        cls,
+        venue: VenueType,
+        open_trades: Sequence[TradeRecordDTO],
+    ) -> Decimal:
+        total = Decimal("0.000000")
+        for trade in open_trades:
+            if trade.venue != venue:
+                continue
+            if trade.margin_locked_usd > Decimal("0"):
+                total += trade.margin_locked_usd
+            elif venue == VenueType.HYPERLIQUID:
+                total += trade.position_size_usd / cls.MAX_LEVERAGE_MULTIPLIER
+            else:
+                total += trade.position_size_usd
+        return total
+
+    def compute_venue_remaining_allocation_usd(
+        self,
+        venue: VenueType,
+        account_equity_usd: Decimal,
+        open_trades: Sequence[TradeRecordDTO],
+    ) -> Decimal:
+        """
+        Enforces the 70% Hyperliquid / 30% Polymarket capital allocation split dynamically
+        against live account equity and currently locked venue margin.
+        """
+        venue_cap = account_equity_usd * self.get_venue_allocation_pct(venue)
+        venue_locked = self.compute_venue_locked_margin_usd(venue, open_trades)
+        return max(Decimal("0.000000"), venue_cap - venue_locked)
+
+    async def _load_risk_state(
+        self,
+        ref_now: datetime,
+        current_equity_usd: Optional[Decimal] = None,
+    ) -> RiskStateDTO:
+        default_eq = (
+            current_equity_usd
+            if current_equity_usd is not None and current_equity_usd > Decimal("0")
+            else self._starting_daily_equity_usd
+        )
+        if self._risk_state_repo is not None:
+            state = await self._risk_state_repo.get_or_init_risk_state(
+                default_equity_usd=default_eq,
+                now_utc=ref_now,
+            )
+        else:
+            state = self._memory_state
+
+        today_utc = ref_now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        if state.daily_equity_anchor_date_utc != today_utc:
+            anchor_eq = (
+                current_equity_usd
+                if current_equity_usd is not None and current_equity_usd > Decimal("0")
+                else state.daily_equity_anchor_usd
+            )
+            if anchor_eq <= Decimal("0"):
+                anchor_eq = self._starting_daily_equity_usd
+            state = state.model_copy(
+                update={
+                    "daily_equity_anchor_usd": anchor_eq,
+                    "daily_equity_anchor_date_utc": today_utc,
+                    "updated_at_utc": ref_now,
+                }
+            )
+            await self._save_risk_state(state)
+        return state
+
+    async def _save_risk_state(self, state: RiskStateDTO) -> None:
+        self._memory_state = state
+        if self._risk_state_repo is not None:
+            await self._risk_state_repo.save_risk_state(state)
+
+    async def trigger_manual_halt(
         self,
         now_utc: Optional[datetime] = None,
         reason: str = "MANUAL_HALT_COMMAND",
     ) -> CircuitBreakerStateDTO:
         ref_now = now_utc or datetime.now(timezone.utc)
-        self._circuit_breaker_until_utc = ref_now + timedelta(
-            hours=self.LOCKOUT_DURATION_HOURS
+        state = await self._load_risk_state(ref_now=ref_now)
+        until_utc = ref_now + timedelta(hours=self.LOCKOUT_DURATION_HOURS)
+        new_state = state.model_copy(
+            update={
+                "circuit_breaker_until_utc": until_utc,
+                "circuit_breaker_reason": reason,
+                "updated_at_utc": ref_now,
+            }
         )
-        self._circuit_breaker_reason = reason
-        logger.warning("[VETO] Circuit breaker manually halted: %s", reason)
+        await self._save_risk_state(new_state)
+        logger.warning("[VETO] Circuit breaker manually halted until %s: %s", until_utc.isoformat(), reason)
         return CircuitBreakerStateDTO(
             is_active=True,
             reason=reason,
@@ -96,24 +232,38 @@ class Gate3RiskEngine:
         now_utc: Optional[datetime] = None,
     ) -> CircuitBreakerStateDTO:
         """
-        Evaluates Automated Circuit Breaker Rules (Section 6.4):
-        - Rule 1 (Consecutive Losses): Last 3 closed trades resulted in net losses (< 0).
-        - Rule 2 (Daily Drawdown Limit): Rolling 24h realized + unrealized PnL <= -5.0% of starting daily equity.
+        Evaluates Persistent Automated Circuit Breaker Rules (Section 6.4):
+        - Rule 1 (Consecutive Losses): Last 3 closed trades AFTER `last_loss_streak_closed_at_utc`
+          resulted in net losses (< 0). Persists the triggering timestamp so the same 3 historical
+          losses cannot deadlock the engine forever after the 24h lockout expires.
+        - Rule 2 (Daily Drawdown Limit): Rolling 24h realized + unrealized PnL <= -5.0% of
+          the UTC daily equity anchor. Cancels open trades and releases locked margin.
         """
         ref_now = now_utc or datetime.now(timezone.utc)
-        base_equity = current_equity_usd or self._starting_daily_equity_usd
+
+        resolved_equity = current_equity_usd
+        if resolved_equity is None and self._ledger_repo is not None:
+            ledger = await self._ledger_repo.get_ledger(
+                default_initial_equity_usd=self._starting_daily_equity_usd
+            )
+            resolved_equity = ledger.equity_usd
+
+        state = await self._load_risk_state(
+            ref_now=ref_now,
+            current_equity_usd=resolved_equity,
+        )
 
         if (
-            self._circuit_breaker_until_utc is not None
-            and ref_now < self._circuit_breaker_until_utc
+            state.circuit_breaker_until_utc is not None
+            and ref_now < state.circuit_breaker_until_utc
         ):
             return CircuitBreakerStateDTO(
                 is_active=True,
-                reason=self._circuit_breaker_reason or "CIRCUIT_BREAKER_ACTIVE",
+                reason=state.circuit_breaker_reason or "CIRCUIT_BREAKER_ACTIVE",
                 consecutive_losses=0,
-                rolling_24h_pnl_usd=Decimal("0.0"),
+                rolling_24h_pnl_usd=unrealized_pnl_usd,
                 daily_drawdown_pct=0.0,
-                triggered_at_utc=ref_now,
+                triggered_at_utc=state.updated_at_utc,
             )
 
         if self._trade_repo is None:
@@ -130,60 +280,93 @@ class Gate3RiskEngine:
         realized_24h = await self._trade_repo.get_rolling_24h_realized_pnl(since_24h_iso)
         total_24h_pnl = realized_24h + unrealized_pnl_usd
 
+        anchor_equity = (
+            state.daily_equity_anchor_usd
+            if state.daily_equity_anchor_usd > Decimal("0")
+            else self._starting_daily_equity_usd
+        )
         drawdown_pct = (
-            float(total_24h_pnl / self._starting_daily_equity_usd)
-            if self._starting_daily_equity_usd > Decimal("0")
+            float(total_24h_pnl / anchor_equity)
+            if anchor_equity > Decimal("0")
             else 0.0
         )
 
-        recent_closed = await self._trade_repo.get_recent_closed_trades(
-            limit=self.MAX_CONSECUTIVE_LOSSES
+        after_streak_iso = (
+            state.last_loss_streak_closed_at_utc.isoformat()
+            if state.last_loss_streak_closed_at_utc is not None
+            else None
         )
+        recent_closed = await self._trade_repo.get_recent_closed_trades(
+            limit=self.MAX_CONSECUTIVE_LOSSES,
+            after_closed_at_utc_iso=after_streak_iso,
+            since_utc_iso=since_24h_iso,
+        )
+        loss_threshold_usd = -(self.BREAKEVEN_SCRATCH_TOLERANCE_PCT * anchor_equity)
         consecutive_losses = 0
         for t in recent_closed:
-            if t.realized_pnl_usd < Decimal("0"):
+            if t.realized_pnl_usd < loss_threshold_usd:
                 consecutive_losses += 1
             else:
                 break
 
-        # Rule 2 check first: Daily Drawdown <= -5.0% cancels all open orders and locks for 24h
+        # Rule 2 check first: Daily Drawdown <= -5.0% persists lockout, cancels/flattens exposure, and unlocks margin
         if drawdown_pct <= self.MAX_DAILY_DRAWDOWN_PCT:
-            await self._trade_repo.cancel_all_open_trades(ref_now.isoformat())
-            self._circuit_breaker_until_utc = ref_now + timedelta(
-                hours=self.LOCKOUT_DURATION_HOURS
-            )
-            self._circuit_breaker_reason = (
+            reason = (
                 f"CIRCUIT_BREAKER_ACTIVE: Daily drawdown {drawdown_pct * 100.0:.2f}% <= -5.0%"
             )
-            logger.warning("[VETO] %s", self._circuit_breaker_reason)
+            new_state = state.model_copy(
+                update={
+                    "circuit_breaker_until_utc": ref_now
+                    + timedelta(hours=self.LOCKOUT_DURATION_HOURS),
+                    "circuit_breaker_reason": reason,
+                    "updated_at_utc": ref_now,
+                }
+            )
+            await self._save_risk_state(new_state)
+            if self._on_emergency_halt is not None:
+                await self._on_emergency_halt(ref_now, reason)
+            else:
+                await self._trade_repo.cancel_all_open_trades(ref_now.isoformat())
+                if self._ledger_repo is not None:
+                    await self._ledger_repo.release_all_locked_margin(now_utc=ref_now)
+            logger.warning("[VETO] %s", reason)
             return CircuitBreakerStateDTO(
                 is_active=True,
-                reason=self._circuit_breaker_reason,
+                reason=reason,
                 consecutive_losses=consecutive_losses,
                 rolling_24h_pnl_usd=total_24h_pnl,
                 daily_drawdown_pct=drawdown_pct,
                 triggered_at_utc=ref_now,
             )
 
-        # Rule 1 check: 3 consecutive closed losses locks for 24h
+        # Rule 1 check: 3 consecutive closed losses locks for 24h and records watermark timestamp
         if consecutive_losses >= self.MAX_CONSECUTIVE_LOSSES:
-            self._circuit_breaker_until_utc = ref_now + timedelta(
-                hours=self.LOCKOUT_DURATION_HOURS
+            watermark_dt = (
+                recent_closed[0].closed_at_utc
+                if recent_closed and recent_closed[0].closed_at_utc is not None
+                else ref_now
             )
-            self._circuit_breaker_reason = (
-                f"CIRCUIT_BREAKER_ACTIVE: {consecutive_losses} consecutive losses"
+            reason = f"CIRCUIT_BREAKER_ACTIVE: {consecutive_losses} consecutive losses"
+            new_state = state.model_copy(
+                update={
+                    "circuit_breaker_until_utc": ref_now
+                    + timedelta(hours=self.LOCKOUT_DURATION_HOURS),
+                    "circuit_breaker_reason": reason,
+                    "last_loss_streak_closed_at_utc": watermark_dt,
+                    "updated_at_utc": ref_now,
+                }
             )
-            logger.warning("[VETO] %s", self._circuit_breaker_reason)
+            await self._save_risk_state(new_state)
+            logger.warning("[VETO] %s", reason)
             return CircuitBreakerStateDTO(
                 is_active=True,
-                reason=self._circuit_breaker_reason,
+                reason=reason,
                 consecutive_losses=consecutive_losses,
                 rolling_24h_pnl_usd=total_24h_pnl,
                 daily_drawdown_pct=drawdown_pct,
                 triggered_at_utc=ref_now,
             )
 
-        _ = base_equity
         return CircuitBreakerStateDTO(
             is_active=False,
             reason="OK",
@@ -201,60 +384,72 @@ class Gate3RiskEngine:
         available_margin_usd: Optional[Decimal] = None,
     ) -> Optional[ApprovedOrderDTO]:
         """
-        Calculates exact Hyperliquid position size and stops per Section 6.4:
-        - R_usd = 0.02 * E
-        - Delta_SL = 1.8 * ATR_14
-        - Q = R_usd / Delta_SL
-        - Hard Leverage Cap: Q * EntryPrice <= 2.0 * E
-        - Exchange Minimum Notional ($10.00): If 2% risk sizing yields notional < $10.00,
-          scales up to $10.00 floor ONLY IF total risk at SL <= 3.0% of current equity
-          and available margin suffices; otherwise rejects with [WARN].
+        Calculates exact Hyperliquid position size and stops per Section 6.4,
+        enforcing exact `szDecimals` lot precision (including szDecimals == 0)
+        and Hyperliquid's 5-sig-fig / (6 - szDecimals) price rules.
         """
         if not Gate2AIVerifier.passes_gate2(verification):
             return None
-        if account_equity_usd <= Decimal("0"):
+        if not account_equity_usd.is_finite() or account_equity_usd <= Decimal("0"):
             return None
-        if anomaly.atr_14 is None or anomaly.atr_14 <= Decimal("0"):
+        if anomaly.atr_14 is None or not anomaly.atr_14.is_finite() or anomaly.atr_14 <= Decimal("0"):
             return None
-        if anomaly.current_price <= Decimal("0"):
+        if not anomaly.current_price.is_finite() or anomaly.current_price <= Decimal("0"):
             return None
+
+        p_win = verification.estimated_win_probability
+        if not math.isfinite(p_win):
+            return None
+        ev_ratio = (p_win * float(self._tp_sl_ratio)) - ((1.0 - p_win) * 1.0)
+        if ev_ratio <= 0.0:
+            return None
+
+        resolved_sz_decimals = infer_sz_decimals_from_step(
+            sz_decimals=anomaly.sz_decimals,
+            sz_decimals_or_tick=anomaly.sz_decimals_or_tick,
+        )
+        quantum = hyperliquid_size_quantum(
+            sz_decimals=resolved_sz_decimals,
+            fallback_step=anomaly.sz_decimals_or_tick,
+        )
 
         avail_margin = (
             available_margin_usd
             if available_margin_usd is not None
             else account_equity_usd
         )
-        entry_px = anomaly.current_price
-        delta_sl = self.ATR_STOP_MULTIPLIER * anomaly.atr_14
-        if delta_sl <= Decimal("0"):
+        entry_px_raw = anomaly.current_price
+        delta_sl_raw = self.ATR_STOP_MULTIPLIER * anomaly.atr_14
+        if delta_sl_raw <= Decimal("0"):
             return None
 
         if anomaly.proposed_direction == SignalDirection.LONG:
-            stop_px = entry_px - delta_sl
-            tp_px = entry_px + (self.TP_R_MULTIPLIER * delta_sl)
-            if stop_px <= Decimal("0"):
+            stop_px_raw = entry_px_raw - delta_sl_raw
+            tp_px_raw = entry_px_raw + (self._tp_sl_ratio * delta_sl_raw)
+            if stop_px_raw <= Decimal("0"):
                 return None
         elif anomaly.proposed_direction == SignalDirection.SHORT:
-            stop_px = entry_px + delta_sl
-            tp_px = entry_px - (self.TP_R_MULTIPLIER * delta_sl)
-            if tp_px <= Decimal("0"):
+            stop_px_raw = entry_px_raw + delta_sl_raw
+            tp_px_raw = entry_px_raw - (self._tp_sl_ratio * delta_sl_raw)
+            if tp_px_raw <= Decimal("0"):
                 return None
         else:
             return None
 
-        p_win = verification.estimated_win_probability
-        ev_ratio = (p_win * 3.0) - ((1.0 - p_win) * 1.0)
-        if ev_ratio <= 0.0:
-            return None
+        entry_px = round_hyperliquid_price(entry_px_raw, sz_decimals=resolved_sz_decimals)
+        stop_px = round_hyperliquid_price(stop_px_raw, sz_decimals=resolved_sz_decimals)
+        tp_px = round_hyperliquid_price(tp_px_raw, sz_decimals=resolved_sz_decimals)
 
-        quantum = (
-            anomaly.sz_decimals_or_tick
-            if anomaly.sz_decimals_or_tick > Decimal("0")
-            else Decimal("0.0001")
-        )
-        if quantum >= Decimal("1"):
-            decimals = int(quantum)
-            quantum = Decimal("10") ** (-decimals) if decimals > 0 else Decimal("1")
+        if anomaly.proposed_direction == SignalDirection.LONG:
+            if not (Decimal("0") < stop_px < entry_px < tp_px):
+                return None
+        else:
+            if not (Decimal("0") < tp_px < entry_px < stop_px):
+                return None
+
+        delta_sl = abs(entry_px - stop_px)
+        if delta_sl <= Decimal("0"):
+            return None
 
         risk_usd = self.RISK_PER_TRADE_PCT * account_equity_usd
         units_q = risk_usd / delta_sl
@@ -290,7 +485,7 @@ class Gate3RiskEngine:
                 Decimal("0.01"), rounding=ROUND_DOWN
             )
             scaled_risk = (min_units_needed * delta_sl).quantize(
-                Decimal("0.01"), rounding=ROUND_DOWN
+                Decimal("0.01"), rounding=ROUND_CEILING
             )
             max_allowed_risk = (
                 self.MAX_FLOOR_SCALED_RISK_PCT * account_equity_usd
@@ -328,14 +523,18 @@ class Gate3RiskEngine:
             symbol_or_market_id=anomaly.symbol_or_market_id,
             direction=anomaly.proposed_direction,
             entry_price_limit=entry_px,
-            stop_loss_price=stop_px.quantize(Decimal("0.000001"), rounding=ROUND_DOWN),
-            take_profit_price=tp_px.quantize(Decimal("0.000001"), rounding=ROUND_DOWN),
+            stop_loss_price=stop_px,
+            take_profit_price=tp_px,
             position_size_usd=notional_rounded,
             position_size_units=units_rounded,
             risk_amount_usd=risk_rounded,
             expected_value_ratio=round(ev_ratio, 4),
             target_token_id=None,
+            sz_decimals=resolved_sz_decimals,
+            tick_size=quantum,
             sz_decimals_or_tick=quantum,
+            initial_atr_14=anomaly.atr_14,
+            neg_risk=False,
             bid_ask_spread=anomaly.bid_ask_spread,
         )
 
@@ -348,11 +547,15 @@ class Gate3RiskEngine:
     ) -> Optional[ApprovedOrderDTO]:
         """
         Calculates dual-sided (`BUY_YES` vs `BUY_NO`) Quarter-Kelly size per Section 6.4,
-        enforcing Polymarket minimum order constraints (5.0 shares and $1.00 minimum notional).
+        enforcing dynamic `minimum_tick_size`, Polymarket minimum order constraints
+        (5.0 shares and $1.00 minimum notional), strict 5.0% max bankroll cap,
+        and fail-closed `no_token_id` validation for `BUY_NO`.
         """
         if not Gate2AIVerifier.passes_gate2(verification):
             return None
-        if account_equity_usd <= Decimal("0"):
+        if not account_equity_usd.is_finite() or account_equity_usd <= Decimal("0"):
+            return None
+        if not math.isfinite(verification.estimated_win_probability):
             return None
 
         avail_margin = (
@@ -362,7 +565,7 @@ class Gate3RiskEngine:
         )
         p_model = Decimal(f"{verification.estimated_win_probability:.6f}")
         p_yes = anomaly.current_price
-        if not (Decimal("0") < p_yes < Decimal("1")):
+        if not p_yes.is_finite() or not (Decimal("0") < p_yes < Decimal("1")):
             return None
         p_no = Decimal("1.0") - p_yes
 
@@ -373,95 +576,119 @@ class Gate3RiskEngine:
         if edge_yes >= min_edge:
             direction = SignalDirection.BUY_YES
             edge = edge_yes
-            cost_c = p_yes
-            target_token = anomaly.target_token_id or anomaly.symbol_or_market_id
+            cost_c_raw = p_yes
+            if not anomaly.target_token_id:
+                logger.warning(
+                    "[WARN] Rejecting Polymarket BUY_YES on %s: missing yes target_token_id",
+                    anomaly.symbol_or_market_id,
+                )
+                return None
+            target_token = anomaly.target_token_id
         elif edge_no >= min_edge:
             direction = SignalDirection.BUY_NO
             edge = edge_no
-            cost_c = p_no
-            target_token = (
-                anomaly.no_token_id
-                or anomaly.target_token_id
-                or anomaly.symbol_or_market_id
-            )
+            cost_c_raw = p_no
+            if not anomaly.no_token_id:
+                logger.warning(
+                    "[WARN] Rejecting Polymarket BUY_NO on %s: missing no_token_id (refusing YES fallback)",
+                    anomaly.symbol_or_market_id,
+                )
+                return None
+            target_token = anomaly.no_token_id
         else:
             return None
 
-        denom = Decimal("1.0") - cost_c
-        if denom <= Decimal("0"):
+        tick = (
+            anomaly.tick_size
+            if (anomaly.tick_size.is_finite() and Decimal("0") < anomaly.tick_size < Decimal("1"))
+            else (
+                anomaly.sz_decimals_or_tick
+                if (
+                    anomaly.sz_decimals_or_tick.is_finite()
+                    and Decimal("0") < anomaly.sz_decimals_or_tick < Decimal("1")
+                )
+                else Decimal("0.01")
+            )
+        )
+        entry_px = round_polymarket_price(cost_c_raw, tick_size=tick, rounding=ROUND_DOWN)
+        denom = Decimal("1.0") - entry_px
+        if denom <= Decimal("0") or entry_px <= Decimal("0"):
             return None
 
         kelly_f = self.KELLY_FRACTION * (edge / denom)
         if kelly_f <= Decimal("0"):
             return None
 
-        uncapped_usd = kelly_f * account_equity_usd
-        max_cap_usd = min(
+        hard_cap_usd = min(
             self.MAX_POLYMARKET_BANKROLL_PCT * account_equity_usd,
             avail_margin,
-        )
-        position_usd = min(uncapped_usd, max_cap_usd).quantize(
+        ).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        if hard_cap_usd < self.POLYMARKET_MIN_ORDER_USD:
+            logger.warning(
+                "[WARN] Insufficient bankroll cap/margin on Polymarket %s (hard_cap=$%s)",
+                anomaly.symbol_or_market_id,
+                hard_cap_usd,
+            )
+            return None
+
+        uncapped_usd = kelly_f * account_equity_usd
+        position_usd = min(uncapped_usd, hard_cap_usd).quantize(
             Decimal("0.01"), rounding=ROUND_DOWN
         )
         if position_usd <= Decimal("0"):
-            logger.warning(
-                "[WARN] Insufficient equity for exchange minimum notional on Polymarket %s",
-                anomaly.symbol_or_market_id,
-            )
             return None
 
-        units = (position_usd / cost_c).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        units = (position_usd / entry_px).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
 
-        # Enforce Polymarket minimum 5 shares and $1.00 notional floor
-        min_notional_for_shares = (self._polymarket_min_shares * cost_c).quantize(
+        # Minimum shares & $1.00 notional floor strictly bounded by 5% bankroll cap & available margin
+        min_units_for_notional = (self.POLYMARKET_MIN_ORDER_USD / entry_px).quantize(
             Decimal("0.01"), rounding=ROUND_CEILING
         )
-        required_floor_usd = max(self.POLYMARKET_MIN_ORDER_USD, min_notional_for_shares)
+        min_units_required = max(self._polymarket_min_shares, min_units_for_notional)
+        min_floor_usd = (min_units_required * entry_px).quantize(
+            Decimal("0.01"), rounding=ROUND_CEILING
+        )
 
-        if position_usd < required_floor_usd or units < self._polymarket_min_shares:
-            max_allowed_floor_usd = min(
-                self.MAX_FLOOR_SCALED_RISK_PCT * Decimal("2.0") * account_equity_usd,
-                avail_margin,
-            )
-            if required_floor_usd <= max_allowed_floor_usd:
-                position_usd = required_floor_usd
-                units = max(
-                    self._polymarket_min_shares,
-                    (position_usd / cost_c).quantize(Decimal("0.01"), rounding=ROUND_CEILING),
+        if units < min_units_required or position_usd < self.POLYMARKET_MIN_ORDER_USD:
+            if min_floor_usd <= hard_cap_usd:
+                units = min_units_required
+                position_usd = (units * entry_px).quantize(
+                    Decimal("0.01"), rounding=ROUND_DOWN
                 )
-                position_usd = (units * cost_c).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
             else:
                 logger.warning(
-                    "[WARN] Insufficient equity for exchange minimum notional on Polymarket %s "
-                    "(equity=$%s, required_floor=$%s, min_shares=%s)",
+                    "[WARN] Polymarket floor ($%s for %s shares) exceeds strict 5%% bankroll cap ($%s) on %s",
+                    min_floor_usd,
+                    min_units_required,
+                    hard_cap_usd,
                     anomaly.symbol_or_market_id,
-                    account_equity_usd,
-                    required_floor_usd,
-                    self._polymarket_min_shares,
                 )
                 return None
 
-        if units < self._polymarket_min_shares or position_usd < self.POLYMARKET_MIN_ORDER_USD:
-            logger.warning(
-                "[WARN] Insufficient equity for exchange minimum notional on Polymarket %s",
-                anomaly.symbol_or_market_id,
-            )
+        if (
+            units < self._polymarket_min_shares
+            or position_usd < self.POLYMARKET_MIN_ORDER_USD
+            or position_usd > hard_cap_usd
+        ):
             return None
 
-        stop_px = max(
-            Decimal("0.01"),
-            (cost_c * Decimal("0.50")).quantize(Decimal("0.01"), rounding=ROUND_DOWN),
+        stop_px = round_polymarket_price(
+            max(tick, entry_px * Decimal("0.25")), tick_size=tick, rounding=ROUND_DOWN
         )
-        tp_px = min(
-            Decimal("0.99"),
-            (cost_c + (Decimal("2.0") * edge)).quantize(
-                Decimal("0.01"), rounding=ROUND_DOWN
-            ),
+        tp_px = round_polymarket_price(
+            min(Decimal("0.98"), entry_px + (Decimal("0.85") * edge)),
+            tick_size=tick,
+            rounding=ROUND_DOWN,
         )
-        risk_usd = ((cost_c - stop_px) * units).quantize(
+        if stop_px >= entry_px:
+            stop_px = max(tick, entry_px - tick)
+        if tp_px <= entry_px:
+            tp_px = min(Decimal("1") - tick, entry_px + tick)
+
+        risk_usd = ((entry_px - stop_px) * units).quantize(
             Decimal("0.01"), rounding=ROUND_DOWN
         )
-        ev_ratio = float(edge / cost_c)
+        ev_ratio = float(edge / entry_px)
 
         return ApprovedOrderDTO(
             order_id=f"ord-pm-{uuid.uuid4().hex[:10]}",
@@ -469,7 +696,7 @@ class Gate3RiskEngine:
             venue=VenueType.POLYMARKET,
             symbol_or_market_id=anomaly.symbol_or_market_id,
             direction=direction,
-            entry_price_limit=cost_c.quantize(Decimal("0.01"), rounding=ROUND_DOWN),
+            entry_price_limit=entry_px,
             stop_loss_price=stop_px,
             take_profit_price=tp_px,
             position_size_usd=position_usd,
@@ -477,7 +704,11 @@ class Gate3RiskEngine:
             risk_amount_usd=risk_usd,
             expected_value_ratio=round(ev_ratio, 4),
             target_token_id=target_token,
-            sz_decimals_or_tick=anomaly.sz_decimals_or_tick,
+            sz_decimals=None,
+            tick_size=tick,
+            sz_decimals_or_tick=tick,
+            initial_atr_14=None,
+            neg_risk=anomaly.neg_risk,
             bid_ask_spread=anomaly.bid_ask_spread,
         )
 
@@ -490,27 +721,49 @@ class Gate3RiskEngine:
         atr_14: Decimal,
         direction: SignalDirection,
         fee_rate: Decimal = Decimal("0.0007"),
+        sz_decimals: Optional[int] = None,
+        trailing_be_multiplier: Optional[Decimal] = None,
+        slippage_buffer: Optional[Decimal] = None,
     ) -> Optional[Decimal]:
         """
-        Section 6.4 Trailing Stop rule:
-        Once unrealized profit reaches +1.5 * Delta_SL (where Delta_SL = 1.8 * ATR_14),
-        automatically move Stop-Loss to Breakeven (EntryPrice + fees for LONG; EntryPrice - fees for SHORT).
+        Section 6.4 Trailing Stop rule (v1.1.2):
+        Once unrealized profit reaches +1.25 * Delta_SL (where Delta_SL = 1.8 * ATR_14),
+        automatically move Stop-Loss to Breakeven (EntryPrice +/- (roundtrip fees + 4 bps slippage buffer)),
+        rounded strictly to Hyperliquid tick/sig-fig rules when `sz_decimals` is provided.
         """
+        be_mult = (
+            trailing_be_multiplier
+            if trailing_be_multiplier is not None
+            else cls.TRAILING_BE_MULTIPLIER
+        )
+        slip_buf = (
+            slippage_buffer
+            if slippage_buffer is not None
+            else cls.TRAILING_BE_SLIPPAGE_BUFFER
+        )
         delta_sl = cls.ATR_STOP_MULTIPLIER * atr_14
-        trigger_dist = cls.TRAILING_BE_MULTIPLIER * delta_sl
-        fee_buffer = entry_price * fee_rate
+        trigger_dist = be_mult * delta_sl
+        total_buffer = entry_price * (fee_rate + slip_buf)
 
         if direction == SignalDirection.LONG:
             if current_price - entry_price >= trigger_dist:
-                be_stop = (entry_price + fee_buffer).quantize(
-                    Decimal("0.000001"), rounding=ROUND_DOWN
+                raw_be = entry_price + total_buffer
+                be_stop = (
+                    round_hyperliquid_price(raw_be, sz_decimals=sz_decimals)
+                    if sz_decimals is not None
+                    else raw_be.quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
                 )
                 if be_stop > current_stop_loss:
                     return be_stop
         elif direction == SignalDirection.SHORT:
             if entry_price - current_price >= trigger_dist:
-                be_stop = (entry_price - fee_buffer).quantize(
-                    Decimal("0.000001"), rounding=ROUND_DOWN
+                raw_be = entry_price - total_buffer
+                if raw_be <= Decimal("0"):
+                    return None
+                be_stop = (
+                    round_hyperliquid_price(raw_be, sz_decimals=sz_decimals)
+                    if sz_decimals is not None
+                    else raw_be.quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
                 )
                 if be_stop < current_stop_loss:
                     return be_stop
@@ -526,8 +779,8 @@ class Gate3RiskEngine:
         now_utc: Optional[datetime] = None,
     ) -> Optional[ApprovedOrderDTO]:
         """
-        Full Gate 3 pipeline: reads dynamic account_ledger if available, checks Circuit Breaker,
-        then sizes the order according to venue-specific mathematical guardrails.
+        Full Gate 3 pipeline: reads dynamic account_ledger, blocks duplicate/opposite-side
+        symbols, checks persistent Circuit Breaker, then sizes the order according to venue math.
         """
         equity = account_equity_usd
         avail_margin = available_margin_usd
@@ -543,6 +796,7 @@ class Gate3RiskEngine:
         resolved_equity = equity if equity is not None else self._starting_daily_equity_usd
         resolved_margin = avail_margin if avail_margin is not None else resolved_equity
 
+        open_trades: list[TradeRecordDTO] = []
         if self._trade_repo is not None:
             open_trades = await self._trade_repo.list_open_trades()
             if len(open_trades) >= self._max_concurrent_open_positions:
@@ -553,6 +807,44 @@ class Gate3RiskEngine:
                     self._max_concurrent_open_positions,
                 )
                 return None
+
+            if any(
+                t.venue == anomaly.venue
+                and t.symbol_or_market_id == anomaly.symbol_or_market_id
+                for t in open_trades
+            ):
+                logger.info(
+                    "[VETO] Gate 3 blocked duplicate/conflicting position on %s (%s)",
+                    anomaly.symbol_or_market_id,
+                    anomaly.venue.value,
+                )
+                return None
+
+        # Enforce 70% Hyperliquid / 30% Polymarket venue capital allocation cap
+        venue_remaining_margin = self.compute_venue_remaining_allocation_usd(
+            venue=anomaly.venue,
+            account_equity_usd=resolved_equity,
+            open_trades=open_trades,
+        )
+        min_venue_margin = (
+            (self._hl_min_order_usd / self.MAX_LEVERAGE_MULTIPLIER)
+            if anomaly.venue == VenueType.HYPERLIQUID
+            else self.POLYMARKET_MIN_ORDER_USD
+        )
+        if venue_remaining_margin < min_venue_margin:
+            logger.info(
+                "[VETO] Gate 3 blocked order for %s: %s venue allocation cap reached "
+                "(remaining=$%.2f < min=$%.2f, cap=%.0f%% of $%.2f)",
+                anomaly.symbol_or_market_id,
+                anomaly.venue.value,
+                venue_remaining_margin,
+                min_venue_margin,
+                float(self.get_venue_allocation_pct(anomaly.venue)) * 100.0,
+                resolved_equity,
+            )
+            return None
+
+        effective_available_margin = min(resolved_margin, venue_remaining_margin)
 
         cb_state = await self.check_circuit_breaker(
             current_equity_usd=resolved_equity,
@@ -572,13 +864,13 @@ class Gate3RiskEngine:
                 anomaly=anomaly,
                 verification=verification,
                 account_equity_usd=resolved_equity,
-                available_margin_usd=resolved_margin,
+                available_margin_usd=effective_available_margin,
             )
         if anomaly.venue == VenueType.POLYMARKET:
             return self.size_polymarket_order(
                 anomaly=anomaly,
                 verification=verification,
                 account_equity_usd=resolved_equity,
-                available_margin_usd=resolved_margin,
+                available_margin_usd=effective_available_margin,
             )
         return None

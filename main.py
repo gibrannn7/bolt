@@ -1,18 +1,39 @@
 import argparse
 import asyncio
 import logging
+from logging.handlers import RotatingFileHandler
+import signal
+import time
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
-from src.config.settings import Settings, get_settings
-from src.domain.dtos import AIVerificationResultDTO, ApprovedOrderDTO, MarketAnomalyDTO
+from src.config.settings import (
+    Settings,
+    get_settings,
+    install_secret_redaction_filter,
+)
+from src.domain.dtos import (
+    AIVerificationResultDTO,
+    AccountLedgerDTO,
+    ApprovedOrderDTO,
+    MarketAnomalyDTO,
+    RiskStateDTO,
+    TradeRecordDTO,
+)
 from src.domain.enums import ExecutionMode, VenueType
+from src.infrastructure.db.audit_exporter import export_audit_report_csv
 from src.infrastructure.db.repositories import (
     AIVerificationRepository,
     AccountLedgerRepository,
     AnomalyRepository,
     BrierRepository,
+    FunnelMetricsRepository,
     OISnapshotRepository,
+    PendingApprovalRepository,
+    PolymarketSnapshotRepository,
+    RiskStateRepository,
     TradeRepository,
 )
 from src.infrastructure.db.sqlite_client import SQLiteClient
@@ -25,11 +46,58 @@ from src.use_cases.gate2_ai_verifier import Gate2AIVerifier
 from src.use_cases.gate3_risk_engine import Gate3RiskEngine
 from src.use_cases.portfolio_manager import PortfolioManager
 
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+ROTATING_LOG_MAX_BYTES = 5_242_880
+ROTATING_LOG_BACKUP_COUNT = 5
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    format=LOG_FORMAT,
 )
 logger = logging.getLogger("bolt.main")
+
+
+def configure_rotating_file_logging(
+    settings: Settings,
+    log_file_path: Optional[Path] = None,
+) -> RotatingFileHandler:
+    """
+    Configures a UTF-8 RotatingFileHandler (`logs/bolt.log`, 5 MB x 5 backups)
+    protected by SecretRedactingFilter on the root logger.
+    """
+    target_path = log_file_path or (Path(settings.logs_dir) / "bolt.log")
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+
+    root_logger = logging.getLogger()
+    if root_logger.level == logging.NOTSET or root_logger.level > logging.INFO:
+        root_logger.setLevel(logging.INFO)
+    for existing in list(root_logger.handlers):
+        if getattr(existing, "_bolt_rotating_file_handler", False):
+            root_logger.removeHandler(existing)
+            try:
+                existing.close()
+            except Exception:
+                pass
+
+    handler = RotatingFileHandler(
+        filename=str(target_path),
+        maxBytes=ROTATING_LOG_MAX_BYTES,
+        backupCount=ROTATING_LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    setattr(handler, "_bolt_rotating_file_handler", True)
+    root_logger.addHandler(handler)
+    install_secret_redaction_filter(settings)
+    return handler
+
+
+async def _wait_or_stop(stop_event: asyncio.Event, timeout_sec: float) -> None:
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        pass
 
 
 class BoltEngineOrchestrator:
@@ -37,24 +105,39 @@ class BoltEngineOrchestrator:
     Master async orchestrator connecting the 3-Gate Quantitative & Adversarial AI Funnel:
     - Gate 1: Hyperliquid (5m scan) & Polymarket (10m scan) Deterministic Microstructure Filter
     - Gate 2: Hybrid xAI Grok-4.7 Live Search + Google Gemini Decision-1 Calibrated Judge
-    - Gate 3: Volatility/Kelly Position Sizer, Exchange Floor Guard, & Automated 24h Circuit Breaker
-    - Execution & Telemetry: Portfolio Manager (MFE/MAE + Fee Accounting) + SQLite WAL + Telegram C2
+    - Gate 3: Volatility/Kelly Position Sizer, 70/30 Venue Allocation Cap, & Persistent 24h Circuit Breaker
+    - Execution & Telemetry: Atomic Portfolio Manager, Live Exchange Reconciliation, Persistent SEMI_AUTO TTL,
+      SQLite WAL, & Authenticated Telegram C2 Polling
     """
 
     HYPERLIQUID_SCAN_INTERVAL_SEC: int = 300
     POLYMARKET_SCAN_INTERVAL_SEC: int = 600
     RECONCILE_INTERVAL_SEC: int = 60
+    DIGEST_CHECK_INTERVAL_SEC: int = 60
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings or get_settings()
+        self._file_log_handler: Optional[RotatingFileHandler] = (
+            configure_rotating_file_logging(self.settings)
+        )
+
         self.db_client = SQLiteClient(self.settings.sqlite_db_path)
+        self._initialized: bool = False
+        self._shutdown_done: bool = False
+        self._funnel_lock = asyncio.Lock()
+        self._latest_live_prices: Dict[str, Decimal] = {}
+        self._latest_pm_token_prices: Dict[str, Decimal] = {}
 
         self.ledger_repo = AccountLedgerRepository(self.db_client)
+        self.risk_state_repo = RiskStateRepository(self.db_client)
         self.oi_repo = OISnapshotRepository(self.db_client)
+        self.pm_snapshot_repo = PolymarketSnapshotRepository(self.db_client)
         self.anomaly_repo = AnomalyRepository(self.db_client)
         self.verification_repo = AIVerificationRepository(self.db_client)
         self.trade_repo = TradeRepository(self.db_client)
         self.brier_repo = BrierRepository(self.db_client)
+        self.pending_approval_repo = PendingApprovalRepository(self.db_client)
+        self.funnel_metrics_repo = FunnelMetricsRepository(self.db_client)
 
         self.hl_client = HyperliquidClient(
             settings=self.settings,
@@ -66,6 +149,9 @@ class BoltEngineOrchestrator:
         self.gate1 = Gate1QuantFilter(
             hyperliquid_client=self.hl_client,
             polymarket_client=self.pm_client,
+            pm_snapshot_repo=self.pm_snapshot_repo,
+            hl_min_rvol=self.settings.hl_min_rvol,
+            hl_min_oi_delta_1h=self.settings.hl_min_oi_delta_1h,
         )
         self.gate2 = Gate2AIVerifier(
             llm_router=self.llm_router,
@@ -78,11 +164,16 @@ class BoltEngineOrchestrator:
         self.gate3 = Gate3RiskEngine(
             trade_repo=self.trade_repo,
             ledger_repo=self.ledger_repo,
+            risk_state_repo=self.risk_state_repo,
             starting_daily_equity_usd=self.settings.paper_initial_equity_usd,
             hl_min_order_usd=self.settings.hl_min_order_usd,
             polymarket_min_shares=self.settings.polymarket_min_shares,
             max_margin_allocation_per_trade_pct=self.settings.max_margin_allocation_per_trade_pct,
             max_concurrent_open_positions=self.settings.max_concurrent_open_positions,
+            hyperliquid_allocation_pct=Decimal(str(self.settings.hyperliquid_allocation_pct)),
+            polymarket_allocation_pct=Decimal(str(self.settings.polymarket_allocation_pct)),
+            tp_sl_ratio=self.settings.tp_sl_ratio,
+            trailing_be_multiplier=self.settings.trailing_be_multiplier,
         )
         self.portfolio = PortfolioManager(
             settings=self.settings,
@@ -91,18 +182,78 @@ class BoltEngineOrchestrator:
             ledger_repo=self.ledger_repo,
             anomaly_repo=self.anomaly_repo,
             verification_repo=self.verification_repo,
+            pending_approval_repo=self.pending_approval_repo,
             hyperliquid_client=self.hl_client,
             polymarket_client=self.pm_client,
         )
 
+        async def _rule2_halt_handler(ref_now: datetime, reason: str) -> int:
+            return await self.portfolio.emergency_halt_and_cancel(
+                now_utc=ref_now,
+                reason=reason,
+                live_prices=self._latest_live_prices or None,
+                live_token_prices=self._latest_pm_token_prices or None,
+            )
+
+        self.gate3.set_emergency_halt_handler(_rule2_halt_handler)
+
         async def _approve_callback(
             order: ApprovedOrderDTO,
             verification: AIVerificationResultDTO,
-        ):
-            return await self.portfolio.execute_approved_order(
-                order=order,
-                verification=verification,
-            )
+        ) -> Tuple[Optional[TradeRecordDTO], str]:
+            async with self._funnel_lock:
+                live_px = await self.fetch_live_price_for_order(order)
+                ok, reason = await self.portfolio.validate_semi_auto_approval(
+                    order=order,
+                    risk_engine=self.gate3,
+                    live_price=live_px,
+                )
+                if not ok:
+                    logger.warning(
+                        "[VETO] Blocked SEMI_AUTO approval for %s: %s",
+                        order.order_id,
+                        reason,
+                    )
+                    return None, reason
+                trade = await self.portfolio.execute_approved_order(
+                    order=order,
+                    verification=verification,
+                )
+                await self._record_funnel_metrics(trades_opened=1)
+                return trade, "OK"
+
+        async def _halt_callback(ref_now: datetime, reason: str) -> int:
+            async with self._funnel_lock:
+                live_prices = dict(self._latest_live_prices)
+                pm_prices = dict(self._latest_pm_token_prices)
+                open_trades = await self.trade_repo.list_open_trades()
+                if any(t.execution_mode != ExecutionMode.PAPER for t in open_trades):
+                    if any(t.venue == VenueType.HYPERLIQUID for t in open_trades):
+                        try:
+                            for ctx in await self.hl_client.fetch_meta_and_asset_ctxs():
+                                live_prices[ctx.coin] = (
+                                    ctx.mid_px if ctx.mid_px > Decimal("0") else ctx.mark_px
+                                )
+                        except Exception as exc:
+                            logger.warning("[WARN] HL price refresh during /halt failed: %s", exc)
+                    pm_tokens = [
+                        t.target_token_id
+                        for t in open_trades
+                        if t.venue == VenueType.POLYMARKET and t.target_token_id
+                    ]
+                    if pm_tokens:
+                        try:
+                            pm_prices.update(
+                                await self.pm_client.fetch_midpoints_batch(pm_tokens)
+                            )
+                        except Exception as exc:
+                            logger.warning("[WARN] PM price refresh during /halt failed: %s", exc)
+                return await self.portfolio.emergency_halt_and_cancel(
+                    now_utc=ref_now,
+                    reason=reason,
+                    live_prices=live_prices or None,
+                    live_token_prices=pm_prices or None,
+                )
 
         self.telegram_c2 = TelegramBotC2(
             settings=self.settings,
@@ -110,16 +261,70 @@ class BoltEngineOrchestrator:
             trade_repo=self.trade_repo,
             brier_repo=self.brier_repo,
             ledger_repo=self.ledger_repo,
+            pending_approval_repo=self.pending_approval_repo,
             on_approve_order=_approve_callback,
+            on_halt=_halt_callback,
+        )
+        self.portfolio.set_alert_handler(self.telegram_c2.send_message)
+
+        async def _on_trade_opened(
+            trade: TradeRecordDTO,
+            anomaly_ctx: Optional[MarketAnomalyDTO],
+            verif_ctx: Optional[AIVerificationResultDTO],
+            ledger_ctx: Optional[AccountLedgerDTO],
+        ) -> None:
+            msg = TelegramBotC2.format_trade_opened_message(
+                trade=trade,
+                anomaly=anomaly_ctx,
+                verification=verif_ctx,
+                ledger=ledger_ctx,
+            )
+            await self.telegram_c2.send_message(msg)
+
+        async def _on_trade_closed(
+            trade: TradeRecordDTO,
+            ledger_ctx: Optional[AccountLedgerDTO],
+            mean_brier: Optional[float],
+        ) -> None:
+            msg = TelegramBotC2.format_trade_closed_message(
+                trade=trade,
+                ledger=ledger_ctx,
+                mean_brier_score=mean_brier,
+            )
+            await self.telegram_c2.send_message(msg)
+
+        self.portfolio.set_trade_notification_handlers(
+            on_trade_opened=_on_trade_opened,
+            on_trade_closed=_on_trade_closed,
         )
 
+    def _touch_heartbeat(self) -> None:
+        if not self.settings.sqlite_db_path or self.settings.sqlite_db_path == ":memory:":
+            return
+        try:
+            hb_path = Path(self.settings.sqlite_db_path).parent / ".bolt_heartbeat"
+            hb_path.parent.mkdir(parents=True, exist_ok=True)
+            hb_path.write_text(f"{int(time.time())}\n", encoding="utf-8")
+        except Exception as exc:
+            logger.debug("[WARN] Heartbeat write skipped: %s", exc)
+
     async def initialize(self) -> None:
+        if self._initialized:
+            return
+        self.settings.validate_live_readiness()
         await self.db_client.initialize()
         ledger = await self.ledger_repo.initialize_ledger(
             initial_equity_usd=self.settings.paper_initial_equity_usd
         )
+        await self.risk_state_repo.get_or_init_risk_state(
+            default_equity_usd=ledger.equity_usd
+        )
+        await self.pending_approval_repo.expire_stale()
+        self._touch_heartbeat()
+        self._initialized = True
+        self._shutdown_done = False
         logger.info(
-            "[INFO] BOLT Engine initialized (mode=%s, db=%s, equity=$%s, search_model=%s, judge_model=%s)",
+            "[INFO] BOLT Engine initialized (mode=%s, db=%s, equity=$%.2f, search_model=%s, judge_model=%s)",
             self.settings.execution_mode.value,
             self.settings.sqlite_db_path,
             ledger.equity_usd,
@@ -128,18 +333,104 @@ class BoltEngineOrchestrator:
         )
 
     async def shutdown(self) -> None:
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        self._initialized = False
         await self.hl_client.close()
         await self.pm_client.close()
         await self.llm_router.close()
         await self.telegram_c2.close()
         await self.db_client.close()
         logger.info("[INFO] BOLT Engine shut down cleanly")
+        if self._file_log_handler is not None:
+            root_logger = logging.getLogger()
+            if self._file_log_handler in root_logger.handlers:
+                root_logger.removeHandler(self._file_log_handler)
+            try:
+                self._file_log_handler.close()
+            except Exception:
+                pass
+            self._file_log_handler = None
 
-    def get_venue_equity_allocation(self, venue: VenueType) -> Decimal:
-        total = self.settings.paper_initial_equity_usd
+    async def _record_funnel_metrics(
+        self,
+        now_utc: Optional[datetime] = None,
+        *,
+        hl_scanned: int = 0,
+        hl_passed_gate1: int = 0,
+        pm_scanned: int = 0,
+        pm_passed_gate1: int = 0,
+        pre_gate2_shield_blocked: int = 0,
+        gate2_approved: int = 0,
+        gate2_vetoed: int = 0,
+        trades_opened: int = 0,
+    ) -> None:
+        if not any(
+            (
+                hl_scanned,
+                hl_passed_gate1,
+                pm_scanned,
+                pm_passed_gate1,
+                pre_gate2_shield_blocked,
+                gate2_approved,
+                gate2_vetoed,
+                trades_opened,
+            )
+        ):
+            return
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            date_str = ref_now.strftime("%Y-%m-%d")
+        else:
+            date_str = ref_now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        await self.funnel_metrics_repo.increment_metrics(
+            metric_date_utc=date_str,
+            hl_scanned=hl_scanned,
+            hl_passed_gate1=hl_passed_gate1,
+            pm_scanned=pm_scanned,
+            pm_passed_gate1=pm_passed_gate1,
+            pre_gate2_shield_blocked=pre_gate2_shield_blocked,
+            gate2_approved=gate2_approved,
+            gate2_vetoed=gate2_vetoed,
+            trades_opened=trades_opened,
+        )
+
+    async def get_venue_equity_allocation(self, venue: VenueType) -> Decimal:
+        ledger = await self.ledger_repo.get_ledger(
+            default_initial_equity_usd=self.settings.paper_initial_equity_usd
+        )
+        total = ledger.equity_usd
         if venue == VenueType.HYPERLIQUID:
             return total * Decimal(str(self.settings.hyperliquid_allocation_pct))
         return total * Decimal(str(self.settings.polymarket_allocation_pct))
+
+    async def fetch_live_price_for_order(
+        self,
+        order: ApprovedOrderDTO,
+    ) -> Optional[Decimal]:
+        """Fetches live current market price for SEMI_AUTO pre-execution drift verification."""
+        try:
+            if order.venue == VenueType.HYPERLIQUID:
+                ctxs = await self.hl_client.fetch_meta_and_asset_ctxs()
+                for ctx in ctxs:
+                    if ctx.coin == order.symbol_or_market_id:
+                        px = ctx.mid_px if ctx.mid_px > Decimal("0") else ctx.mark_px
+                        if px > Decimal("0"):
+                            return px
+                return None
+            if order.venue == VenueType.POLYMARKET:
+                token_id = order.target_token_id or order.symbol_or_market_id
+                mids = await self.pm_client.fetch_midpoints_batch([token_id])
+                return mids.get(token_id)
+        except Exception as exc:
+            logger.warning(
+                "[WARN] Failed fetching live price for SEMI_AUTO validation (%s %s): %s",
+                order.venue.value,
+                order.symbol_or_market_id,
+                exc,
+            )
+        return None
 
     async def process_anomaly_through_funnel(
         self,
@@ -147,11 +438,6 @@ class BoltEngineOrchestrator:
         account_equity_usd: Optional[Decimal] = None,
         bypass_pre_gate2_shield: bool = False,
     ) -> Optional[ApprovedOrderDTO]:
-        """
-        Runs a Gate 1 MarketAnomalyDTO through the 4-Layer Pre-Gate-2 Cost & Margin Shield,
-        Gate 2 (Grok-4.7 + Gemini Decision-1 Audit), and Gate 3 (Risk Sizing & Circuit Breaker),
-        then dispatches to Execution/Telegram.
-        """
         if not bypass_pre_gate2_shield:
             allowed = await self.portfolio.filter_anomalies_pre_gate2(
                 anomalies=[anomaly],
@@ -159,11 +445,24 @@ class BoltEngineOrchestrator:
                 now_utc=anomaly.timestamp_utc,
             )
             if not allowed:
+                await self._record_funnel_metrics(
+                    now_utc=anomaly.timestamp_utc,
+                    pre_gate2_shield_blocked=1,
+                )
                 return None
 
         verification, passed_gate2 = await self.gate2.verify_anomaly(anomaly)
         if not passed_gate2:
+            await self._record_funnel_metrics(
+                now_utc=anomaly.timestamp_utc,
+                gate2_vetoed=1,
+            )
             return None
+
+        await self._record_funnel_metrics(
+            now_utc=anomaly.timestamp_utc,
+            gate2_approved=1,
+        )
 
         approved_order = await self.gate3.evaluate_and_size(
             anomaly=anomaly,
@@ -184,11 +483,9 @@ class BoltEngineOrchestrator:
                 order=approved_order,
                 verification=verification,
             )
-            await self.telegram_c2.send_message(
-                f"[ORDER] Executed {self.settings.execution_mode.value} trade: "
-                f"{approved_order.order_id} {approved_order.venue.value} "
-                f"{approved_order.symbol_or_market_id} {approved_order.direction.value} "
-                f"size=${approved_order.position_size_usd}"
+            await self._record_funnel_metrics(
+                now_utc=anomaly.timestamp_utc,
+                trades_opened=1,
             )
         return approved_order
 
@@ -196,91 +493,489 @@ class BoltEngineOrchestrator:
         self,
         anomalies: list[MarketAnomalyDTO],
     ) -> list[ApprovedOrderDTO]:
-        """
-        Applies the 4-Layer Pre-Gate-2 Shield (including Top-2 ranking per scan cycle)
-        across a batch of Gate 1 anomalies and processes surviving candidates.
-        """
-        shielded = await self.portfolio.filter_anomalies_pre_gate2(
-            anomalies=anomalies,
-            risk_engine=self.gate3,
-        )
-        approved_orders: list[ApprovedOrderDTO] = []
-        for anomaly in shielded:
-            order = await self.process_anomaly_through_funnel(
-                anomaly, bypass_pre_gate2_shield=False
+        if not anomalies:
+            return []
+        async with self._funnel_lock:
+            shielded = await self.portfolio.filter_anomalies_pre_gate2(
+                anomalies=anomalies,
+                risk_engine=self.gate3,
             )
-            if order is not None:
-                approved_orders.append(order)
-        return approved_orders
+            blocked_count = max(0, len(anomalies) - len(shielded))
+            if blocked_count > 0:
+                await self._record_funnel_metrics(
+                    pre_gate2_shield_blocked=blocked_count
+                )
+            approved_orders: list[ApprovedOrderDTO] = []
+            for anomaly in shielded:
+                order = await self.process_anomaly_through_funnel(
+                    anomaly, bypass_pre_gate2_shield=False
+                )
+                if order is not None:
+                    approved_orders.append(order)
+            return approved_orders
 
     async def run_single_scan_cycle(self) -> int:
         hl_anomalies = await self.gate1.scan_hyperliquid()
+        await self._record_funnel_metrics(
+            hl_scanned=self.gate1.last_hl_scanned_count,
+            hl_passed_gate1=len(hl_anomalies),
+        )
         pm_anomalies = await self.gate1.scan_polymarket()
+        await self._record_funnel_metrics(
+            pm_scanned=self.gate1.last_pm_scanned_count,
+            pm_passed_gate1=len(pm_anomalies),
+        )
         all_anomalies = hl_anomalies + pm_anomalies
 
         await self.process_anomalies_batch(all_anomalies)
+        await self.reconcile_positions_once()
         return len(all_anomalies)
 
     async def reconcile_positions_once(self) -> None:
+        self._touch_heartbeat()
+        await self.pending_approval_repo.expire_stale()
         open_trades = await self.trade_repo.list_open_trades()
         if not open_trades:
             return
 
         live_prices: Dict[str, Decimal] = {}
-        if any(t.venue == VenueType.HYPERLIQUID for t in open_trades):
+        pm_token_prices: Dict[str, Decimal] = {}
+        resolved_markets: Dict[str, str] = {}
+        hl_clearinghouse_state: Optional[Dict[str, Any]] = None
+        hl_open_orders: Optional[List[Dict[str, Any]]] = None
+        hl_user_fills: Optional[List[Dict[str, Any]]] = None
+        pm_positions: Optional[List[Dict[str, Any]]] = None
+        pm_open_orders: Optional[List[Dict[str, Any]]] = None
+
+        hl_open = [t for t in open_trades if t.venue == VenueType.HYPERLIQUID]
+        if hl_open:
             hl_ctxs = await self.hl_client.fetch_meta_and_asset_ctxs()
             for ctx in hl_ctxs:
                 live_prices[ctx.coin] = (
                     ctx.mid_px if ctx.mid_px > Decimal("0") else ctx.mark_px
                 )
 
-        await self.portfolio.reconcile_open_positions(live_prices=live_prices)
+            if any(t.execution_mode != ExecutionMode.PAPER for t in hl_open):
+                earliest_ms = min(int(t.opened_at_utc.timestamp() * 1000) for t in hl_open)
+                try:
+                    hl_clearinghouse_state = await self.hl_client.fetch_clearinghouse_state()
+                except Exception as exc:
+                    logger.warning("[WARN] Live HL clearinghouseState fetch failed: %s", exc)
+                try:
+                    hl_open_orders = await self.hl_client.fetch_open_orders()
+                except Exception as exc:
+                    logger.warning("[WARN] Live HL openOrders fetch failed: %s", exc)
+                try:
+                    hl_user_fills = await self.hl_client.fetch_user_fills(
+                        start_time_ms=max(0, earliest_ms - 60_000)
+                    )
+                except Exception as exc:
+                    logger.warning("[WARN] Live HL userFills fetch failed: %s", exc)
 
-    async def run_forever(self) -> None:
-        await self.initialize()
-        stop_event = asyncio.Event()
+        pm_open = [t for t in open_trades if t.venue == VenueType.POLYMARKET]
+        if pm_open:
+            token_ids = [t.target_token_id for t in pm_open if t.target_token_id]
+            if token_ids:
+                try:
+                    pm_token_prices = await self.pm_client.fetch_midpoints_batch(token_ids)
+                except Exception as exc:
+                    logger.warning("[WARN] Polymarket midpoint batch fetch failed during reconcile: %s", exc)
+
+            seen_markets = {t.symbol_or_market_id for t in pm_open}
+            for market_id in seen_markets:
+                status_info = await self.pm_client.fetch_market_status(market_id)
+                if (
+                    status_info is not None
+                    and status_info.get("resolved")
+                    and status_info.get("winning_outcome")
+                ):
+                    resolved_markets[market_id] = str(status_info["winning_outcome"])
+
+            if any(t.execution_mode != ExecutionMode.PAPER for t in pm_open):
+                try:
+                    pm_positions = await self.pm_client.fetch_positions()
+                except Exception as exc:
+                    logger.warning("[WARN] Live Polymarket positions fetch failed: %s", exc)
+                try:
+                    pm_open_orders = await self.pm_client.fetch_open_orders()
+                except Exception as exc:
+                    logger.warning("[WARN] Live Polymarket open orders fetch failed: %s", exc)
+
+        cb_alert_text: Optional[str] = None
+        async with self._funnel_lock:
+            self._latest_live_prices = live_prices
+            self._latest_pm_token_prices = pm_token_prices
+
+            await self.portfolio.reconcile_open_positions(
+                live_prices=live_prices,
+                live_token_prices=pm_token_prices,
+                resolved_markets=resolved_markets,
+                hl_clearinghouse_state=hl_clearinghouse_state,
+                hl_open_orders=hl_open_orders,
+                hl_user_fills=hl_user_fills,
+                pm_positions=pm_positions,
+                pm_open_orders=pm_open_orders,
+            )
+
+            # Evaluate Rule 2 Daily Drawdown including live unrealized PnL across remaining open trades
+            remaining_open = await self.trade_repo.list_open_trades()
+            if remaining_open:
+                unrealized_pnl = await self.portfolio.calculate_unrealized_pnl(
+                    live_prices=live_prices,
+                    live_token_prices=pm_token_prices,
+                )
+                ledger = await self.ledger_repo.get_ledger(
+                    default_initial_equity_usd=self.settings.paper_initial_equity_usd
+                )
+                cb_state = await self.gate3.check_circuit_breaker(
+                    current_equity_usd=ledger.equity_usd,
+                    unrealized_pnl_usd=unrealized_pnl,
+                )
+                if cb_state.is_active:
+                    cb_alert_text = (
+                        f"[VETO] CIRCUIT BREAKER TRIGGERED DURING RECONCILIATION\n"
+                        f"Reason: {cb_state.reason}\n"
+                        f"Rolling 24h PnL (incl. unrealized): ${cb_state.rolling_24h_pnl_usd:.2f}"
+                    )
+
+        if cb_alert_text is not None:
+            await self.telegram_c2.send_message(cb_alert_text)
+
+    @staticmethod
+    def _latest_weekly_digest_slot(ref_now: datetime) -> datetime:
+        utc_now = (
+            ref_now.replace(tzinfo=timezone.utc)
+            if ref_now.tzinfo is None
+            else ref_now.astimezone(timezone.utc)
+        )
+        days_since_sunday = (utc_now.weekday() + 1) % 7
+        candidate = (utc_now - timedelta(days=days_since_sunday)).replace(
+            hour=23, minute=55, second=0, microsecond=0
+        )
+        if utc_now < candidate:
+            candidate = candidate - timedelta(days=7)
+        return candidate
+
+    @staticmethod
+    def _latest_monthly_digest_slot(ref_now: datetime) -> datetime:
+        utc_now = (
+            ref_now.replace(tzinfo=timezone.utc)
+            if ref_now.tzinfo is None
+            else ref_now.astimezone(timezone.utc)
+        )
+        candidate = utc_now.replace(day=1, hour=0, minute=5, second=0, microsecond=0)
+        if utc_now < candidate:
+            prev_month_end = utc_now.replace(
+                day=1, hour=0, minute=0, second=0, microsecond=0
+            ) - timedelta(days=1)
+            candidate = prev_month_end.replace(
+                day=1, hour=0, minute=5, second=0, microsecond=0
+            )
+        return candidate
+
+    @staticmethod
+    def _should_trigger_weekly_digest(
+        ref_now: datetime,
+        state: RiskStateDTO,
+        slot_dt: datetime,
+    ) -> bool:
+        if state.last_weekly_digest_utc is not None and state.last_weekly_digest_utc >= slot_dt:
+            return False
+        if ref_now.weekday() == 6 and (ref_now.hour, ref_now.minute) >= (23, 55):
+            return True
+        if state.last_weekly_digest_utc is not None and state.last_weekly_digest_utc < slot_dt:
+            return True
+        if (
+            state.last_weekly_digest_utc is None
+            and state.daily_equity_anchor_date_utc
+            and state.daily_equity_anchor_date_utc <= slot_dt.strftime("%Y-%m-%d")
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _should_trigger_monthly_digest(
+        ref_now: datetime,
+        state: RiskStateDTO,
+        slot_dt: datetime,
+    ) -> bool:
+        if state.last_monthly_digest_utc is not None and state.last_monthly_digest_utc >= slot_dt:
+            return False
+        if ref_now.day == 1 and (ref_now.hour, ref_now.minute) >= (0, 5):
+            return True
+        if state.last_monthly_digest_utc is not None and state.last_monthly_digest_utc < slot_dt:
+            return True
+        if (
+            state.last_monthly_digest_utc is None
+            and state.daily_equity_anchor_date_utc
+            and state.daily_equity_anchor_date_utc < slot_dt.strftime("%Y-%m-%d")
+        ):
+            return True
+        return False
+
+    async def check_and_send_digests_once(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, bool]:
+        """
+        Idempotently checks Weekly (Sunday >= 23:55 UTC) and Monthly (1st >= 00:05 UTC)
+        digest triggers persisted in `risk_state`, exporting windowed CSVs and sending
+        structured summaries + CSV attachments to Telegram.
+        """
+        raw_now = now_utc or datetime.now(timezone.utc)
+        ref_now = (
+            raw_now.replace(tzinfo=timezone.utc)
+            if raw_now.tzinfo is None
+            else raw_now.astimezone(timezone.utc)
+        )
+        ledger = await self.ledger_repo.get_ledger(
+            default_initial_equity_usd=self.settings.paper_initial_equity_usd
+        )
+        state = await self.risk_state_repo.get_or_init_risk_state(
+            default_equity_usd=ledger.equity_usd,
+            now_utc=ref_now,
+        )
+        triggered = {"weekly": False, "monthly": False}
+
+        weekly_slot = self._latest_weekly_digest_slot(ref_now)
+        if self._should_trigger_weekly_digest(ref_now, state, weekly_slot):
+            week_end = ref_now
+            week_start = ref_now - timedelta(days=7)
+            csv_path = f"{self.settings.reports_dir}/bolt_weekly_{weekly_slot.strftime('%Y%m%d')}.csv"
+            out_path, row_count = await export_audit_report_csv(
+                db_path=self.settings.sqlite_db_path,
+                output_csv_path=csv_path,
+                since_utc=week_start,
+                until_utc=week_end,
+            )
+            closed_trades = await self.trade_repo.list_closed_trades_in_window(
+                since_utc_iso=week_start.isoformat(),
+                until_utc_iso=week_end.isoformat(),
+            )
+            mean_brier = await self.brier_repo.get_mean_brier_score_in_window(
+                since_utc_iso=week_start.isoformat(),
+                until_utc_iso=week_end.isoformat(),
+            )
+            ai_calls = await self.verification_repo.count_ai_calls_in_window(
+                since_utc_iso=week_start.isoformat(),
+                until_utc_iso=week_end.isoformat(),
+            )
+            funnel = await self.funnel_metrics_repo.get_aggregated_metrics(
+                since_date_utc=week_start.strftime("%Y-%m-%d"),
+                until_date_utc=week_end.strftime("%Y-%m-%d"),
+            )
+            summary = TelegramBotC2.format_digest_summary_message(
+                period_label="WEEKLY",
+                period_range=(
+                    f"{week_start.strftime('%Y-%m-%d %H:%M')} to "
+                    f"{week_end.strftime('%Y-%m-%d %H:%M')} UTC"
+                ),
+                closed_trades=closed_trades,
+                mean_brier_score=mean_brier,
+                ai_calls_used=ai_calls,
+                funnel_metrics=funnel,
+                ledger=ledger,
+            )
+            await self.telegram_c2.send_message(summary)
+            await self.telegram_c2.send_document(
+                out_path,
+                caption=(
+                    f"[INFO] BOLT Weekly Audit CSV ({weekly_slot.strftime('%Y-%m-%d')}) "
+                    f"- {row_count} rows"
+                ),
+            )
+            state = state.model_copy(
+                update={"last_weekly_digest_utc": ref_now, "updated_at_utc": ref_now}
+            )
+            await self.risk_state_repo.save_risk_state(state)
+            triggered["weekly"] = True
+            logger.info(
+                "[INFO] Dispatched Weekly Digest CSV=%s rows=%d",
+                out_path,
+                row_count,
+            )
+
+        monthly_slot = self._latest_monthly_digest_slot(ref_now)
+        if self._should_trigger_monthly_digest(ref_now, state, monthly_slot):
+            month_end_excl = monthly_slot.replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            month_end = month_end_excl - timedelta(microseconds=1)
+            month_start = month_end.replace(
+                day=1, hour=0, minute=0, second=0, microsecond=0
+            )
+            csv_path = (
+                f"{self.settings.reports_dir}/bolt_monthly_{month_start.strftime('%Y%m')}.csv"
+            )
+            out_path, row_count = await export_audit_report_csv(
+                db_path=self.settings.sqlite_db_path,
+                output_csv_path=csv_path,
+                since_utc=month_start,
+                until_utc=month_end,
+            )
+            closed_trades = await self.trade_repo.list_closed_trades_in_window(
+                since_utc_iso=month_start.isoformat(),
+                until_utc_iso=month_end.isoformat(),
+            )
+            mean_brier = await self.brier_repo.get_mean_brier_score_in_window(
+                since_utc_iso=month_start.isoformat(),
+                until_utc_iso=month_end.isoformat(),
+            )
+            ai_calls = await self.verification_repo.count_ai_calls_in_window(
+                since_utc_iso=month_start.isoformat(),
+                until_utc_iso=month_end.isoformat(),
+            )
+            funnel = await self.funnel_metrics_repo.get_aggregated_metrics(
+                since_date_utc=month_start.strftime("%Y-%m-%d"),
+                until_date_utc=month_end.strftime("%Y-%m-%d"),
+            )
+            summary = TelegramBotC2.format_digest_summary_message(
+                period_label="MONTHLY",
+                period_range=(
+                    f"{month_start.strftime('%Y-%m-%d')} to "
+                    f"{month_end.strftime('%Y-%m-%d')} UTC"
+                ),
+                closed_trades=closed_trades,
+                mean_brier_score=mean_brier,
+                ai_calls_used=ai_calls,
+                funnel_metrics=funnel,
+                ledger=ledger,
+            )
+            await self.telegram_c2.send_message(summary)
+            await self.telegram_c2.send_document(
+                out_path,
+                caption=(
+                    f"[INFO] BOLT Monthly Audit CSV ({month_start.strftime('%Y-%m')}) "
+                    f"- {row_count} rows"
+                ),
+            )
+            state = state.model_copy(
+                update={"last_monthly_digest_utc": ref_now, "updated_at_utc": ref_now}
+            )
+            await self.risk_state_repo.save_risk_state(state)
+            triggered["monthly"] = True
+            logger.info(
+                "[INFO] Dispatched Monthly Digest CSV=%s rows=%d",
+                out_path,
+                row_count,
+            )
+
+        return triggered
+
+    async def run_forever(self, stop_event: Optional[asyncio.Event] = None) -> None:
+        if not self._initialized:
+            await self.initialize()
+
+        event = stop_event or asyncio.Event()
 
         async def _hl_loop() -> None:
-            while not stop_event.is_set():
+            while not event.is_set():
                 try:
                     anomalies = await self.gate1.scan_hyperliquid()
+                    await self._record_funnel_metrics(
+                        hl_scanned=self.gate1.last_hl_scanned_count,
+                        hl_passed_gate1=len(anomalies),
+                    )
                     await self.process_anomalies_batch(anomalies)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     logger.error("[ERROR] Hyperliquid scan loop error: %s", exc)
-                await asyncio.sleep(self.HYPERLIQUID_SCAN_INTERVAL_SEC)
+                await _wait_or_stop(event, self.HYPERLIQUID_SCAN_INTERVAL_SEC)
 
         async def _pm_loop() -> None:
-            while not stop_event.is_set():
+            while not event.is_set():
                 try:
                     anomalies = await self.gate1.scan_polymarket()
+                    await self._record_funnel_metrics(
+                        pm_scanned=self.gate1.last_pm_scanned_count,
+                        pm_passed_gate1=len(anomalies),
+                    )
                     await self.process_anomalies_batch(anomalies)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     logger.error("[ERROR] Polymarket scan loop error: %s", exc)
-                await asyncio.sleep(self.POLYMARKET_SCAN_INTERVAL_SEC)
+                await _wait_or_stop(event, self.POLYMARKET_SCAN_INTERVAL_SEC)
 
         async def _reconcile_loop() -> None:
-            while not stop_event.is_set():
+            while not event.is_set():
                 try:
                     await self.reconcile_positions_once()
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     logger.error("[ERROR] Portfolio reconciliation error: %s", exc)
-                await asyncio.sleep(self.RECONCILE_INTERVAL_SEC)
+                await _wait_or_stop(event, self.RECONCILE_INTERVAL_SEC)
 
+        async def _digest_loop() -> None:
+            while not event.is_set():
+                try:
+                    await self.check_and_send_digests_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error("[ERROR] Digest scheduler loop error: %s", exc)
+                await _wait_or_stop(event, self.DIGEST_CHECK_INTERVAL_SEC)
+
+        async def _telegram_loop() -> None:
+            try:
+                await self.telegram_c2.poll_updates_forever(stop_event=event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error("[ERROR] Telegram C2 polling loop error: %s", exc)
+
+        tasks = [
+            asyncio.create_task(_hl_loop(), name="bolt-hl-loop"),
+            asyncio.create_task(_pm_loop(), name="bolt-pm-loop"),
+            asyncio.create_task(_reconcile_loop(), name="bolt-reconcile-loop"),
+            asyncio.create_task(_digest_loop(), name="bolt-digest-loop"),
+            asyncio.create_task(_telegram_loop(), name="bolt-telegram-loop"),
+        ]
         try:
-            await asyncio.gather(_hl_loop(), _pm_loop(), _reconcile_loop())
-        finally:
-            await self.shutdown()
+            await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            event.set()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _register_signal_handlers(
+    loop: asyncio.AbstractEventLoop,
+    stop_event: asyncio.Event,
+) -> None:
+    def _on_signal(sig_name: str) -> None:
+        logger.info("[INFO] Received %s; initiating graceful BOLT shutdown...", sig_name)
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _on_signal, sig.name)
+        except (NotImplementedError, RuntimeError):
+            def _sync_handler(_signum: int, _frame: object, _name: str = sig.name) -> None:
+                loop.call_soon_threadsafe(_on_signal, _name)
+
+            try:
+                signal.signal(sig, _sync_handler)
+            except (ValueError, OSError):
+                pass
 
 
 async def async_main(run_once: bool = False) -> None:
     orchestrator = BoltEngineOrchestrator()
+    stop_event = asyncio.Event()
+    _register_signal_handlers(asyncio.get_running_loop(), stop_event)
+
     await orchestrator.initialize()
     try:
         if run_once:
             count = await orchestrator.run_single_scan_cycle()
             logger.info("[INFO] Single scan cycle completed. Anomalies found: %d", count)
         else:
-            await orchestrator.run_forever()
+            await orchestrator.run_forever(stop_event=stop_event)
     finally:
         await orchestrator.shutdown()
 

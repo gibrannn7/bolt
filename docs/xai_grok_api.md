@@ -60,7 +60,16 @@ Step 2A uses `grok-4.7` with `low` reasoning effort and native `x_search` + `web
             "type": "array",
             "items": { "type": "string" }
           },
-          "is_recycled_or_old_news": { "type": "boolean" }
+          "is_recycled_or_old_news": { "type": "boolean" },
+          "bull_arguments": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "bear_flaws_detected": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "audit_reasoning_trace": { "type": "string" }
         },
         "required": [
           "catalyst_found",
@@ -68,7 +77,10 @@ Step 2A uses `grok-4.7` with `low` reasoning effort and native `x_search` + `web
           "earliest_post_timestamp_utc",
           "age_in_minutes",
           "verifiable_source_urls",
-          "is_recycled_or_old_news"
+          "is_recycled_or_old_news",
+          "bull_arguments",
+          "bear_flaws_detected",
+          "audit_reasoning_trace"
         ],
         "additionalProperties": false
       }

@@ -24,9 +24,19 @@ class MarketAnomalyDTO(BaseModel):
         None,
         description="Polymarket CLOB NO token_id for BUY_NO execution",
     )
+    sz_decimals: Optional[int] = Field(
+        None,
+        ge=0,
+        le=18,
+        description="Hyperliquid integer lot-size decimals (0 for whole-unit coins)",
+    )
+    tick_size: Decimal = Field(
+        Decimal("0.01"),
+        description="Polymarket minimum_tick_size or venue price tick step",
+    )
     sz_decimals_or_tick: Decimal = Field(
         Decimal("0.01"),
-        description="Size decimals (HL) or minimum_tick_size (Polymarket)",
+        description="Size step (HL) or minimum_tick_size (Polymarket) retained for compatibility",
     )
     current_price: Decimal
     rvol_ratio: float = Field(..., description="Relative volume vs 20-period mean")
@@ -54,8 +64,36 @@ class MarketAnomalyDTO(BaseModel):
         None,
         description="Polymarket hours left",
     )
+    market_volume_usd: Optional[Decimal] = Field(
+        None,
+        description="Observed market USD volume for Layer 3 ranking",
+    )
+    neg_risk: bool = Field(
+        False,
+        description="Polymarket neg_risk multi-outcome market flag",
+    )
     bid_ask_spread: Decimal
     proposed_direction: SignalDirection
+    spot_perp_basis_pct: Optional[float] = Field(
+        None,
+        description="Spot-perp basis %: ((mark_px - oracle_px) / oracle_px) * 100.0",
+    )
+    funding_rate_1h_delta: Optional[float] = Field(
+        None,
+        description="1h change in Hyperliquid hourly funding rate",
+    )
+    vwap_zscore: Optional[float] = Field(
+        None,
+        description="Distance from Daily VWAP in volume-weighted standard deviations",
+    )
+    clv_ratio: Optional[float] = Field(
+        None,
+        description="Directional Close Location Value ratio on trigger 15m candle",
+    )
+    pm_price_delta_1h: Optional[float] = Field(
+        None,
+        description="Polymarket 1h YES midpoint price shift",
+    )
 
 
 class CatalystExtractionDTO(BaseModel):
@@ -94,6 +132,11 @@ class AIVerificationResultDTO(BaseModel):
     red_team_penalty: int = Field(..., ge=0, le=100)
     estimated_win_probability: float = Field(..., ge=0.0, le=1.0)
     final_confidence_score: int = Field(..., ge=0, le=100)
+    ai_latency_ms: Optional[int] = Field(
+        None,
+        ge=0,
+        description="Total Gate 2 AI wall-clock latency in milliseconds",
+    )
 
 
 class ApprovedOrderDTO(BaseModel):
@@ -115,9 +158,27 @@ class ApprovedOrderDTO(BaseModel):
         None,
         description="Polymarket resolved YES or NO token ID for order execution",
     )
+    sz_decimals: Optional[int] = Field(
+        None,
+        ge=0,
+        le=18,
+        description="Hyperliquid integer lot-size decimals for exact price & size rounding",
+    )
+    tick_size: Decimal = Field(
+        Decimal("0.01"),
+        description="Polymarket minimum_tick_size for exact CLOB price rounding",
+    )
     sz_decimals_or_tick: Decimal = Field(
         Decimal("0.01"),
         description="Precision rounding step for venue execution",
+    )
+    initial_atr_14: Optional[Decimal] = Field(
+        None,
+        description="Initial ATR-14 captured at entry for trailing stop calculations",
+    )
+    neg_risk: bool = Field(
+        False,
+        description="Polymarket neg_risk flag for live order signing",
     )
     bid_ask_spread: Decimal = Field(
         Decimal("0.0"),
@@ -136,6 +197,33 @@ class AccountLedgerDTO(BaseModel):
     updated_at_utc: datetime
 
 
+class RiskStateDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    circuit_breaker_until_utc: Optional[datetime] = None
+    circuit_breaker_reason: str = ""
+    last_loss_streak_closed_at_utc: Optional[datetime] = None
+    daily_equity_anchor_usd: Decimal = Decimal("100.00")
+    daily_equity_anchor_date_utc: str = ""
+    last_weekly_digest_utc: Optional[datetime] = None
+    last_monthly_digest_utc: Optional[datetime] = None
+    updated_at_utc: datetime
+
+
+class FunnelMetricsDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    metric_date_utc: str
+    hl_scanned: int = 0
+    hl_passed_gate1: int = 0
+    pm_scanned: int = 0
+    pm_passed_gate1: int = 0
+    pre_gate2_shield_blocked: int = 0
+    gate2_approved: int = 0
+    gate2_vetoed: int = 0
+    trades_opened: int = 0
+
+
 class OISnapshotDTO(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -144,6 +232,18 @@ class OISnapshotDTO(BaseModel):
     timestamp_epoch_ms: int
     open_interest: float
     mark_px: float
+    funding_rate: float = 0.0
+
+
+class PolymarketSnapshotDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: Optional[int] = None
+    market_id: str
+    timestamp_epoch_ms: int
+    yes_midpoint: float
+    volume_24h: float = 0.0
+    volume_total: Optional[float] = None
 
 
 class TradeRecordDTO(BaseModel):
@@ -170,6 +270,31 @@ class TradeRecordDTO(BaseModel):
     close_reason: Optional[str] = None
     opened_at_utc: datetime
     closed_at_utc: Optional[datetime] = None
+    target_token_id: Optional[str] = None
+    initial_atr_14: Optional[Decimal] = None
+    trailing_be_activated: bool = False
+    margin_locked_usd: Decimal = Decimal("0.0")
+    sz_decimals: Optional[int] = None
+    tick_size: Decimal = Decimal("0.01")
+    neg_risk: bool = False
+    exchange_order_id: Optional[str] = None
+    sl_order_id: Optional[str] = None
+    tp_order_id: Optional[str] = None
+    cloid: Optional[str] = None
+    filled_units: Optional[Decimal] = None
+
+
+class PendingApprovalDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    order_id: str
+    anomaly: MarketAnomalyDTO
+    verification: AIVerificationResultDTO
+    order: ApprovedOrderDTO
+    created_at_utc: datetime
+    expires_at_utc: datetime
+    status: str = "PENDING"
+    resolution_reason: Optional[str] = None
 
 
 class BrierTrackingDTO(BaseModel):
@@ -229,8 +354,11 @@ class PolymarketCandidateDTO(BaseModel):
     midpoint_yes: Decimal
     spread_yes: Decimal
     volume_usd: Decimal
+    volume_24h_usd: Decimal = Decimal("0")
+    liquidity_usd: Decimal = Decimal("0")
     hours_to_resolution: float
     minimum_tick_size: Decimal = Decimal("0.01")
+    neg_risk: bool = False
 
 
 class CircuitBreakerStateDTO(BaseModel):

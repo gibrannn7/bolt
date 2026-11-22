@@ -15,12 +15,19 @@ BOLT is a capital-efficient, production-grade quantitative trading and predictio
                                        v
 +-------------------------------------------------------------------------------+
 | GATE 1: DETERMINISTIC QUANT & MICROSTRUCTURE FILTER (Vectorized Python/NumPy) |
-| - Hyperliquid (5m scan): 24h Vol >= $2M, RVOL >= 2.5x, 1h OI Delta >= +5.0%,  |
-|   Daily VWAP distance bounds, Hourly Funding filter, BTC 1h Macro Guard       |
+| - Hyperliquid (5m scan): 24h Vol >= $2M, RVOL >= 2.2x, 1h OI Delta >= +3.0%,  |
+|   15m Liq Guard, CLV >= 0.60, Basis +/-0.45%, 2.2-Sigma VWAP, BTC Macro Guard |
 | - Polymarket (10m scan): 6h <= Resolution <= 72h, Vol >= $25k, Spread <= $0.03|
-|   Implied Probability in [$0.15, $0.85]                                       |
+|   Implied Prob in [$0.15, $0.85], 1h Shift >= 3c or 1h Cumul Vol >= $5k       |
 +-------------------------------------------------------------------------------+
                                        | (Top ~2% microstructure anomalies)
+                                       v
++-------------------------------------------------------------------------------+
+| 4-LAYER PRE-GATE-2 COST & MARGIN SHIELD (Pure Python, $0 Cost)                |
+| - Circuit Breaker & Margin/Pending-Reserve Guard (Open < 3, Avail >= $10)     |
+| - 180m Per-Symbol Cooldown, Top-2 per Scan Ranking, Max 12 Paid AI Calls/24h  |
++-------------------------------------------------------------------------------+
+                                       |
                                        v
 +-------------------------------------------------------------------------------+
 | GATE 2: HYBRID ADVERSARIAL AI CATALYST & CALIBRATED PROBABILITY ENGINE        |
@@ -35,12 +42,12 @@ BOLT is a capital-efficient, production-grade quantitative trading and predictio
                                        v
 +-------------------------------------------------------------------------------+
 | GATE 3: MATHEMATICAL RISK ENGINE, EXCHANGE FLOORS & 24H CIRCUIT BREAKER       |
-| - Hyperliquid: 2.0% equity risk at 1.8x ATR-14 SL, 3.0x TP (1:3 R:R),         |
-|   2.0x hard leverage cap, $10.00 min notional floor (<= 3.0% risk cap),       |
-|   and automatic breakeven trailing stop at +1.5x SL distance                  |
+| - Hyperliquid: 2.0% equity risk at 1.8x closed-candle ATR-14 SL, 2.0x TP      |
+|   (1:2 R:R), 2.0x hard leverage cap, 35% max margin/trade, $10.00 min floor   |
+|   (<= 3.0% risk cap), trailing BE stop at +1.25x SL (+ fees & 4 bps slippage) |
 | - Polymarket: Symmetric BUY_YES / BUY_NO Quarter-Kelly sizing (edge >= 0.12,  |
-|   5.0% max bankroll cap, minimum 5 shares and $1.00 notional floor)           |
-| - Circuit Breaker: 24h lock on 3 consecutive losses or <= -5.0% 24h drawdown  |
+|   5.0% max bankroll cap, fair-value TP 0.85x edge, 0.25x SL, >= 5 shares/$1)  |
+| - Circuit Breaker: 24h lock on 3 losses (< -0.2% eq) or <= -5.0% 24h drawdown |
 +-------------------------------------------------------------------------------+
                                        |
                                        v
@@ -76,6 +83,7 @@ bolt/
 │   ├── domain/
 │   │   ├── enums.py                 # VenueType, SignalDirection, ExecutionMode, OrderStatus
 │   │   ├── dtos.py                  # Immutable Pydantic v2 DTOs (frozen=True)
+│   │   ├── precision.py             # Hyperliquid 5-sig-fig & Polymarket tick rounding helpers
 │   │   └── interfaces.py            # Protocols and Abstract Base Classes
 │   ├── use_cases/
 │   │   ├── gate1_quant_filter.py    # Vectorized RVOL, OI delta, VWAP, ATR-14, Spread filters
@@ -85,7 +93,8 @@ bolt/
 │   └── infrastructure/
 │       ├── db/
 │       │   ├── sqlite_client.py     # Async SQLite connection manager (PRAGMA journal_mode=WAL)
-│       │   └── repositories.py      # CRUD for account_ledger, hl_oi_snapshots, anomalies, trades
+│       │   ├── repositories.py      # CRUD for account_ledger, hl_oi_snapshots, anomalies, trades
+│       │   └── audit_exporter.py    # CSV post-mortem exporter with formula-injection hardening
 │       ├── venues/
 │       │   ├── hyperliquid_client.py# Hyperliquid Info/Exchange client with Semaphore(3) throttling
 │       │   └── polymarket_client.py # Polymarket Gamma/CLOB batch client with DoH fallback
@@ -99,9 +108,11 @@ bolt/
     │   ├── test_dtos.py
     │   ├── test_gate1_math.py
     │   ├── test_gate2_verifier.py
-    │   └── test_gate3_risk.py
+    │   ├── test_gate3_risk.py
+    │   └── test_live_execution.py
     └── integration/
-        └── test_paper_execution.py
+        ├── test_paper_execution.py
+        └── test_live_hardening.py
 ```
 
 ---
@@ -138,6 +149,10 @@ Key configuration variables in `.env`:
 | `PAPER_INITIAL_EQUITY_USD` | `100.00` | Starting dynamic ledger equity in USD |
 | `HL_TAKER_FEE_BPS` | `3.5` | Hyperliquid taker fee in basis points (`0.035%`) |
 | `HL_MIN_ORDER_USD` | `10.00` | Hyperliquid minimum exchange order notional (`$10.00`) |
+| `HL_MIN_RVOL` | `2.2` | Gate 1 Hyperliquid minimum 15m Relative Volume multiple |
+| `HL_MIN_OI_DELTA_1H` | `0.03` | Gate 1 Hyperliquid minimum 1h Open Interest expansion (`+3.0%`) |
+| `TP_SL_RATIO` | `2.0` | Gate 3 Hyperliquid Take-Profit to Stop-Loss ratio (`1:2 R:R`) |
+| `TRAILING_BE_MULTIPLIER` | `1.25` | Trailing breakeven activation threshold (`+1.25x SL + 4 bps slippage`) |
 | `POLYMARKET_MIN_SHARES` | `5.0` | Polymarket minimum order size in outcome shares |
 | `CUSTOM_DNS_DOH_URL` | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS resolver for sinkholed networks |
 | `XAI_API_KEY` | `""` | xAI API key for Step 2A `grok-4.7` live search (`MOCK` for $0 smoke mode) |
@@ -147,6 +162,7 @@ Key configuration variables in `.env`:
 | `GEMINI_DECISION_MODEL` | `gemini-decision-1` | Google Decisions API model identifier |
 | `TELEGRAM_BOT_TOKEN` | `""` | Telegram Bot token for Command & Control notifications |
 | `TELEGRAM_CHAT_ID` | `""` | Authorized Telegram chat ID |
+| `TELEGRAM_ALLOWED_USER_ID` | `""` | Authorized Telegram sender user ID (required for live modes and group chats) |
 
 ---
 
@@ -184,7 +200,7 @@ python scripts/live_smoke_test.py
 To join `anomalies`, `ai_verifications`, `trades`, `brier_tracking`, and `account_ledger` into `reports/bolt_audit_report.csv` (or trigger via `/export` in Telegram):
 
 ```bash
-python scripts/export_audit_report.py --db bolt_state.db --out reports/bolt_audit_report.csv
+python scripts/export_audit_report.py --db data/bolt.db --out reports/bolt_audit_report.csv
 ```
 
 ### Run the Main Engine
@@ -195,4 +211,27 @@ python main.py --once
 
 # Run continuous production event loops (5m Hyperliquid / 10m Polymarket / 60s Reconciliation)
 python main.py
+```
+
+---
+
+## 5. Docker & Linux VPS 24/7 Deployment (2vCPU / 2GB RAM)
+
+BOLT ships with a multi-stage `Dockerfile` (`python:3.12-slim`, non-root `boltuser`) and `docker-compose.yml` capped at `1024m` RAM with rotating JSON logs (`max-size: 10m`, `max-file: 3`). SQLite WAL persistence is mounted at the directory level (`./data:/app/data`) so `.db`, `-wal`, and `-shm` files are safely persisted together.
+
+```bash
+# 1. Build and start the 24/7 background container
+docker compose up -d --build
+
+# 2. Monitor live container logs
+docker compose logs -f --tail=100 bolt
+
+# 3. Run the $0 Live Market Smoke Test inside the container
+docker compose run --rm bolt python scripts/live_smoke_test.py
+
+# 4. Export the Post-Mortem Audit CSV from the running container
+docker compose exec bolt python scripts/export_audit_report.py
+
+# 5. Pull latest updates from GitHub on the VPS and redeploy
+git pull && docker compose up -d --build
 ```

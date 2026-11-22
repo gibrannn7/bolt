@@ -1,7 +1,62 @@
+import logging
+import re
 from decimal import Decimal
-from pydantic import Field
+from typing import Iterable, List
+from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from src.domain.enums import ExecutionMode
+
+
+_TELEGRAM_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]{10,}")
+_HEX_PRIVATE_KEY_RE = re.compile(r"\b(?:0x)?[0-9a-fA-F]{64}\b")
+_EVM_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+_ZERO_EVM_ADDRESS = "0x0000000000000000000000000000000000000000"
+
+
+def _is_valid_non_zero_evm_address(address: str) -> bool:
+    cleaned = address.strip()
+    if not _EVM_ADDRESS_RE.match(cleaned):
+        return False
+    return cleaned.lower() != _ZERO_EVM_ADDRESS
+
+
+class SecretRedactingFilter(logging.Filter):
+    """
+    Logging filter that scrubs Telegram bot tokens, 64-hex private keys,
+    and configured secret strings before log records are emitted.
+    """
+
+    def __init__(self, extra_secrets: Iterable[str] = ()) -> None:
+        super().__init__()
+        self._secrets: List[str] = [
+            s.strip() for s in extra_secrets if s and len(s.strip()) >= 6 and s.strip().upper() != "MOCK"
+        ]
+
+    def _scrub_text(self, text: str) -> str:
+        cleaned = _TELEGRAM_TOKEN_RE.sub("bot<REDACTED>", text)
+        cleaned = _HEX_PRIVATE_KEY_RE.sub("<REDACTED_KEY>", cleaned)
+        for secret in self._secrets:
+            if secret in cleaned:
+                cleaned = cleaned.replace(secret, "<REDACTED>")
+        return cleaned
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            scrubbed = self._scrub_text(rendered)
+            if scrubbed != rendered:
+                record.msg = scrubbed
+                record.args = None
+        except Exception:
+            if isinstance(record.msg, str):
+                record.msg = self._scrub_text(record.msg)
+        return True
+
+
+def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
+    """Standalone helper for sanitizing exception strings before logging."""
+    flt = SecretRedactingFilter(extra_secrets=extra_secrets)
+    return flt._scrub_text(text)
 
 
 class Settings(BaseSettings):
@@ -19,10 +74,6 @@ class Settings(BaseSettings):
     paper_initial_equity_usd: Decimal = Field(
         default=Decimal("100.00"),
         alias="PAPER_INITIAL_EQUITY_USD",
-    )
-    initial_account_equity_usd: Decimal = Field(
-        default=Decimal("100.00"),
-        alias="INITIAL_ACCOUNT_EQUITY_USD",
     )
     max_margin_allocation_per_trade_pct: Decimal = Field(
         default=Decimal("0.35"),
@@ -48,8 +99,8 @@ class Settings(BaseSettings):
         default="0x0000000000000000000000000000000000000000",
         alias="HYPERLIQUID_WALLET_ADDRESS",
     )
-    hyperliquid_private_key: str = Field(
-        default="",
+    hyperliquid_private_key: SecretStr = Field(
+        default=SecretStr(""),
         alias="HYPERLIQUID_PRIVATE_KEY",
     )
     hl_taker_fee_bps: Decimal = Field(
@@ -60,13 +111,39 @@ class Settings(BaseSettings):
         default=Decimal("10.00"),
         alias="HL_MIN_ORDER_USD",
     )
-    polymarket_private_key: str = Field(
-        default="",
+    hl_min_rvol: float = Field(
+        default=2.2,
+        gt=0.0,
+        alias="HL_MIN_RVOL",
+    )
+    hl_min_oi_delta_1h: float = Field(
+        default=0.03,
+        ge=0.0,
+        alias="HL_MIN_OI_DELTA_1H",
+    )
+    tp_sl_ratio: Decimal = Field(
+        default=Decimal("2.0"),
+        gt=Decimal("0"),
+        alias="TP_SL_RATIO",
+    )
+    trailing_be_multiplier: Decimal = Field(
+        default=Decimal("1.25"),
+        gt=Decimal("0"),
+        alias="TRAILING_BE_MULTIPLIER",
+    )
+    polymarket_private_key: SecretStr = Field(
+        default=SecretStr(""),
         alias="POLYMARKET_PRIVATE_KEY",
     )
     polymarket_funder_address: str = Field(
         default="0x0000000000000000000000000000000000000000",
         alias="POLYMARKET_FUNDER_ADDRESS",
+    )
+    polymarket_signature_type: int = Field(
+        default=1,
+        ge=0,
+        le=2,
+        alias="POLYMARKET_SIGNATURE_TYPE",
     )
     polymarket_min_shares: Decimal = Field(
         default=Decimal("5.0"),
@@ -76,8 +153,8 @@ class Settings(BaseSettings):
         default="https://cloudflare-dns.com/dns-query",
         alias="CUSTOM_DNS_DOH_URL",
     )
-    xai_api_key: str = Field(
-        default="",
+    xai_api_key: SecretStr = Field(
+        default=SecretStr(""),
         alias="XAI_API_KEY",
     )
     xai_model: str = Field(
@@ -88,8 +165,8 @@ class Settings(BaseSettings):
         default="low",
         alias="XAI_SEARCH_EFFORT",
     )
-    gemini_api_key: str = Field(
-        default="",
+    gemini_api_key: SecretStr = Field(
+        default=SecretStr(""),
         alias="GEMINI_API_KEY",
     )
     gemini_decision_model: str = Field(
@@ -100,17 +177,29 @@ class Settings(BaseSettings):
         default="https://generativelanguage.googleapis.com/v1beta/decisions",
         alias="GEMINI_DECISIONS_URL",
     )
-    telegram_bot_token: str = Field(
-        default="",
+    telegram_bot_token: SecretStr = Field(
+        default=SecretStr(""),
         alias="TELEGRAM_BOT_TOKEN",
     )
     telegram_chat_id: str = Field(
         default="",
         alias="TELEGRAM_CHAT_ID",
     )
+    telegram_allowed_user_id: str = Field(
+        default="",
+        alias="TELEGRAM_ALLOWED_USER_ID",
+    )
     sqlite_db_path: str = Field(
-        default="bolt_state.db",
-        alias="SQLITE_DB_PATH",
+        default="data/bolt.db",
+        validation_alias=AliasChoices("SQLITE_DB_PATH", "DB_PATH"),
+    )
+    reports_dir: str = Field(
+        default="reports",
+        alias="REPORTS_DIR",
+    )
+    logs_dir: str = Field(
+        default="logs",
+        alias="LOGS_DIR",
     )
     hyperliquid_allocation_pct: float = Field(
         default=0.70,
@@ -136,10 +225,120 @@ class Settings(BaseSettings):
         default="https://clob.polymarket.com",
         alias="POLYMARKET_CLOB_URL",
     )
+    polymarket_data_url: str = Field(
+        default="https://data-api.polymarket.com",
+        alias="POLYMARKET_DATA_URL",
+    )
     xai_responses_url: str = Field(
         default="https://api.x.ai/v1/responses",
         alias="XAI_RESPONSES_URL",
     )
+
+    @property
+    def db_path(self) -> str:
+        return self.sqlite_db_path
+
+    def get_xai_api_key(self) -> str:
+        return self.xai_api_key.get_secret_value().strip()
+
+    def get_gemini_api_key(self) -> str:
+        return self.gemini_api_key.get_secret_value().strip()
+
+    def get_telegram_bot_token(self) -> str:
+        return self.telegram_bot_token.get_secret_value().strip()
+
+    def get_hyperliquid_private_key(self) -> str:
+        return self.hyperliquid_private_key.get_secret_value().strip()
+
+    def get_polymarket_private_key(self) -> str:
+        return self.polymarket_private_key.get_secret_value().strip()
+
+    def iter_secret_values(self) -> List[str]:
+        return [
+            self.get_hyperliquid_private_key(),
+            self.get_polymarket_private_key(),
+            self.get_xai_api_key(),
+            self.get_gemini_api_key(),
+            self.get_telegram_bot_token(),
+        ]
+
+    @model_validator(mode="after")
+    def _validate_startup_config(self) -> "Settings":
+        self.validate_live_readiness()
+        return self
+
+    def validate_live_readiness(self) -> None:
+        """
+        Startup validator rejecting invalid allocation splits and failing fast if
+        SEMI_AUTO or FULL_AUTO modes are requested without required private keys,
+        non-zero wallet addresses, live XAI_API_KEY, or Telegram C2 credentials.
+        """
+        if (
+            self.hyperliquid_allocation_pct < 0.0
+            or self.polymarket_allocation_pct < 0.0
+            or (self.hyperliquid_allocation_pct + self.polymarket_allocation_pct) > 1.0001
+        ):
+            raise ValueError(
+                "HYPERLIQUID_ALLOCATION_PCT + POLYMARKET_ALLOCATION_PCT must be within [0.0, 1.0]"
+            )
+
+        if (
+            self.telegram_chat_id.strip().startswith("-")
+            and not self.telegram_allowed_user_id.strip()
+        ):
+            raise ValueError(
+                "TELEGRAM_ALLOWED_USER_ID is required when TELEGRAM_CHAT_ID is a group chat"
+            )
+
+        if self.execution_mode == ExecutionMode.PAPER:
+            return
+
+        if not self.get_xai_api_key() or self.get_xai_api_key().upper() == "MOCK":
+            raise ValueError(
+                "XAI_API_KEY must be configured with a live key for SEMI_AUTO/FULL_AUTO modes"
+            )
+        if (
+            not self.get_telegram_bot_token()
+            or not self.telegram_chat_id.strip()
+            or not self.telegram_allowed_user_id.strip()
+        ):
+            raise ValueError(
+                "TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, and TELEGRAM_ALLOWED_USER_ID "
+                "are required for SEMI_AUTO/FULL_AUTO modes"
+            )
+
+        hl_key = self.get_hyperliquid_private_key()
+        pm_key = self.get_polymarket_private_key()
+        if not hl_key and not pm_key:
+            raise ValueError(
+                "At least one venue private key (HYPERLIQUID_PRIVATE_KEY or POLYMARKET_PRIVATE_KEY) "
+                "must be configured for SEMI_AUTO/FULL_AUTO modes"
+            )
+        if hl_key and not _is_valid_non_zero_evm_address(self.hyperliquid_wallet_address):
+            raise ValueError(
+                "HYPERLIQUID_WALLET_ADDRESS must be a valid non-zero 42-char 0x address when HYPERLIQUID_PRIVATE_KEY is set"
+            )
+        if pm_key and not _is_valid_non_zero_evm_address(self.polymarket_funder_address):
+            raise ValueError(
+                "POLYMARKET_FUNDER_ADDRESS must be a valid non-zero 42-char 0x address when POLYMARKET_PRIVATE_KEY is set"
+            )
+
+
+def install_secret_redaction_filter(settings: Settings) -> SecretRedactingFilter:
+    """Attaches a SecretRedactingFilter to the root logger and all its handlers."""
+    redactor = SecretRedactingFilter(extra_secrets=settings.iter_secret_values())
+    root_logger = logging.getLogger()
+    # Replace any previously installed SecretRedactingFilter to stay idempotent
+    root_logger.filters = [
+        f for f in root_logger.filters if not isinstance(f, SecretRedactingFilter)
+    ]
+    root_logger.addFilter(redactor)
+    for handler in root_logger.handlers:
+        handler.filters = [
+            f for f in handler.filters if not isinstance(f, SecretRedactingFilter)
+        ]
+        handler.addFilter(redactor)
+    return redactor
 
 
 def get_settings() -> Settings:

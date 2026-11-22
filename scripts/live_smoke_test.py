@@ -12,7 +12,6 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from scripts.export_audit_report import export_audit_report_csv
 from src.config.settings import Settings
 from src.domain.dtos import (
     CandleDTO,
@@ -21,12 +20,16 @@ from src.domain.dtos import (
     PolymarketCandidateDTO,
 )
 from src.domain.enums import ExecutionMode, SignalDirection, VenueType
+from src.domain.precision import hyperliquid_size_quantum
+from src.infrastructure.db.audit_exporter import export_audit_report_csv
 from src.infrastructure.db.repositories import (
     AIVerificationRepository,
     AccountLedgerRepository,
     AnomalyRepository,
     BrierRepository,
     OISnapshotRepository,
+    PolymarketSnapshotRepository,
+    RiskStateRepository,
     TradeRepository,
 )
 from src.infrastructure.db.sqlite_client import SQLiteClient
@@ -61,10 +64,14 @@ def _build_offline_polymarket_fallback_transport(now_utc: datetime) -> httpx.Moc
             "outcomePrices": '["0.46", "0.54"]',
             "clobTokenIds": '["tok-yes-901001", "tok-no-901001"]',
             "volume": "184500.00",
+            "volume24hr": "62000.00",
+            "liquidityNum": "32000.00",
             "endDate": (now_utc + timedelta(hours=36)).isoformat().replace("+00:00", "Z"),
             "orderPriceMinTickSize": "0.01",
             "closed": False,
             "active": True,
+            "enableOrderBook": True,
+            "acceptingOrders": True,
         },
         {
             "id": "901002",
@@ -74,10 +81,14 @@ def _build_offline_polymarket_fallback_transport(now_utc: datetime) -> httpx.Moc
             "outcomePrices": '["0.62", "0.38"]',
             "clobTokenIds": '["tok-yes-901002", "tok-no-901002"]',
             "volume": "92300.00",
+            "volume24hr": "41000.00",
+            "liquidityNum": "24000.00",
             "endDate": (now_utc + timedelta(hours=18)).isoformat().replace("+00:00", "Z"),
             "orderPriceMinTickSize": "0.01",
             "closed": False,
             "active": True,
+            "enableOrderBook": True,
+            "acceptingOrders": True,
         },
         {
             "id": "901003",
@@ -87,10 +98,14 @@ def _build_offline_polymarket_fallback_transport(now_utc: datetime) -> httpx.Moc
             "outcomePrices": '["0.38", "0.62"]',
             "clobTokenIds": '["tok-yes-901003", "tok-no-901003"]',
             "volume": "310000.00",
+            "volume24hr": "95000.00",
+            "liquidityNum": "48000.00",
             "endDate": (now_utc + timedelta(hours=28)).isoformat().replace("+00:00", "Z"),
             "orderPriceMinTickSize": "0.01",
             "closed": False,
             "active": True,
+            "enableOrderBook": True,
+            "acceptingOrders": True,
         },
         {
             "id": "901004",
@@ -100,10 +115,14 @@ def _build_offline_polymarket_fallback_transport(now_utc: datetime) -> httpx.Moc
             "outcomePrices": '["0.54", "0.46"]',
             "clobTokenIds": '["tok-yes-901004", "tok-no-901004"]',
             "volume": "67800.00",
+            "volume24hr": "34000.00",
+            "liquidityNum": "19000.00",
             "endDate": (now_utc + timedelta(hours=42)).isoformat().replace("+00:00", "Z"),
             "orderPriceMinTickSize": "0.01",
             "closed": False,
             "active": True,
+            "enableOrderBook": True,
+            "acceptingOrders": True,
         },
         {
             "id": "901005",
@@ -113,10 +132,14 @@ def _build_offline_polymarket_fallback_transport(now_utc: datetime) -> httpx.Moc
             "outcomePrices": '["0.71", "0.29"]',
             "clobTokenIds": '["tok-yes-901005", "tok-no-901005"]',
             "volume": "145200.00",
+            "volume24hr": "55000.00",
+            "liquidityNum": "30000.00",
             "endDate": (now_utc + timedelta(hours=60)).isoformat().replace("+00:00", "Z"),
             "orderPriceMinTickSize": "0.01",
             "closed": False,
             "active": True,
+            "enableOrderBook": True,
+            "acceptingOrders": True,
         },
     ]
 
@@ -153,16 +176,17 @@ async def run_live_smoke_test() -> None:
     print("[INFO] BOLT LIVE MARKET SMOKE TEST ($100.00 DYNAMIC LEDGER + FEE/MFE/MAE + AUDIT EXPORT)")
     print("=" * 96)
 
-    smoke_db_path = ROOT_DIR / "bolt_smoke_test.db"
+    smoke_db_path = ROOT_DIR / "data" / "bolt_smoke_test.db"
+    smoke_db_path.parent.mkdir(parents=True, exist_ok=True)
     for suffix in ("", "-wal", "-shm"):
         p = Path(f"{smoke_db_path}{suffix}")
         if p.exists():
             p.unlink()
 
     settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         EXECUTION_MODE=ExecutionMode.PAPER,
         PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
-        INITIAL_ACCOUNT_EQUITY_USD=Decimal("100.00"),
         XAI_API_KEY="MOCK",
         GEMINI_API_KEY="",
         SQLITE_DB_PATH=str(smoke_db_path),
@@ -173,7 +197,9 @@ async def run_live_smoke_test() -> None:
     journal_mode = await db_client.get_journal_mode()
 
     ledger_repo = AccountLedgerRepository(db_client)
+    risk_state_repo = RiskStateRepository(db_client)
     oi_repo = OISnapshotRepository(db_client)
+    pm_snapshot_repo = PolymarketSnapshotRepository(db_client)
     anomaly_repo = AnomalyRepository(db_client)
     verif_repo = AIVerificationRepository(db_client)
     trade_repo = TradeRepository(db_client)
@@ -189,7 +215,13 @@ async def run_live_smoke_test() -> None:
 
     hl_client = HyperliquidClient(settings=settings, oi_repository=oi_repo)
     pm_client = PolymarketClient(settings=settings, max_retries=2, base_backoff_sec=0.3)
-    gate1 = Gate1QuantFilter(hyperliquid_client=hl_client, polymarket_client=pm_client)
+    gate1 = Gate1QuantFilter(
+        hyperliquid_client=hl_client,
+        polymarket_client=pm_client,
+        pm_snapshot_repo=pm_snapshot_repo,
+        hl_min_rvol=settings.hl_min_rvol,
+        hl_min_oi_delta_1h=settings.hl_min_oi_delta_1h,
+    )
     gate2 = Gate2AIVerifier(
         llm_router=None,
         anomaly_repo=anomaly_repo,
@@ -201,11 +233,14 @@ async def run_live_smoke_test() -> None:
     gate3 = Gate3RiskEngine(
         trade_repo=trade_repo,
         ledger_repo=ledger_repo,
+        risk_state_repo=risk_state_repo,
         starting_daily_equity_usd=settings.paper_initial_equity_usd,
         hl_min_order_usd=settings.hl_min_order_usd,
         polymarket_min_shares=settings.polymarket_min_shares,
         max_margin_allocation_per_trade_pct=settings.max_margin_allocation_per_trade_pct,
         max_concurrent_open_positions=settings.max_concurrent_open_positions,
+        tp_sl_ratio=settings.tp_sl_ratio,
+        trailing_be_multiplier=settings.trailing_be_multiplier,
     )
     portfolio = PortfolioManager(
         settings=settings,
@@ -230,12 +265,15 @@ async def run_live_smoke_test() -> None:
         hl_assets = await hl_client.fetch_meta_and_asset_ctxs()
         print(f"[INFO] Active Hyperliquid Perp Universe fetched: {len(hl_assets)} coins")
 
-        oi_deltas = await hl_client.record_oi_snapshots_and_get_deltas(
+        oi_metrics = await hl_client.record_oi_snapshots_and_get_metrics(
             hl_assets, current_epoch_ms=now_ms
         )
+        oi_deltas = {
+            coin: m.get("oi_delta_1h_pct") for coin, m in oi_metrics.items()
+        }
         non_null_deltas = [v for v in oi_deltas.values() if v is not None]
         print(
-            f"[INFO] Recorded {len(hl_assets)} snapshots into hl_oi_snapshots "
+            f"[INFO] Recorded {len(hl_assets)} snapshots (OI + funding) into hl_oi_snapshots "
             f"(1h deltas available: {len(non_null_deltas)}/{len(hl_assets)})"
         )
 
@@ -275,29 +313,47 @@ async def run_live_smoke_test() -> None:
         )
         btc_1h_ret = calculate_1h_return_pct(btc_candles)
 
-        print("\n[INFO] Top 5 Hyperliquid Coins by 24h Volume (Live Mainnet Metrics):")
+        print("\n[INFO] Top 5 Hyperliquid Coins by 24h Volume (Live Mainnet v1.1 Metrics):")
         print(
-            f"{'Coin':<8} | {'MidPx ($)':>12} | {'24h Vol ($M)':>13} | {'RVOL':>7} | "
-            f"{'VWAP ($)':>12} | {'VWAP Dist':>10} | {'ATR-14':>11} | {'Fund/1h':>10}"
+            f"{'Coin':<8} | {'MidPx ($)':>12} | {'24h Vol ($M)':>12} | {'RVOL':>7} | "
+            f"{'VWAP_z':>7} | {'Basis%':>8} | {'CLV':>6} | {'ATR-14':>11} | {'Fund/1h':>10}"
         )
-        print("-" * 98)
+        print("-" * 106)
 
         hl_metrics_list: List[tuple[HyperliquidAssetContextDTO, Dict[str, Any]]] = []
         for asset, candles in top5_with_candles:
+            coin_m = oi_metrics.get(asset.coin, {})
             metrics = gate1.compute_asset_microstructure_metrics(
                 asset=asset,
                 candles_15m=candles,
-                oi_delta_1h_pct=oi_deltas.get(asset.coin),
+                oi_delta_1h_pct=coin_m.get("oi_delta_1h_pct"),
                 btc_1h_return_pct=btc_1h_ret,
+                now_ms=now_ms,
+                oi_delta_15m_pct=coin_m.get("oi_delta_15m_pct"),
+                funding_rate_1h_delta=coin_m.get("funding_rate_1h_delta"),
             )
             hl_metrics_list.append((asset, metrics))
             vol_m = float(asset.day_ntl_vlm) / 1_000_000.0
-            vwap_d_pct = metrics["vwap_distance_pct"] * 100.0
+            vwap_z_str = (
+                f"{metrics['vwap_zscore']:>+7.2f}"
+                if metrics["vwap_zscore"] is not None
+                else "     NA"
+            )
+            basis_str = (
+                f"{metrics['spot_perp_basis_pct']:>+7.3f}%"
+                if metrics["spot_perp_basis_pct"] is not None
+                else "      NA"
+            )
+            clv_str = (
+                f"{metrics['clv_ratio']:>6.2f}"
+                if metrics["clv_ratio"] is not None
+                else "    NA"
+            )
             fund_pct = asset.funding_hourly * 100.0
             print(
                 f"{asset.coin:<8} | {float(metrics['current_price']):>12.4f} | "
-                f"{vol_m:>12.2f}M | {metrics['rvol_ratio']:>6.2f}x | "
-                f"{float(metrics['daily_vwap']):>12.4f} | {vwap_d_pct:>+9.3f}% | "
+                f"{vol_m:>11.2f}M | {metrics['rvol_ratio']:>6.2f}x | "
+                f"{vwap_z_str} | {basis_str} | {clv_str} | "
                 f"{float(metrics['atr_14']):>11.5f} | {fund_pct:>+9.5f}%"
             )
 
@@ -362,41 +418,49 @@ async def run_live_smoke_test() -> None:
         )
         print("-" * 96)
 
-        top_asset, top_metrics = hl_metrics_list[0]
-        live_direction = (
-            SignalDirection.LONG
-            if top_metrics["vwap_distance_pct"] >= 0.0
-            else SignalDirection.SHORT
-        )
-        sz_step = (
-            Decimal("10") ** (-top_asset.sz_decimals)
-            if top_asset.sz_decimals > 0
-            else Decimal("1")
-        )
-        live_hl_anomaly = MarketAnomalyDTO(
-            anomaly_id=f"smoke-hl-{top_asset.coin.lower()}-{int(time.time())}",
-            timestamp_utc=now_utc,
-            venue=VenueType.HYPERLIQUID,
-            symbol_or_market_id=top_asset.coin,
-            asset_name_or_question=f"{top_asset.coin} Hyperliquid Perpetuals",
-            sz_decimals_or_tick=sz_step,
-            current_price=top_metrics["current_price"],
-            rvol_ratio=max(float(top_metrics["rvol_ratio"]), 2.6),
-            oi_delta_1h_pct=0.06,
-            funding_rate_hourly=top_asset.funding_hourly,
-            vwap_distance_pct=float(top_metrics["vwap_distance_pct"]),
-            btc_1h_return_pct=float(top_metrics["btc_1h_return_pct"]),
-            atr_14=top_metrics["atr_14"],
-            bid_ask_spread=Decimal("0.01"),
-            proposed_direction=live_direction,
-        )
+        approved_hl = None
+        verif_hl = None
+        for top_asset, top_metrics in hl_metrics_list:
+            live_direction = (
+                SignalDirection.LONG
+                if top_metrics["vwap_distance_pct"] >= 0.0
+                else SignalDirection.SHORT
+            )
+            sz_step = hyperliquid_size_quantum(sz_decimals=top_asset.sz_decimals)
+            live_hl_anomaly = MarketAnomalyDTO(
+                anomaly_id=f"smoke-hl-{top_asset.coin.lower()}-{int(time.time())}",
+                timestamp_utc=now_utc,
+                venue=VenueType.HYPERLIQUID,
+                symbol_or_market_id=top_asset.coin,
+                asset_name_or_question=f"{top_asset.coin} Hyperliquid Perpetuals",
+                sz_decimals=top_asset.sz_decimals,
+                tick_size=sz_step,
+                sz_decimals_or_tick=sz_step,
+                current_price=top_metrics["current_price"],
+                rvol_ratio=max(float(top_metrics["rvol_ratio"]), 2.6),
+                oi_delta_1h_pct=0.06,
+                funding_rate_hourly=top_asset.funding_hourly,
+                vwap_distance_pct=float(top_metrics["vwap_distance_pct"]),
+                btc_1h_return_pct=float(top_metrics["btc_1h_return_pct"]),
+                atr_14=top_metrics["atr_14"],
+                market_volume_usd=top_asset.day_ntl_vlm,
+                bid_ask_spread=Decimal("0.01"),
+                proposed_direction=live_direction,
+                spot_perp_basis_pct=top_metrics["spot_perp_basis_pct"],
+                funding_rate_1h_delta=top_metrics["funding_rate_1h_delta"],
+                vwap_zscore=top_metrics["vwap_zscore"],
+                clv_ratio=top_metrics["clv_ratio"],
+            )
 
-        verif_hl, passed_hl = await gate2.verify_anomaly(live_hl_anomaly)
-        approved_hl = await gate3.evaluate_and_size(
-            anomaly=live_hl_anomaly,
-            verification=verif_hl,
-        )
-        assert approved_hl is not None, "Expected Gate 3 to approve live HL smoke order on $100 equity"
+            verif_hl, _ = await gate2.verify_anomaly(live_hl_anomaly)
+            approved_hl = await gate3.evaluate_and_size(
+                anomaly=live_hl_anomaly,
+                verification=verif_hl,
+            )
+            if approved_hl is not None:
+                break
+
+        assert approved_hl is not None, "Expected Gate 3 to approve at least one top-5 HL smoke order on $100 equity"
 
         trade_hl = await portfolio.execute_approved_order(
             order=approved_hl,
@@ -406,11 +470,12 @@ async def run_live_smoke_test() -> None:
         print(
             f"[ORDER] Opened HYPERLIQUID Paper Trade on $100 Ledger: id={trade_hl.order_id} "
             f"symbol={trade_hl.symbol_or_market_id} dir={trade_hl.direction.value} "
+            f"entry={trade_hl.entry_price} sl={trade_hl.stop_loss_price} tp={trade_hl.take_profit_price} "
             f"size_usd=${trade_hl.position_size_usd} units={trade_hl.position_size_units} "
-            f"entry_fee=${trade_hl.fees_paid_usd} | "
-            f"Ledger Equity=${ledger_after_open.equity_usd} "
-            f"Avail=${ledger_after_open.available_margin_usd} "
-            f"Locked=${ledger_after_open.locked_margin_usd}"
+            f"entry_fee=${trade_hl.fees_paid_usd} slippage=${trade_hl.slippage_est_usd} | "
+            f"Ledger Equity=${ledger_after_open.equity_usd:.4f} "
+            f"Avail=${ledger_after_open.available_margin_usd:.4f} "
+            f"Locked=${ledger_after_open.locked_margin_usd:.4f}"
         )
 
         # Simulate Polymarket paper trade on $100 ledger (enforcing 5 shares & $1.00 floor)
@@ -430,6 +495,7 @@ async def run_live_smoke_test() -> None:
                     print(
                         f"[ORDER] Opened POLYMARKET Paper Trade on $100 Ledger: id={trade_pm.order_id} "
                         f"market={trade_pm.symbol_or_market_id} dir={trade_pm.direction.value} "
+                        f"token={trade_pm.target_token_id} "
                         f"size_usd=${trade_pm.position_size_usd} units={trade_pm.position_size_units}"
                     )
 
@@ -456,16 +522,16 @@ async def run_live_smoke_test() -> None:
             f"net_pnl=${closed_hl.realized_pnl_usd} total_fees=${closed_hl.fees_paid_usd} "
             f"MFE={closed_hl.max_favorable_excursion_pct:.3f}% "
             f"MAE={closed_hl.max_adverse_excursion_pct:.3f}% | "
-            f"Final Ledger Equity=${final_ledger.equity_usd} "
-            f"(CumPnL=${final_ledger.realized_pnl_cumulative_usd}, TotalFees=${final_ledger.total_fees_paid_usd})"
+            f"Final Ledger Equity=${final_ledger.equity_usd:.4f} "
+            f"(CumPnL=${final_ledger.realized_pnl_cumulative_usd:.4f}, TotalFees=${final_ledger.total_fees_paid_usd:.6f})"
         )
 
-        # Export Post-Mortem Audit CSV
+        # Export Post-Mortem Audit CSV to dedicated smoke report (never clobbering production CSV)
         csv_path, row_count = await export_audit_report_csv(
             db_path=str(smoke_db_path),
-            output_csv_path="reports/bolt_audit_report.csv",
+            output_csv_path="reports/bolt_smoke_test_report.csv",
         )
-        print(f"[INFO] Exported Post-Mortem Audit Report: {csv_path} ({row_count} rows)")
+        print(f"[INFO] Exported Smoke Post-Mortem Audit Report: {csv_path} ({row_count} rows)")
         print("=" * 96)
         print("[INFO] LIVE MARKET SMOKE TEST COMPLETED SUCCESSFULLY ($0 API SPEND)")
         print("=" * 96)

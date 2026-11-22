@@ -1,6 +1,6 @@
 # BOLT: Quantitative Microstructure & Adversarial AI Trading Engine
 
-# Architectural & Execution Blueprint (v1.0.0)
+# Architectural & Execution Blueprint (v1.1.2)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
@@ -27,8 +27,9 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
                                   v
 +-------------------------------------------------------------------+
 | GATE 1: DETERMINISTIC QUANT & MICROSTRUCTURE FILTER (Pure Python) |
-| - Hyperliquid: RVOL > 2.5x, 1h OI Delta > +5%, Funding Rate Check |
-| - Polymarket: Time-to-Resolution < 72h, Spread < $0.03, Vol Spike |
+| - Hyperliquid: RVOL >= 2.2x, OI_1h >= +3% 4-Quad + 15m Liq Guard, |
+|   CLV >= 0.60, Basis +/-0.45%, 2.2-Sigma VWAP (+ Early-UTC Floor) |
+| - Polymarket: 6h-72h, Spread <= $0.03, 1h Shift >= 3c / Vol >=$5k |
 +-------------------------------------------------------------------+
                                   | (Only top 2% anomalies pass)
                                   v
@@ -36,7 +37,7 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
 | 4-LAYER PRE-GATE-2 COST & MARGIN SHIELD (Pure Python, $0 Cost)    |
 | 1. Margin & Circuit Breaker Guard (Avail >= $10, Open < 3)        |
 | 2. Per-Symbol Cooldown (180m deduplication window in SQLite)      |
-| 3. Top-K Ranking per Scan (Top 2 by RVOL * |OI_Delta_1h|)         |
+| 3. Top-K Ranking per Scan (Normalized HL & PM Priority Score, K=2)|
 | 4. Hard Daily AI Budget Cap (Max 12 paid AI calls / rolling 24h)  |
 +-------------------------------------------------------------------+
                                   |
@@ -87,8 +88,11 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
 
 ```plaintext
 bolt/
+├── .dockerignore
 ├── .gitignore
 ├── .env.example
+├── Dockerfile
+├── docker-compose.yml
 ├── pyproject.toml
 ├── README.md
 ├── docs/
@@ -201,6 +205,11 @@ class MarketAnomalyDTO(BaseModel):
     hours_to_resolution: Optional[float] = Field(None, description="Polymarket hours left")
     bid_ask_spread: Decimal
     proposed_direction: SignalDirection
+    spot_perp_basis_pct: Optional[float] = Field(None, description="Spot-perp basis %: ((mark_px - oracle_px) / oracle_px) * 100.0")
+    funding_rate_1h_delta: Optional[float] = Field(None, description="1h change in Hyperliquid hourly funding rate")
+    vwap_zscore: Optional[float] = Field(None, description="Distance from Daily VWAP in volume-weighted standard deviations")
+    clv_ratio: Optional[float] = Field(None, description="Directional Close Location Value ratio on trigger 15m candle")
+    pm_price_delta_1h: Optional[float] = Field(None, description="Polymarket 1h YES midpoint price shift")
 
 class AIVerificationResultDTO(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -236,35 +245,53 @@ class ApprovedOrderDTO(BaseModel):
 
 ## 6. MATHEMATICAL SPECIFICATIONS (GATE 1 & GATE 3)
 
-### 6.1 Gate 1: Hyperliquid Crypto Anomaly Filter
+### 6.1 Gate 1: Hyperliquid Crypto Anomaly Filter (v1.1.1 Zero-Extra-API Microstructure Guards)
 
-Scan interval: Every 5 minutes on 15-minute candles and live ticker state.
+Scan interval: Every 5 minutes on 15-minute candles (`candleSnapshot`) and live ticker state (`metaAndAssetCtxs`: `markPx`, `oraclePx`, `funding`, `openInterest`). Zero additional venue API calls are required.
 
-An asset passes Gate 1 for a LONG candidate if and only if ALL conditions hold:
+An asset passes Gate 1 for a `LONG` candidate if and only if ALL conditions hold:
 
-- **Liquidity Floor:** 24-hour USD Volume >= $2,000,000.
+- **Liquidity Floor & Candle Maturity:** 24-hour USD Volume >= $2,000,000 and >= 21 closed 15m candles.
 - **Relative Volume Spike (RVOL):**
-  $$\text{RVOL} = \frac{\text{Volume}_{current\_15m}}{\text{SMA}(\text{Volume}_{15m}, 20)} \ge 2.5$$
-- **Open Interest Confirmation (Fresh Capital Inflow):**
-  $$\Delta \text{OI}_{1h} = \frac{\text{OI}_{now} - \text{OI}_{1h\_ago}}{\text{OI}_{1h\_ago}} \ge 0.05 \quad (+5\%)$$
-- **Anti-Overextension & Anti-Crowding Filter:**
-  - Price must be above Daily VWAP, but distance from Daily VWAP must be <= +8.0% (do not chase vertical green candles).
-  - Hourly Funding Rate must be <= 0.005% (prevents buying into an overcrowded retail long trap).
+  $$\text{RVOL} = \frac{\text{Volume}_{current\_15m}}{\text{SMA}(\text{Volume}_{15m}, 20)} \ge 2.2 \quad (\text{configurable via } \texttt{HL\_MIN\_RVOL})$$
+- **OI 4-Quadrant Alignment & 15m Liquidation Exhaustion Guard:**
+  - `hl_oi_snapshots` stores `open_interest`, `mark_px`, and `funding_rate` so `OISnapshotRepository` returns `oi_delta_1h_pct`, `oi_delta_15m_pct`, and `funding_rate_1h_delta` in one query.
+  - **1h Fresh Capital Alignment:**
+    $$\Delta \text{OI}_{1h} = \frac{\text{OI}_{now} - \text{OI}_{1h\_ago}}{\text{OI}_{1h\_ago}} \ge 0.03 \quad (+3\%, \text{ configurable via } \texttt{HL\_MIN\_OI\_DELTA\_1H}) \quad \text{AND} \quad \text{Price}_{1h\_return} > 0$$
+    (Confirms aggressive fresh longs inside the VWAP band before overextension, rather than short-covering squeezes.)
+  - **15m Liquidation Exhaustion Guard:** If $\Delta \text{OI}_{15m} \le -0.03$ ($-3.0\%$ OI wipeout over the last 15 minutes), reject entry immediately because the move has already exhausted via forced liquidations.
+- **Directional Close Location Value (CLV) Anti-Wick-Rejection Filter:**
+  - On the trigger 15m candle (`high > low`): require `close > open` AND:
+    $$\text{CLV}_{long} = \frac{\text{close} - \text{low}}{\text{high} - \text{low}} \ge 0.60$$
+- **Spot-Perp Basis Guard:**
+  - Compute $\text{spot\_perp\_basis\_pct} = \frac{\text{mark\_px} - \text{oracle\_px}}{\text{oracle\_px}} \times 100.0$ (when `oracle_px > 0`).
+  - Reject `LONG` if `spot_perp_basis_pct > 0.45` (over-leveraged perp premium / long-squeeze risk).
+- **Dynamic VWAP Standard Deviation Band, Early-UTC Dispersion Floor & Anti-Crowding Funding Filter:**
+  - Alongside Daily VWAP over the active UTC session 15m bars, compute the volume-weighted price standard deviation (`vwap_std`).
+  - **Early-UTC-Session Dispersion Floor (`00:00-02:00 UTC`):** When fewer than `8` closed 15m bars exist in the active UTC session, apply `effective_vwap_std = max(vwap_std, 0.5 * ATR_14)` so early-session breakouts are not falsely rejected by near-zero sample standard deviation. Compute `vwap_zscore = (price - vwap) / effective_vwap_std`.
+  - Require $0 < (\text{price} - \text{VWAP}) \le 2.2 \times \text{effective\_vwap\_std}$ AND distance from Daily VWAP $\le +10.0\%$ (with a hard safety ceiling of $+10.0\%$ if `effective_vwap_std` is still near zero).
+  - Hourly Funding Rate must be $\le 0.005\%$ (`0.00005`, preventing entry into overcrowded retail long traps).
 - **SHORT Candidate Filter (Symmetric Breakdown):**
-  - 24h Volume >= $2,000,000, $\text{RVOL} \ge 2.5$, and $\Delta \text{OI}_{1h} \ge +5.0\%$ (rising OI during price drop confirms aggressive short build-up).
-  - Price is below Daily VWAP (distance between $-0.5\%$ and $-8.0\%$) and Hourly Funding Rate >= $-0.005\%$.
+  - 24h Volume >= $2,000,000, $\text{RVOL} \ge 2.2$, $\Delta \text{OI}_{1h} \ge +3.0\%$ AND $\text{Price}_{1h\_return} < 0$ (rejects long-liquidation traps and upward squeezes), plus $\Delta \text{OI}_{15m} > -3.0\%$.
+  - Trigger 15m candle (`high > low`) satisfies `open > close` AND $\text{CLV}_{short} = \frac{\text{high} - \text{close}}{\text{high} - \text{low}} \ge 0.60$.
+  - `spot_perp_basis_pct >= -0.45` (prevents entering into extreme perp discount / short-squeeze risk).
+  - Dynamic VWAP band: $0 < (\text{VWAP} - \text{price}) \le 2.2 \times \text{effective\_vwap\_std}$ (hard safety ceiling $-10.0\%$) and Hourly Funding Rate $\ge -0.005\%$ (`-0.00005`).
 - **BTC Macro Regime Filter (Anti-Knife-Catch Guard):**
   - If BTC 1-hour return is $\le -2.0\%$, block all altcoin `LONG` signals unless the candidate asset's 1-hour return is $> +1.5\%$ (proven relative strength decoupling).
 
-### 6.2 Gate 1: Polymarket Short-Horizon Filter
+### 6.2 Gate 1: Polymarket Short-Horizon Filter (v1.1.2 Cumulative 1h Volume & Cold-Start Guard)
 
-Scan interval: Every 10 minutes on active Gamma markets.
+Scan interval: Every 10 minutes on active Gamma markets. Current YES midpoints, 24h rolling volumes, and cumulative total volumes (`volumeNum`) are stored in local SQLite `pm_market_snapshots` with automatic 24h retention pruning; `PolymarketSnapshotRepository` returns `yes_midpoint_1h_ago`, `volume_24h_1h_ago`, and `volume_total_1h_ago`.
 
 A market passes Gate 1 if and only if:
 
 - **Time Horizon:** $6 \le \text{Hours to Resolution} \le 72$.
 - **Orderbook Quality:** Total Market Volume >= $25,000 AND Best Bid-Ask Spread <= $0.03.
 - **Price Zone:** Current Implied Probability ($P_{market}$) is between $0.15 and $0.85 (avoids low-payoff tail events).
+- **Cold-Start Quota Guard & Fresh 1h Activity Detector (Zero Extra API Calls):**
+  - **Initial 60m Warmup (no 1h snapshot yet):** Require $\frac{\text{volume\_24h}}{\text{liquidity}} \ge 1.5$ so cold-start startup never burns daily AI quota on stagnant markets.
+  - **Post-Warmup (1h snapshot exists):** Require genuine fresh 1-hour activity using monotonic cumulative volume (`volume_total` / `volumeNum`, falling back to `volume_24h` delta only for legacy snapshots without `volume_total`) so 24-hour rolling-window roll-offs never suppress genuine bursts:
+    $$|\text{yes\_midpoint} - \text{yes\_midpoint}_{1h\_ago}| \ge 0.030 \quad \text{OR} \quad (\text{volume\_total} - \text{volume\_total}_{1h\_ago}) \ge 5000.0$$
 
 ### 6.3 Gate 2: Pre-Gate-2 Cost Shield & Adversarial AI Scoring Formula
 
@@ -272,7 +299,9 @@ A market passes Gate 1 if and only if:
 Before any Gate 1 anomaly invokes Gate 2 (`grok-4.7` and `gemini-decision-1`), four deterministic guards execute against SQLite WAL:
 1. **Layer 1 — Pre-Gate-2 Margin & Circuit Breaker Guard:** Query `account_ledger` and open trades count first. If `CIRCUIT_BREAKER_ACTIVE` is True, OR `open_positions_count >= MAX_CONCURRENT_OPEN_POSITIONS` (`3`), OR `available_margin_usd < HL_MIN_ORDER_USD` (`$10.00`), skip Gate 2 completely.
 2. **Layer 2 — Per-Symbol Cooldown (`ANOMALY_COOLDOWN_MINUTES = 180`):** Query `anomalies` and `ai_verifications`. If `symbol_or_market_id` has already been evaluated by Gate 2 within the last `180` minutes, skip Gate 2.
-3. **Layer 3 — Top-K Ranking per Scan Cycle (`MAX_GATE2_CALLS_PER_SCAN = 2`):** Sort candidates descending by `rvol_ratio * abs(oi_delta_1h_pct or 1.0)` and forward at most `2` candidates per scan cycle.
+3. **Layer 3 — Venue-Fair Top-K Ranking per Scan Cycle (`MAX_GATE2_CALLS_PER_SCAN = 2`):** Sort candidates descending by normalized priority score (`PortfolioManager.compute_candidate_priority_score`) and forward at most `2` candidates per scan cycle:
+   - **Hyperliquid:** $\text{score}_{HL} = \text{rvol\_ratio} \times (|\Delta \text{OI}_{1h}| \times 100.0)$ (falls back to $\text{rvol\_ratio}$ if $\Delta \text{OI}_{1h}$ is unavailable/zero).
+   - **Polymarket:** $\text{score}_{PM} = \frac{\max(0.005,\; 0.04 - \text{spread})}{0.04} \times \log_{10}(\max(10,\; \text{volume\_usd})) \times \sqrt{\frac{72}{\max(6,\; \text{hours\_to\_resolution})}}$.
 4. **Layer 4 — Hard Daily AI Budget Cap (`MAX_DAILY_AI_CALLS = 12`):** Count paid Gate 2 evaluations recorded in `ai_verifications` over the rolling 24 hours. If `count >= 12`, block further paid AI calls for the remainder of the rolling window.
 
 #### Adversarial AI Scoring Formula
@@ -281,7 +310,7 @@ For `gemini-decision-1` (with fallback to `grok-4.7` Step 2B):
 - `source_timestamps_verified = (P(is_fresh_and_verifiable) >= 0.60) and age_in_minutes <= 120`.
 - `red_team_veto = True` if `not source_timestamps_verified` OR `P(is_bull_trap_or_manipulation) >= 0.45` OR `is_recycled_or_old_news == True`.
 - `bull_thesis_score = round(thesis_quality_rubric.score)` (0-100 scale), `red_team_penalty = round(P(is_bull_trap_or_manipulation) * 50)`, and `final_confidence_score = max(0, bull_thesis_score - red_team_penalty)`.
-- `estimated_win_probability = round(P(win_probability), 4)`.
+- `estimated_win_probability = round(P(win_probability), 4)` (for Hyperliquid: $P(\text{hits 2R TP before 1R SL})$; for Polymarket: unconditional $P(\text{YES})$).
 
 Final Confidence Score:
 $$S_{final} = \max(0, S_{bull} - P_{penalty})$$
@@ -297,23 +326,24 @@ Never use arbitrary leverage. Size is dictated strictly by Stop-Loss distance de
 - **Risk Per Trade ($R_{usd}$):** Locked at $2.0\%$ of current Total Account Equity ($E$):
   $$R_{usd} = 0.02 \times E$$
 
-- **Stop-Loss Distance ($\Delta_{SL}$):**
-  $$\Delta_{SL} = 1.8 \times \text{ATR}_{14}$$
-  $$\text{StopPrice}_{long} = \text{EntryPrice} - \Delta_{SL}, \quad \text{TakeProfit}_{long} = \text{EntryPrice} + 3.0 \times \Delta_{SL}$$
-  $$\text{StopPrice}_{short} = \text{EntryPrice} + \Delta_{SL}, \quad \text{TakeProfit}_{short} = \text{EntryPrice} - 3.0 \times \Delta_{SL}$$
+- **Stop-Loss Distance ($\Delta_{SL}$) & 1:2 Take-Profit Target (`TP_SL_RATIO = 2.0`):**
+  $$\Delta_{SL} = 1.8 \times \text{ATR}_{14}, \quad \Delta_{TP} = 2.0 \times \Delta_{SL} = 3.6 \times \text{ATR}_{14}$$
+  $$\text{StopPrice}_{long} = \text{EntryPrice} - \Delta_{SL}, \quad \text{TakeProfit}_{long} = \text{EntryPrice} + 2.0 \times \Delta_{SL}$$
+  $$\text{StopPrice}_{short} = \text{EntryPrice} + \Delta_{SL}, \quad \text{TakeProfit}_{short} = \text{EntryPrice} - 2.0 \times \Delta_{SL}$$
+- **Expected Value Gate:** Require $\text{EV} = (P_{win} \times 2.0) - ((1 - P_{win}) \times 1.0) > 0$.
 - **Exact Position Size in Units ($Q$):**
   $$Q = \frac{R_{usd}}{\Delta_{SL}}$$
 
 - **Hard Leverage & Per-Trade Margin Cap:** Total Notional Position Value ($Q \times \text{EntryPrice}$) must never exceed $2.0 \times E$ (Maximum effective leverage = 2x), and margin locked in any single position must never exceed `MAX_MARGIN_ALLOCATION_PER_TRADE_PCT` ($35\%$ of $E$, i.e. $\$35.00$ margin / $\$70.00$ notional on a $\$100.00$ account), with at most `MAX_CONCURRENT_OPEN_POSITIONS` ($3$) open positions.
 
 - **Take-Profit & Trailing Stop:**
-  - Initial Take-Profit target set at $3.0 \times \Delta_{SL}$ (1:3 Risk-to-Reward ratio).
-  - Once unrealized profit reaches $+1.5 \times \Delta_{SL}$, automatically move Stop-Loss to Breakeven ($\text{EntryPrice} + \text{fees}$).
+  - Initial Take-Profit target set at $2.0 \times \Delta_{SL}$ ($3.6 \times \text{ATR}_{14}$ using strictly closed 15m candles, 1:2 Risk-to-Reward ratio, configurable via `TP_SL_RATIO`).
+  - Once unrealized profit reaches $+1.25 \times \Delta_{SL}$ (configurable via `TRAILING_BE_MULTIPLIER`), automatically move Stop-Loss to Breakeven ($\text{EntryPrice} \pm (\text{roundtrip\_fees} + 4\text{ bps slippage buffer})$).
 
 #### For Polymarket (Quarter-Kelly Sizing)
 
 - **Dual-Sided Edge Calculation (`BUY_YES` vs `BUY_NO`):**
-  Let $P_{model}$ be Grok's independent probability that the event resolves `YES`, and $P_{yes}$ be the current midpoint price of the `YES` token (with $P_{no} = 1 - P_{yes}$):
+  Let $P_{model}$ be the calibrated probability that the event resolves `YES`, and $P_{yes}$ be the current midpoint price of the `YES` token (with $P_{no} = 1 - P_{yes}$):
   - If $P_{model} - P_{yes} \ge 0.12$: Direction is `BUY_YES`, $\text{Edge} = P_{model} - P_{yes}$, and Effective Cost $C = P_{yes}$.
   - If $(1 - P_{model}) - P_{no} \ge 0.12$: Direction is `BUY_NO` (using `no_token_id`), $\text{Edge} = (1 - P_{model}) - P_{no}$, and Effective Cost $C = P_{no}$.
   - Otherwise, reject trade ($\text{Edge} < 0.12$).
@@ -321,14 +351,23 @@ Never use arbitrary leverage. Size is dictated strictly by Stop-Loss distance de
 - **Quarter-Kelly Fraction ($f$):**
   $$f = 0.25 \times \left( \frac{\text{Edge}}{1 - C} \right)$$
 
-- **Hard Cap:** Position size is $\min(f \times E, 0.05 \times E)$ (never allocate more than 5% of total bankroll to a single prediction market).
+- **Hard Cap & Fair-Value Interim Targets:**
+  - Position size is $\min(f \times E, 0.05 \times E)$ (never allocate more than 5% of total bankroll to a single prediction market).
+  - Interim Take-Profit aligns with fair-value convergence: $\text{TP} = \min(0.98,\; C + 0.85 \times \text{Edge})$ (rounded to tick).
+  - Protective Stop-Loss widens to $\text{SL} = \max(\text{tick},\; 0.25 \times C)$ so normal binary orderbook swings do not prematurely stop out Quarter-Kelly positions prior to resolution.
 
 #### Automated Circuit Breaker Rules
 
 Before any order is emitted by Gate 3, query SQLite for the rolling 24-hour performance:
 
-- **Rule 1 (Consecutive Losses):** If the last 3 closed trades resulted in net losses, trigger CIRCUIT_BREAKER_ACTIVE for 24 hours.
-- **Rule 2 (Daily Drawdown Limit):** If rolling 24-hour realized + unrealized PnL is <= $-5.0\%$ of starting daily equity, cancel all open entry orders and trigger CIRCUIT_BREAKER_ACTIVE for 24 hours.
+- **Rule 1 (Consecutive Losses with Scratch Immunity):** If the last 3 closed trades resulted in genuine losses (`realized_pnl_usd < -0.2% * anchor_equity`, excluding tiny breakeven scratches), trigger `CIRCUIT_BREAKER_ACTIVE` for 24 hours.
+- **Rule 2 (Daily Drawdown Limit):** If rolling 24-hour realized + unrealized PnL is <= $-5.0\%$ of starting daily equity, cancel all open entry orders and trigger `CIRCUIT_BREAKER_ACTIVE` for 24 hours.
+
+#### Live Execution & Reconciliation Hardening (v1.1.2)
+
+- **Hyperliquid `normalTpsl` Brackets:** Accepts `"waitingForTrigger"` / `"waitingForFill"` status strings, resolves trigger OIDs via `openOrders` matching `cloid`, refreshes live mid/book price immediately before submission, applies bounded IOC entry slippage (`+/-0.35%`) and protective market-trigger SL limit buffers (`+/-3.0%` while keeping `triggerPx` exact), aggregates multi-fill `userFills` exits, looks up per-coin `sz_decimals` during `/halt` orphan sweeps, and alerts + re-places protective SL triggers if a live SL disappears from `openOrders`.
+- **Polymarket CLOB Execution:** Inspects live `/book` best ask on `BUY` (capped to preserve `edge >= 0.12`) and best bid on `SELL` (with `0.95` protective floor), polls `get_order()`, cancels unfilled remainders, re-reads `get_order()` once post-cancel for in-flight partial fills, and raises `RuntimeError` if a `SELL` exit records zero filled shares so SQLite never closes an unexecuted position.
+- **Concurrency & Migration Safety:** Reconciliation fetches live prices outside `self._funnel_lock` and wraps all state mutations and Rule 2 evaluation inside `self._funnel_lock`. SQLite migrations add missing columns before creating indexes on migrated columns.
 
 ---
 
@@ -343,22 +382,23 @@ To prevent hallucination and enforce deterministic parsing, all LLM calls must e
 
 ```plaintext
 You are an institutional market intelligence extractor. Given an asset ticker or prediction market question that just experienced a statistically significant volume anomaly, search live X posts and breaking news from the last 180 minutes.
+Specifically check X and Web reports from on-chain trackers (Lookonchain, Arkham, Spot On Chain, Whale Alert) in the past 180 minutes for large CEX inflows, whale dumps, or token unlocks, and include those warnings in bear_flaws_detected.
 Extract ONLY verifiable factual events, protocol announcements, whale movements, or macro releases with exact timestamps. Ignore generic retail price predictions or spam.
 Output strictly valid JSON.
 ```
 
 ### Step 2B: Red-Team Prosecutor Prompt (Reasoning Validator)
 
-- **Model & Endpoint:** `grok-4.7` via `POST https://api.x.ai/v1/responses` with `reasoning={"effort": "high"}` (or `"xhigh"` when `rvol_ratio >= 4.0`) and `tools=[]` disabled (see `docs/xai_grok_api.md`).
+- **Model & Endpoint:** `gemini-decision-1` via Google Decisions API (primary) or `grok-4.7` via `POST https://api.x.ai/v1/responses` with `reasoning={"effort": "high"}` (or `"xhigh"` when `rvol_ratio >= 4.0`) and `tools=[]` disabled (fallback; see `docs/xai_grok_api.md` and `docs/gemini_decision_api.md`).
 - **System Instruction:**
 
 ```plaintext
 You are a Senior Quantitative Risk Prosecutor. Your job is to DESTROY weak trading theses and protect capital.
 You will receive:
-1. Quantitative microstructure metrics (RVOL, Open Interest delta, Funding Rate, VWAP distance).
-2. Extracted news/social catalysts from the last 180 minutes.
+1. Quantitative microstructure metrics (RVOL, Open Interest delta, Funding Rate, funding_rate_1h_delta, spot_perp_basis_pct, VWAP distance, vwap_zscore, clv_ratio).
+2. Extracted news/social catalysts and on-chain whale/CEX flow warnings from the last 180 minutes.
 
-Note: Current market prices are intentionally hidden from you during probability estimation to prevent anchoring bias.
+Note: Current market prices, ATR-14, and bid-ask spreads are intentionally hidden from you during probability estimation to prevent anchoring bias.
 
 Perform the following audit:
 - Verify if the catalyst is genuinely fresh (<120 minutes old) and structural, or if it is recycled news / influencer wash-trading.
@@ -383,10 +423,22 @@ CREATE TABLE IF NOT EXISTS hl_oi_snapshots (
     coin TEXT NOT NULL,
     timestamp_epoch_ms INTEGER NOT NULL,
     open_interest REAL NOT NULL,
-    mark_px REAL NOT NULL
+    mark_px REAL NOT NULL,
+    funding_rate REAL DEFAULT 0.0
 );
 
 CREATE INDEX IF NOT EXISTS idx_hl_oi_coin_time ON hl_oi_snapshots(coin, timestamp_epoch_ms);
+
+CREATE TABLE IF NOT EXISTS pm_market_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    market_id TEXT NOT NULL,
+    timestamp_epoch_ms INTEGER NOT NULL,
+    yes_midpoint REAL NOT NULL,
+    volume_24h REAL NOT NULL,
+    volume_total REAL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pm_snap_mkt_time ON pm_market_snapshots(market_id, timestamp_epoch_ms);
 
 CREATE TABLE IF NOT EXISTS anomalies (
     anomaly_id TEXT PRIMARY KEY,
@@ -400,6 +452,11 @@ CREATE TABLE IF NOT EXISTS anomalies (
     rvol_ratio REAL NOT NULL,
     oi_delta_1h_pct REAL,
     funding_rate_hourly REAL,
+    spot_perp_basis_pct REAL,
+    funding_rate_1h_delta REAL,
+    vwap_zscore REAL,
+    clv_ratio REAL,
+    pm_price_delta_1h REAL,
     passed_gate2 INTEGER DEFAULT 0
 );
 

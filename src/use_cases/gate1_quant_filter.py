@@ -1,73 +1,335 @@
 import asyncio
 import logging
+import math
 import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
-import pandas as pd
 
 from src.domain.dtos import (
     CandleDTO,
     HyperliquidAssetContextDTO,
     MarketAnomalyDTO,
     PolymarketCandidateDTO,
+    PolymarketSnapshotDTO,
 )
 from src.domain.enums import SignalDirection, VenueType
-from src.domain.interfaces import HyperliquidVenueAdapter, PolymarketVenueAdapter
+from src.domain.interfaces import (
+    HyperliquidVenueAdapter,
+    PolymarketSnapshotRepositoryProtocol,
+    PolymarketVenueAdapter,
+)
+from src.domain.precision import hyperliquid_size_quantum
 
 logger = logging.getLogger(__name__)
 
+_FIFTEEN_MIN_MS: int = 900_000
+_MIN_FORMING_ELAPSED_MS: int = 180_000
+_ONE_DAY_MS: int = 86_400_000
+
+
+def _to_finite_float_array(values: Sequence[float | Decimal] | np.ndarray) -> np.ndarray:
+    arr = np.asarray([float(v) for v in values], dtype=np.float64)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        return np.array([], dtype=np.float64)
+    return arr
+
 
 def calculate_rvol(
-    volumes_15m: Sequence[float | Decimal] | np.ndarray | pd.Series,
+    volumes_15m: Sequence[float | Decimal] | np.ndarray,
     window: int = 20,
 ) -> float:
     """
     Vectorized Relative Volume (RVOL) calculation:
     RVOL = Volume_current_15m / SMA(Volume_15m, 20)
+    Guards against NaN/Inf and zero baselines.
     """
-    arr = np.asarray([float(v) for v in volumes_15m], dtype=np.float64)
+    arr = _to_finite_float_array(volumes_15m)
     if arr.size == 0:
         return 0.0
     if arr.size == 1:
         return 1.0 if arr[0] > 0.0 else 0.0
 
     current_vol = float(arr[-1])
+    if current_vol < 0.0:
+        return 0.0
     if arr.size >= window + 1:
         baseline = arr[-(window + 1) : -1]
     else:
         baseline = arr[:-1]
 
     sma_20 = float(np.mean(baseline))
-    if sma_20 <= 0.0:
+    if not math.isfinite(sma_20) or sma_20 <= 0.0:
         return 0.0
-    return current_vol / sma_20
+    rvol = current_vol / sma_20
+    return rvol if math.isfinite(rvol) else 0.0
+
+
+def calculate_rvol_and_trigger_candle(
+    candles_15m: Sequence[CandleDTO],
+    window: int = 20,
+    now_ms: Optional[int] = None,
+) -> tuple[float, int, Optional[CandleDTO]]:
+    """
+    Computes RVOL without downward bias from an unclosed forming 15m candle and identifies
+    the active trigger 15m candle:
+    - Separates closed candles (`timestamp_close_ms <= now_ms`) from any forming bar.
+    - Returns `(rvol, closed_candle_count, trigger_candle)`.
+    - If a forming bar has elapsed >= 180s and its time-normalized RVOL exceeds the last
+      closed bar's RVOL, uses the forming bar as the trigger candle.
+    """
+    if not candles_15m:
+        return 0.0, 0, None
+
+    if now_ms is None:
+        closed_candles = list(candles_15m)
+        forming_candle: Optional[CandleDTO] = None
+    else:
+        closed_candles = [
+            c
+            for c in candles_15m
+            if c.timestamp_close_ms <= 0 or c.timestamp_close_ms <= now_ms
+        ]
+        forming_candidates = [
+            c for c in candles_15m if c.timestamp_close_ms > now_ms
+        ]
+        forming_candle = forming_candidates[-1] if forming_candidates else None
+
+    if len(closed_candles) < window + 1:
+        return 0.0, len(closed_candles), None
+
+    rvol_closed = calculate_rvol([c.volume for c in closed_candles], window=window)
+    best_rvol = rvol_closed
+    trigger_candle: CandleDTO = closed_candles[-1]
+
+    if forming_candle is not None and now_ms is not None:
+        elapsed_ms = now_ms - forming_candle.timestamp_open_ms
+        if _MIN_FORMING_ELAPSED_MS <= elapsed_ms < _FIFTEEN_MIN_MS:
+            baseline_arr = _to_finite_float_array(
+                [c.volume for c in closed_candles[-window:]]
+            )
+            forming_vol = float(forming_candle.volume)
+            if (
+                baseline_arr.size == window
+                and math.isfinite(forming_vol)
+                and forming_vol > 0.0
+            ):
+                sma_baseline = float(np.mean(baseline_arr))
+                if math.isfinite(sma_baseline) and sma_baseline > 0.0:
+                    normalized_vol = forming_vol * (_FIFTEEN_MIN_MS / float(elapsed_ms))
+                    rvol_live = normalized_vol / sma_baseline
+                    if math.isfinite(rvol_live) and rvol_live > best_rvol:
+                        best_rvol = rvol_live
+                        trigger_candle = forming_candle
+
+    return best_rvol, len(closed_candles), trigger_candle
+
+
+def calculate_rvol_from_candles(
+    candles_15m: Sequence[CandleDTO],
+    window: int = 20,
+    now_ms: Optional[int] = None,
+) -> tuple[float, int]:
+    """
+    Computes RVOL without downward bias from an unclosed forming 15m candle.
+    Returns `(rvol, closed_candle_count)`.
+    """
+    best_rvol, closed_count, _ = calculate_rvol_and_trigger_candle(
+        candles_15m=candles_15m,
+        window=window,
+        now_ms=now_ms,
+    )
+    return best_rvol, closed_count
+
+
+def select_daily_utc_candles(candles_15m: Sequence[CandleDTO]) -> Sequence[CandleDTO]:
+    """
+    Selects candles belonging to the current UTC session (since 00:00 UTC of the latest bar).
+    Falls back to the trailing 96 bars (rolling 24h) right after 00:00 UTC when < 4 bars exist.
+    """
+    if not candles_15m:
+        return []
+    latest_open_ms = candles_15m[-1].timestamp_open_ms
+    if latest_open_ms > 0:
+        utc_midnight_ms = (latest_open_ms // _ONE_DAY_MS) * _ONE_DAY_MS
+        session_bars = [c for c in candles_15m if c.timestamp_open_ms >= utc_midnight_ms]
+        if len(session_bars) >= 4:
+            return session_bars
+    return candles_15m[-96:] if len(candles_15m) >= 96 else candles_15m
+
+
+def count_active_utc_closed_candles(
+    candles_15m: Sequence[CandleDTO],
+    now_ms: Optional[int] = None,
+) -> int:
+    """
+    Counts closed 15m candles in the active UTC session (since 00:00 UTC of the latest closed bar).
+    Used to detect early-UTC-session (`00:00-02:00 UTC`, < 8 bars) VWAP StdDev compression.
+    """
+    if not candles_15m:
+        return 0
+    if now_ms is not None:
+        closed = [
+            c
+            for c in candles_15m
+            if c.timestamp_close_ms <= 0 or c.timestamp_close_ms <= now_ms
+        ]
+    else:
+        closed = list(candles_15m)
+    if not closed:
+        return 0
+    latest_open_ms = closed[-1].timestamp_open_ms
+    if latest_open_ms <= 0:
+        return len(closed)
+    utc_midnight_ms = (latest_open_ms // _ONE_DAY_MS) * _ONE_DAY_MS
+    return sum(1 for c in closed if c.timestamp_open_ms >= utc_midnight_ms)
+
+
+def calculate_daily_vwap_with_std(
+    candles: Sequence[CandleDTO],
+    atr_14: Optional[Decimal] = None,
+    active_session_closed_bars: Optional[int] = None,
+    min_session_bars: int = 8,
+) -> tuple[Decimal, Decimal]:
+    """
+    Vectorized Daily VWAP and volume-weighted price standard deviation (`vwap_std`)
+    over active UTC session 15m candles using NumPy and Typical Price = (H + L + C) / 3.
+    When fewer than `min_session_bars` (8) closed 15m bars exist in the active UTC session
+    (`00:00-02:00 UTC`), applies a volatility dispersion floor:
+    `effective_vwap_std = max(vwap_std, 0.5 * float(atr_14))`.
+    Guards against NaN/Inf and zero volume.
+    """
+    if not candles:
+        return Decimal("0"), Decimal("0")
+
+    highs = _to_finite_float_array([c.high for c in candles])
+    lows = _to_finite_float_array([c.low for c in candles])
+    closes = _to_finite_float_array([c.close for c in candles])
+    volumes = _to_finite_float_array([c.volume for c in candles])
+
+    if (
+        highs.size == 0
+        or lows.size == 0
+        or closes.size == 0
+        or volumes.size == 0
+    ):
+        return Decimal("0"), Decimal("0")
+
+    total_vol = float(np.sum(volumes))
+    if not math.isfinite(total_vol) or total_vol <= 0.0:
+        last_close = candles[-1].close
+        vwap_fallback = (
+            last_close
+            if last_close.is_finite() and last_close > Decimal("0")
+            else Decimal("0")
+        )
+        return vwap_fallback, Decimal("0")
+
+    typical_price = (highs + lows + closes) / 3.0
+    vwap_val = float(np.sum(typical_price * volumes) / total_vol)
+    if not math.isfinite(vwap_val) or vwap_val <= 0.0:
+        return Decimal("0"), Decimal("0")
+
+    variance = float(np.sum(volumes * np.square(typical_price - vwap_val)) / total_vol)
+    std_val = math.sqrt(max(0.0, variance)) if math.isfinite(variance) else 0.0
+    if not math.isfinite(std_val) or std_val < 0.0:
+        std_val = 0.0
+
+    session_bar_count = (
+        active_session_closed_bars
+        if active_session_closed_bars is not None
+        else len(candles)
+    )
+    if session_bar_count < min_session_bars:
+        atr_ref = (
+            atr_14
+            if (atr_14 is not None and atr_14.is_finite() and atr_14 > Decimal("0"))
+            else calculate_atr_14(candles, period=14)
+        )
+        if atr_ref.is_finite() and atr_ref > Decimal("0"):
+            std_val = max(std_val, 0.5 * float(atr_ref))
+
+    return Decimal(f"{vwap_val:.8f}"), Decimal(f"{std_val:.8f}")
 
 
 def calculate_daily_vwap(candles: Sequence[CandleDTO]) -> Decimal:
     """
-    Vectorized Daily VWAP calculation over 15m candles using Typical Price = (H + L + C) / 3.
+    Vectorized Daily VWAP calculation over 15m candles using NumPy (no pandas overhead)
+    and Typical Price = (H + L + C) / 3. Guards against NaN/Inf.
     """
-    if not candles:
-        return Decimal("0")
+    vwap_dec, _ = calculate_daily_vwap_with_std(candles)
+    return vwap_dec
 
-    df = pd.DataFrame(
-        {
-            "high": [float(c.high) for c in candles],
-            "low": [float(c.low) for c in candles],
-            "close": [float(c.close) for c in candles],
-            "volume": [float(c.volume) for c in candles],
-        }
-    )
-    total_vol = float(df["volume"].sum())
-    if total_vol <= 0.0:
-        return candles[-1].close
 
-    typical_price = (df["high"] + df["low"] + df["close"]) / 3.0
-    vwap_val = float((typical_price * df["volume"]).sum() / total_vol)
-    return Decimal(f"{vwap_val:.8f}")
+def calculate_directional_clv(
+    candle: CandleDTO,
+    direction: SignalDirection,
+) -> Optional[float]:
+    """
+    Computes Directional Close Location Value (CLV) on a 15m candle (`high > low`):
+    - LONG:  (close - low) / (high - low)
+    - SHORT: (high - close) / (high - low)
+    Returns None if high <= low, non-finite OHLC, or unsupported direction.
+    """
+    if not (
+        candle.open.is_finite()
+        and candle.high.is_finite()
+        and candle.low.is_finite()
+        and candle.close.is_finite()
+    ):
+        return None
+    rng = candle.high - candle.low
+    if rng <= Decimal("0"):
+        return None
+
+    if direction == SignalDirection.LONG:
+        clv = float((candle.close - candle.low) / rng)
+    elif direction == SignalDirection.SHORT:
+        clv = float((candle.high - candle.close) / rng)
+    else:
+        return None
+    return clv if math.isfinite(clv) else None
+
+
+def passes_directional_clv_filter(
+    candle: CandleDTO,
+    direction: SignalDirection,
+    min_clv: float = 0.60,
+) -> tuple[bool, Optional[float]]:
+    """
+    Anti-Wick-Rejection Filter on trigger 15m candle (`high > low`):
+    - LONG:  requires `close > open` AND `(close - low) / (high - low) >= min_clv`
+    - SHORT: requires `open > close` AND `(high - close) / (high - low) >= min_clv`
+    """
+    clv = calculate_directional_clv(candle, direction)
+    if clv is None:
+        return False, None
+    if direction == SignalDirection.LONG:
+        return (candle.close > candle.open and clv >= min_clv), clv
+    if direction == SignalDirection.SHORT:
+        return (candle.open > candle.close and clv >= min_clv), clv
+    return False, None
+
+
+def calculate_spot_perp_basis_pct(
+    mark_px: Decimal | float,
+    oracle_px: Decimal | float,
+) -> Optional[float]:
+    """
+    Computes spot-perp basis in percentage points:
+    `((mark_px - oracle_px) / oracle_px) * 100.0` when `oracle_px > 0`.
+    """
+    try:
+        mark_dec = mark_px if isinstance(mark_px, Decimal) else Decimal(str(mark_px))
+        oracle_dec = oracle_px if isinstance(oracle_px, Decimal) else Decimal(str(oracle_px))
+    except Exception:
+        return None
+    if not (mark_dec.is_finite() and oracle_dec.is_finite()) or oracle_dec <= Decimal("0"):
+        return None
+    basis = float(((mark_dec - oracle_dec) / oracle_dec) * Decimal("100"))
+    return basis if math.isfinite(basis) else None
 
 
 def calculate_vwap_distance_pct(
@@ -80,9 +342,11 @@ def calculate_vwap_distance_pct(
     Example: +0.04 means +4.0% above Daily VWAP; -0.02 means -2.0% below Daily VWAP.
     """
     vwap_f = float(daily_vwap)
-    if vwap_f <= 0.0:
+    px_f = float(current_price)
+    if not (math.isfinite(vwap_f) and math.isfinite(px_f)) or vwap_f <= 0.0 or px_f <= 0.0:
         return 0.0
-    return (float(current_price) - vwap_f) / vwap_f
+    dist = (px_f - vwap_f) / vwap_f
+    return dist if math.isfinite(dist) else 0.0
 
 
 def calculate_atr_14(
@@ -90,18 +354,20 @@ def calculate_atr_14(
     period: int = 14,
 ) -> Decimal:
     """
-    Vectorized 14-period Average True Range (ATR-14) using numpy and pandas.
+    Vectorized 14-period Average True Range (ATR-14) using NumPy with NaN/Inf guards.
     TR_t = max(H_t - L_t, |H_t - C_{t-1}|, |L_t - C_{t-1}|)
     """
     if not candles:
         return Decimal("0")
     if len(candles) == 1:
         diff = candles[0].high - candles[0].low
-        return diff if diff > Decimal("0") else Decimal("0")
+        return diff if (diff.is_finite() and diff > Decimal("0")) else Decimal("0")
 
-    highs = np.array([float(c.high) for c in candles], dtype=np.float64)
-    lows = np.array([float(c.low) for c in candles], dtype=np.float64)
-    closes = np.array([float(c.close) for c in candles], dtype=np.float64)
+    highs = _to_finite_float_array([c.high for c in candles])
+    lows = _to_finite_float_array([c.low for c in candles])
+    closes = _to_finite_float_array([c.close for c in candles])
+    if highs.size == 0 or lows.size == 0 or closes.size == 0:
+        return Decimal("0")
 
     prev_closes = np.roll(closes, 1)
     prev_closes[0] = closes[0]
@@ -113,6 +379,8 @@ def calculate_atr_14(
 
     window = min(period, len(true_range))
     atr_val = float(np.mean(true_range[-window:]))
+    if not math.isfinite(atr_val) or atr_val <= 0.0:
+        return Decimal("0")
     return Decimal(f"{atr_val:.8f}")
 
 
@@ -127,9 +395,14 @@ def calculate_1h_return_pct(candles_15m: Sequence[CandleDTO]) -> float:
     idx_1h_ago = -5 if len(candles_15m) >= 5 else 0
     close_prev = float(candles_15m[idx_1h_ago].close)
     close_now = float(candles_15m[-1].close)
-    if close_prev <= 0.0:
+    if (
+        not (math.isfinite(close_prev) and math.isfinite(close_now))
+        or close_prev <= 0.0
+        or close_now <= 0.0
+    ):
         return 0.0
-    return (close_now - close_prev) / close_prev
+    ret = (close_now - close_prev) / close_prev
+    return ret if math.isfinite(ret) else 0.0
 
 
 def evaluate_btc_macro_regime(
@@ -142,6 +415,8 @@ def evaluate_btc_macro_regime(
     If BTC 1-hour return is <= -2.0% (-0.02), block all altcoin LONG signals
     unless the candidate asset's 1-hour return is > +1.5% (+0.015).
     """
+    if not (math.isfinite(btc_1h_return_pct) and math.isfinite(asset_1h_return_pct)):
+        return False
     if proposed_direction != SignalDirection.LONG:
         return True
     if btc_1h_return_pct <= -0.02:
@@ -151,19 +426,27 @@ def evaluate_btc_macro_regime(
 
 class Gate1QuantFilter:
     """
-    Gate 1 Deterministic Quant & Microstructure Filter.
-    Filters out 95%+ of noise using pure vectorized Python math before any LLM call.
+    Gate 1 Deterministic Quant & Microstructure Filter (v1.1.1).
+    Filters out 95%+ of noise using pure vectorized NumPy math before any LLM call.
     """
 
     MIN_HL_24H_VOLUME_USD: Decimal = Decimal("2000000")
-    MIN_RVOL_RATIO: float = 2.5
-    MIN_OI_DELTA_1H_PCT: float = 0.05
+    MIN_RVOL_RATIO: float = 2.2
+    MIN_OI_DELTA_1H_PCT: float = 0.03
+    MIN_OI_DELTA_15M_EXHAUSTION_PCT: float = -0.03
+    MIN_CLOSED_CANDLES: int = 21
+    EARLY_UTC_SESSION_MIN_BARS: int = 8
 
-    MAX_LONG_VWAP_DIST_PCT: float = 0.08
+    MIN_CLV_RATIO: float = 0.60
+    MAX_ABS_SPOT_PERP_BASIS_PCT: float = 0.45
+    MAX_VWAP_ZSCORE: float = 2.2
+    MAX_VWAP_HARD_CEILING_PCT: float = 0.10
+    MIN_VWAP_STD_REL_EPS: float = 1e-4
+
+    MAX_LONG_VWAP_DIST_PCT: float = 0.10
     MAX_LONG_FUNDING_HOURLY: float = 0.00005
 
-    MIN_SHORT_VWAP_DIST_PCT: float = -0.08
-    MAX_SHORT_VWAP_DIST_PCT: float = -0.005
+    MIN_SHORT_VWAP_DIST_PCT: float = -0.10
     MIN_SHORT_FUNDING_HOURLY: float = -0.00005
 
     MIN_PM_HOURS: float = 6.0
@@ -172,16 +455,33 @@ class Gate1QuantFilter:
     MAX_PM_SPREAD: Decimal = Decimal("0.03")
     MIN_PM_PROB: Decimal = Decimal("0.15")
     MAX_PM_PROB: Decimal = Decimal("0.85")
+    MIN_PM_PRICE_SHIFT_1H: float = 0.030
+    MIN_PM_VOLUME_DELTA_1H_USD: float = 5000.0
+    MIN_PM_TURNOVER_RATIO: Decimal = Decimal("1.5")
 
     def __init__(
         self,
         hyperliquid_client: Optional[HyperliquidVenueAdapter] = None,
         polymarket_client: Optional[PolymarketVenueAdapter] = None,
+        pm_snapshot_repo: Optional[PolymarketSnapshotRepositoryProtocol] = None,
         max_concurrent_candles: int = 3,
+        hl_min_rvol: Optional[float] = None,
+        hl_min_oi_delta_1h: Optional[float] = None,
     ) -> None:
         self._hl_client = hyperliquid_client
         self._pm_client = polymarket_client
+        self._pm_snapshot_repo = pm_snapshot_repo
         self._candle_semaphore = asyncio.Semaphore(max_concurrent_candles)
+        self._min_rvol_ratio = (
+            float(hl_min_rvol) if hl_min_rvol is not None else self.MIN_RVOL_RATIO
+        )
+        self._min_oi_delta_1h_pct = (
+            float(hl_min_oi_delta_1h)
+            if hl_min_oi_delta_1h is not None
+            else self.MIN_OI_DELTA_1H_PCT
+        )
+        self.last_hl_scanned_count: int = 0
+        self.last_pm_scanned_count: int = 0
 
     def compute_asset_microstructure_metrics(
         self,
@@ -189,30 +489,88 @@ class Gate1QuantFilter:
         candles_15m: Sequence[CandleDTO],
         oi_delta_1h_pct: Optional[float] = None,
         btc_1h_return_pct: float = 0.0,
+        now_ms: Optional[int] = None,
+        oi_delta_15m_pct: Optional[float] = None,
+        funding_rate_1h_delta: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Computes exact Gate 1 microstructure metrics (RVOL, Daily VWAP, VWAP Distance %,
-        ATR-14, 1h Return %) for a Hyperliquid asset and its 15m candle series.
-        Handles cold-start warmup (oi_delta_1h_pct is None) gracefully.
+        Computes exact Gate 1 v1.1.1 microstructure metrics (RVOL, Daily VWAP, VWAP StdDev,
+        VWAP Z-Score, Spot-Perp Basis %, Directional CLV, ATR-14, 1h Return %) for a
+        Hyperliquid asset and its 15m candle series.
         """
-        rvol = calculate_rvol([c.volume for c in candles_15m], window=20)
-        daily_candles = candles_15m[-96:] if len(candles_15m) >= 96 else candles_15m
-        daily_vwap = calculate_daily_vwap(daily_candles)
+        rvol, closed_count, trigger_candle = calculate_rvol_and_trigger_candle(
+            candles_15m, window=20, now_ms=now_ms
+        )
+        closed_candles = (
+            [
+                c
+                for c in candles_15m
+                if c.timestamp_close_ms <= 0 or c.timestamp_close_ms <= now_ms
+            ]
+            if now_ms is not None
+            else list(candles_15m)
+        )
+        if closed_count < self.MIN_CLOSED_CANDLES:
+            rvol = calculate_rvol([c.volume for c in candles_15m], window=20)
+            trigger_candle = candles_15m[-1] if candles_15m else None
+        atr_source = closed_candles if len(closed_candles) >= 14 else candles_15m
+        atr_14 = calculate_atr_14(atr_source, period=14)
+        daily_candles = select_daily_utc_candles(candles_15m)
+        utc_closed_bars = count_active_utc_closed_candles(candles_15m, now_ms=now_ms)
+        daily_vwap, vwap_std = calculate_daily_vwap_with_std(
+            daily_candles,
+            atr_14=atr_14,
+            active_session_closed_bars=utc_closed_bars,
+            min_session_bars=self.EARLY_UTC_SESSION_MIN_BARS,
+        )
         current_px = asset.mid_px if asset.mid_px > Decimal("0") else asset.mark_px
         vwap_dist = calculate_vwap_distance_pct(current_px, daily_vwap)
-        atr_14 = calculate_atr_14(candles_15m, period=14)
         asset_1h_ret = calculate_1h_return_pct(candles_15m)
+        basis_pct = calculate_spot_perp_basis_pct(asset.mark_px, asset.oracle_px)
+
+        vwap_zscore: Optional[float] = None
+        if daily_vwap > Decimal("0") and vwap_std > Decimal("0"):
+            if float(vwap_std) / float(daily_vwap) >= self.MIN_VWAP_STD_REL_EPS:
+                z_val = float(current_px - daily_vwap) / float(vwap_std)
+                if math.isfinite(z_val):
+                    vwap_zscore = round(z_val, 4)
+
+        clv_dir = SignalDirection.LONG if vwap_dist >= 0.0 else SignalDirection.SHORT
+        clv_ratio = (
+            calculate_directional_clv(trigger_candle, clv_dir)
+            if trigger_candle is not None
+            else None
+        )
+
         return {
             "coin": asset.coin,
             "current_price": current_px,
             "day_ntl_vlm": asset.day_ntl_vlm,
             "rvol_ratio": round(rvol, 4),
             "daily_vwap": daily_vwap,
+            "daily_vwap_std": vwap_std,
             "vwap_distance_pct": round(vwap_dist, 6),
+            "vwap_zscore": vwap_zscore,
+            "spot_perp_basis_pct": round(basis_pct, 4) if basis_pct is not None else None,
+            "clv_ratio": round(clv_ratio, 4) if clv_ratio is not None else None,
             "atr_14": atr_14,
             "asset_1h_return_pct": round(asset_1h_ret, 6),
             "btc_1h_return_pct": round(btc_1h_return_pct, 6),
-            "oi_delta_1h_pct": round(oi_delta_1h_pct, 6) if oi_delta_1h_pct is not None else None,
+            "oi_delta_1h_pct": (
+                round(oi_delta_1h_pct, 6)
+                if oi_delta_1h_pct is not None and math.isfinite(oi_delta_1h_pct)
+                else None
+            ),
+            "oi_delta_15m_pct": (
+                round(oi_delta_15m_pct, 6)
+                if oi_delta_15m_pct is not None and math.isfinite(oi_delta_15m_pct)
+                else None
+            ),
+            "funding_rate_1h_delta": (
+                round(funding_rate_1h_delta, 8)
+                if funding_rate_1h_delta is not None and math.isfinite(funding_rate_1h_delta)
+                else None
+            ),
             "funding_hourly": asset.funding_hourly,
         }
 
@@ -224,71 +582,178 @@ class Gate1QuantFilter:
         btc_1h_return_pct: float,
         now_utc: Optional[datetime] = None,
         allow_cold_start_oi: bool = False,
+        now_ms: Optional[int] = None,
+        oi_delta_15m_pct: Optional[float] = None,
+        funding_rate_1h_delta: Optional[float] = None,
     ) -> Optional[MarketAnomalyDTO]:
         """
-        Evaluates a single Hyperliquid asset against all Gate 1 LONG and SHORT rules.
-        During cold-start warmup (oi_delta_1h_pct is None), returns None gracefully
-        unless allow_cold_start_oi=True is explicitly enabled for smoke testing.
+        Evaluates a single Hyperliquid asset against all Gate 1 v1.1 LONG and SHORT rules:
+        - Liquidity floor (>= $2M 24h), >= 21 closed 15m candles, RVOL >= 2.5
+        - OI 4-Quadrant alignment (LONG: price_1h > 0 & OI_1h >= +5%; SHORT: price_1h < 0 & OI_1h >= +5%)
+        - 15m Liquidation Exhaustion Guard (reject if oi_delta_15m_pct <= -3.0%)
+        - Spot-Perp Basis Guard (LONG <= +0.45%, SHORT >= -0.45%)
+        - Dynamic VWAP StdDev Band (<= 2.2 * vwap_std, hard safety ceiling +/-10.0%)
+        - Directional CLV Anti-Wick-Rejection Filter (>= 0.60 and color-aligned trigger 15m candle)
+        - Funding Rate Anti-Crowding & BTC Macro Regime Filter
         """
-        if asset.day_ntl_vlm < self.MIN_HL_24H_VOLUME_USD:
+        if not asset.day_ntl_vlm.is_finite() or asset.day_ntl_vlm < self.MIN_HL_24H_VOLUME_USD:
             return None
+        if not math.isfinite(asset.funding_hourly) or not math.isfinite(btc_1h_return_pct):
+            return None
+
+        current_px = asset.mid_px if asset.mid_px > Decimal("0") else asset.mark_px
+        if not current_px.is_finite() or current_px <= Decimal("0"):
+            return None
+
         if oi_delta_1h_pct is None:
             if not allow_cold_start_oi:
                 return None
             effective_oi_delta = 0.0
         else:
-            if oi_delta_1h_pct < self.MIN_OI_DELTA_1H_PCT:
+            if (
+                not math.isfinite(oi_delta_1h_pct)
+                or oi_delta_1h_pct < self._min_oi_delta_1h_pct
+            ):
                 return None
             effective_oi_delta = oi_delta_1h_pct
-        if len(candles_15m) < 14:
+
+        # 15m Liquidation Exhaustion Guard
+        if oi_delta_15m_pct is not None:
+            if (
+                not math.isfinite(oi_delta_15m_pct)
+                or oi_delta_15m_pct <= self.MIN_OI_DELTA_15M_EXHAUSTION_PCT
+            ):
+                return None
+
+        ref_now_ms = (
+            now_ms
+            if now_ms is not None
+            else (int(now_utc.timestamp() * 1000) if now_utc is not None else None)
+        )
+        rvol, closed_count, trigger_candle = calculate_rvol_and_trigger_candle(
+            candles_15m, window=20, now_ms=ref_now_ms
+        )
+        if closed_count < self.MIN_CLOSED_CANDLES or trigger_candle is None:
+            return None
+        if not math.isfinite(rvol) or rvol < self._min_rvol_ratio:
             return None
 
-        rvol = calculate_rvol([c.volume for c in candles_15m], window=20)
-        if rvol < self.MIN_RVOL_RATIO:
+        closed_candles = (
+            [
+                c
+                for c in candles_15m
+                if c.timestamp_close_ms <= 0 or c.timestamp_close_ms <= ref_now_ms
+            ]
+            if ref_now_ms is not None
+            else list(candles_15m)
+        )
+        atr_14 = calculate_atr_14(closed_candles, period=14)
+        if atr_14 <= Decimal("0"):
             return None
-
-        daily_candles = candles_15m[-96:] if len(candles_15m) >= 96 else candles_15m
-        daily_vwap = calculate_daily_vwap(daily_candles)
-        current_px = asset.mid_px if asset.mid_px > Decimal("0") else asset.mark_px
+        daily_candles = select_daily_utc_candles(candles_15m)
+        utc_closed_bars = count_active_utc_closed_candles(candles_15m, now_ms=ref_now_ms)
+        daily_vwap, vwap_std = calculate_daily_vwap_with_std(
+            daily_candles,
+            atr_14=atr_14,
+            active_session_closed_bars=utc_closed_bars,
+            min_session_bars=self.EARLY_UTC_SESSION_MIN_BARS,
+        )
+        if daily_vwap <= Decimal("0"):
+            return None
         vwap_dist = calculate_vwap_distance_pct(current_px, daily_vwap)
-        atr_14 = calculate_atr_14(candles_15m, period=14)
         asset_1h_ret = calculate_1h_return_pct(candles_15m)
+        spot_perp_basis_pct = calculate_spot_perp_basis_pct(asset.mark_px, asset.oracle_px)
+
+        vwap_f = float(daily_vwap)
+        vwap_std_f = float(vwap_std)
+        vwap_std_near_zero = (
+            not math.isfinite(vwap_std_f)
+            or vwap_std_f <= 0.0
+            or (vwap_std_f / vwap_f) < self.MIN_VWAP_STD_REL_EPS
+        )
+        vwap_zscore: Optional[float] = None
+        if not vwap_std_near_zero:
+            z_raw = float(current_px - daily_vwap) / vwap_std_f
+            if math.isfinite(z_raw):
+                vwap_zscore = z_raw
+
+        max_band_dec = Decimal(str(self.MAX_VWAP_ZSCORE)) * vwap_std
+        hard_ceiling_dec = Decimal(str(self.MAX_VWAP_HARD_CEILING_PCT)) * daily_vwap
 
         direction: Optional[SignalDirection] = None
+        clv_ratio: Optional[float] = None
 
         # Check LONG criteria
+        long_diff_dec = current_px - daily_vwap
+        long_vwap_ok = (
+            long_diff_dec > Decimal("0")
+            and long_diff_dec <= hard_ceiling_dec
+            and (vwap_std_near_zero or long_diff_dec <= max_band_dec)
+        )
+        long_basis_ok = (
+            spot_perp_basis_pct is None
+            or spot_perp_basis_pct <= self.MAX_ABS_SPOT_PERP_BASIS_PCT
+        )
         if (
-            0.0 < vwap_dist <= self.MAX_LONG_VWAP_DIST_PCT
+            long_vwap_ok
+            and long_basis_ok
+            and asset_1h_ret > 0.0
             and asset.funding_hourly <= self.MAX_LONG_FUNDING_HOURLY
         ):
-            if evaluate_btc_macro_regime(
+            clv_ok, clv_val = passes_directional_clv_filter(
+                trigger_candle,
+                SignalDirection.LONG,
+                min_clv=self.MIN_CLV_RATIO,
+            )
+            if clv_ok and evaluate_btc_macro_regime(
                 btc_1h_return_pct=btc_1h_return_pct,
                 asset_1h_return_pct=asset_1h_ret,
                 proposed_direction=SignalDirection.LONG,
             ):
                 direction = SignalDirection.LONG
+                clv_ratio = clv_val
 
         # Check SHORT criteria if not LONG
         if direction is None:
+            short_diff_dec = daily_vwap - current_px
+            short_vwap_ok = (
+                short_diff_dec > Decimal("0")
+                and short_diff_dec <= hard_ceiling_dec
+                and (vwap_std_near_zero or short_diff_dec <= max_band_dec)
+            )
+            short_basis_ok = (
+                spot_perp_basis_pct is None
+                or spot_perp_basis_pct >= -self.MAX_ABS_SPOT_PERP_BASIS_PCT
+            )
             if (
-                self.MIN_SHORT_VWAP_DIST_PCT <= vwap_dist <= self.MAX_SHORT_VWAP_DIST_PCT
+                short_vwap_ok
+                and short_basis_ok
+                and asset_1h_ret < 0.0
                 and asset.funding_hourly >= self.MIN_SHORT_FUNDING_HOURLY
             ):
-                direction = SignalDirection.SHORT
+                clv_ok, clv_val = passes_directional_clv_filter(
+                    trigger_candle,
+                    SignalDirection.SHORT,
+                    min_clv=self.MIN_CLV_RATIO,
+                )
+                if clv_ok:
+                    direction = SignalDirection.SHORT
+                    clv_ratio = clv_val
 
         if direction is None:
             return None
 
-        if asset.impact_bid_px is not None and asset.impact_ask_px is not None:
+        if (
+            asset.impact_bid_px is not None
+            and asset.impact_ask_px is not None
+            and asset.impact_bid_px.is_finite()
+            and asset.impact_ask_px.is_finite()
+        ):
             spread = abs(asset.impact_ask_px - asset.impact_bid_px)
         else:
             spread = Decimal("0.0")
 
-        sz_step = (
-            Decimal("10") ** (-asset.sz_decimals)
-            if asset.sz_decimals > 0
-            else Decimal("1")
-        )
+        sz_step = hyperliquid_size_quantum(sz_decimals=asset.sz_decimals)
 
         anomaly = MarketAnomalyDTO(
             anomaly_id=f"hl-{asset.coin.lower()}-{uuid.uuid4().hex[:10]}",
@@ -297,6 +762,9 @@ class Gate1QuantFilter:
             symbol_or_market_id=asset.coin,
             asset_name_or_question=f"{asset.coin} Hyperliquid Perpetuals",
             target_token_id=None,
+            no_token_id=None,
+            sz_decimals=asset.sz_decimals,
+            tick_size=sz_step,
             sz_decimals_or_tick=sz_step,
             current_price=current_px,
             rvol_ratio=round(rvol, 4),
@@ -306,16 +774,33 @@ class Gate1QuantFilter:
             btc_1h_return_pct=round(btc_1h_return_pct, 6),
             atr_14=atr_14,
             hours_to_resolution=None,
+            market_volume_usd=asset.day_ntl_vlm,
+            neg_risk=False,
             bid_ask_spread=spread,
             proposed_direction=direction,
+            spot_perp_basis_pct=(
+                round(spot_perp_basis_pct, 4) if spot_perp_basis_pct is not None else None
+            ),
+            funding_rate_1h_delta=(
+                round(funding_rate_1h_delta, 8)
+                if funding_rate_1h_delta is not None and math.isfinite(funding_rate_1h_delta)
+                else None
+            ),
+            vwap_zscore=round(vwap_zscore, 4) if vwap_zscore is not None else None,
+            clv_ratio=round(clv_ratio, 4) if clv_ratio is not None else None,
+            pm_price_delta_1h=None,
         )
         logger.info(
-            "[ANOMALY] Gate 1 HYPERLIQUID match: %s dir=%s RVOL=%.2f OI_1h=%.2f%% VWAP_dist=%.2f%%",
+            "[ANOMALY] Gate 1 HYPERLIQUID match: %s dir=%s RVOL=%.2f OI_1h=%.2f%% "
+            "VWAP_dist=%.2f%% VWAP_z=%s basis=%s%% CLV=%s",
             asset.coin,
             direction.value,
             rvol,
             effective_oi_delta * 100.0,
             vwap_dist * 100.0,
+            f"{anomaly.vwap_zscore:.2f}" if anomaly.vwap_zscore is not None else "NA",
+            f"{anomaly.spot_perp_basis_pct:+.3f}" if anomaly.spot_perp_basis_pct is not None else "NA",
+            f"{anomaly.clv_ratio:.2f}" if anomaly.clv_ratio is not None else "NA",
         )
         return anomaly
 
@@ -324,21 +809,89 @@ class Gate1QuantFilter:
         candidate: PolymarketCandidateDTO,
         rvol_ratio: float = 2.5,
         now_utc: Optional[datetime] = None,
+        pm_price_delta_1h: Optional[float] = None,
+        yes_midpoint_1h_ago: Optional[float] = None,
+        volume_24h_1h_ago: Optional[float] = None,
+        volume_total_1h_ago: Optional[float] = None,
     ) -> Optional[MarketAnomalyDTO]:
         """
-        Evaluates a Polymarket market against all Gate 1 Short-Horizon criteria (Section 6.2):
+        Evaluates a Polymarket market against all Gate 1 v1.1.2 Short-Horizon criteria (Section 6.2):
         - 6 <= Hours to Resolution <= 72
         - Total Market Volume >= $25,000 AND Best Bid-Ask Spread <= $0.03
         - Current Implied Probability (P_market) between $0.15 and $0.85
+        - Warmup Cold-Start Quota Guard (no 1h snapshot yet):
+          require `volume_24h / liquidity >= 1.5`
+        - Post-Warmup Fresh 1h Activity Detector (1h snapshot exists):
+          require `abs(yes_midpoint - yes_midpoint_1h_ago) >= 0.030`
+          OR monotonic cumulative 1h volume growth `(volume_usd - volume_total_1h_ago) >= 5000.0`
+          (falling back to `volume_24h - volume_24h_1h_ago` only when cumulative baseline is absent).
         """
+        if not math.isfinite(candidate.hours_to_resolution):
+            return None
         if not (self.MIN_PM_HOURS <= candidate.hours_to_resolution <= self.MAX_PM_HOURS):
             return None
-        if candidate.volume_usd < self.MIN_PM_VOLUME_USD:
+        if not candidate.volume_usd.is_finite() or candidate.volume_usd < self.MIN_PM_VOLUME_USD:
             return None
-        if candidate.spread_yes > self.MAX_PM_SPREAD:
+        if not candidate.spread_yes.is_finite() or candidate.spread_yes > self.MAX_PM_SPREAD:
             return None
-        if not (self.MIN_PM_PROB <= candidate.midpoint_yes <= self.MAX_PM_PROB):
+        if not candidate.midpoint_yes.is_finite() or not (
+            self.MIN_PM_PROB <= candidate.midpoint_yes <= self.MAX_PM_PROB
+        ):
             return None
+
+        effective_price_delta_1h: Optional[float] = pm_price_delta_1h
+        if effective_price_delta_1h is None and yes_midpoint_1h_ago is not None:
+            if not math.isfinite(yes_midpoint_1h_ago):
+                return None
+            effective_price_delta_1h = round(
+                float(candidate.midpoint_yes) - yes_midpoint_1h_ago, 6
+            )
+
+        has_1h_snapshot = (
+            yes_midpoint_1h_ago is not None
+            or volume_total_1h_ago is not None
+            or volume_24h_1h_ago is not None
+            or pm_price_delta_1h is not None
+        )
+
+        if not has_1h_snapshot:
+            # Cold-start 60m warmup guard: require active 24h turnover >= 1.5x liquidity
+            has_warmup_turnover = (
+                candidate.liquidity_usd.is_finite()
+                and candidate.liquidity_usd > Decimal("0")
+                and candidate.volume_24h_usd.is_finite()
+                and (candidate.volume_24h_usd / candidate.liquidity_usd)
+                >= self.MIN_PM_TURNOVER_RATIO
+            )
+            if not has_warmup_turnover:
+                return None
+        else:
+            # Post-warmup fresh 1h activity detector (price shift >= 3.0c OR cumulative 1h vol >= $5,000)
+            if effective_price_delta_1h is not None and not math.isfinite(
+                effective_price_delta_1h
+            ):
+                return None
+            has_price_shift = (
+                effective_price_delta_1h is not None
+                and abs(round(effective_price_delta_1h, 6)) >= self.MIN_PM_PRICE_SHIFT_1H
+            )
+            if volume_total_1h_ago is not None:
+                has_volume_surge = (
+                    math.isfinite(volume_total_1h_ago)
+                    and candidate.volume_usd.is_finite()
+                    and round(float(candidate.volume_usd) - volume_total_1h_ago, 6)
+                    >= self.MIN_PM_VOLUME_DELTA_1H_USD
+                )
+            else:
+                has_volume_surge = (
+                    volume_24h_1h_ago is not None
+                    and math.isfinite(volume_24h_1h_ago)
+                    and candidate.volume_24h_usd.is_finite()
+                    and round(float(candidate.volume_24h_usd) - volume_24h_1h_ago, 6)
+                    >= self.MIN_PM_VOLUME_DELTA_1H_USD
+                )
+            if not (has_price_shift or has_volume_surge):
+                return None
 
         anomaly = MarketAnomalyDTO(
             anomaly_id=f"pm-{candidate.market_id}-{uuid.uuid4().hex[:10]}",
@@ -348,6 +901,8 @@ class Gate1QuantFilter:
             asset_name_or_question=candidate.question,
             target_token_id=candidate.yes_token_id,
             no_token_id=candidate.no_token_id,
+            sz_decimals=None,
+            tick_size=candidate.minimum_tick_size,
             sz_decimals_or_tick=candidate.minimum_tick_size,
             current_price=candidate.midpoint_yes,
             rvol_ratio=max(rvol_ratio, 2.5),
@@ -357,15 +912,25 @@ class Gate1QuantFilter:
             btc_1h_return_pct=None,
             atr_14=None,
             hours_to_resolution=round(candidate.hours_to_resolution, 2),
+            market_volume_usd=candidate.volume_usd,
+            neg_risk=candidate.neg_risk,
             bid_ask_spread=candidate.spread_yes,
             proposed_direction=SignalDirection.BUY_YES,
+            pm_price_delta_1h=(
+                round(effective_price_delta_1h, 4)
+                if effective_price_delta_1h is not None
+                else None
+            ),
         )
         logger.info(
-            "[ANOMALY] Gate 1 POLYMARKET match: id=%s mid=%s spread=%s hrs=%.1f",
+            "[ANOMALY] Gate 1 POLYMARKET match: id=%s mid=%s spread=%s hrs=%.1f delta_1h=%s",
             candidate.market_id,
             candidate.midpoint_yes,
             candidate.spread_yes,
             candidate.hours_to_resolution,
+            f"{anomaly.pm_price_delta_1h:+.4f}"
+            if anomaly.pm_price_delta_1h is not None
+            else "WARMUP",
         )
         return anomaly
 
@@ -373,24 +938,37 @@ class Gate1QuantFilter:
         self,
         oi_deltas: Optional[Dict[str, Optional[float]]] = None,
         allow_cold_start_oi: bool = False,
+        oi_metrics: Optional[Dict[str, Dict[str, Optional[float]]]] = None,
     ) -> List[MarketAnomalyDTO]:
+        self.last_hl_scanned_count = 0
         if self._hl_client is None:
             return []
 
         assets = await self._hl_client.fetch_meta_and_asset_ctxs()
+        self.last_hl_scanned_count = len(assets)
         now_ms = int(time.time() * 1000)
-        start_24h_ms = now_ms - 24 * 3_600_000
+        start_24h_ms = now_ms - _ONE_DAY_MS
 
-        if oi_deltas is None and hasattr(
-            self._hl_client, "record_oi_snapshots_and_get_deltas"
-        ):
-            oi_deltas = await getattr(
-                self._hl_client, "record_oi_snapshots_and_get_deltas"
-            )(assets, current_epoch_ms=now_ms)
-        elif oi_deltas is None:
-            oi_deltas = {}
+        if oi_metrics is None:
+            if oi_deltas is None:
+                oi_metrics = await self._hl_client.record_oi_snapshots_and_get_metrics(
+                    assets, current_epoch_ms=now_ms
+                )
+            else:
+                oi_metrics = {
+                    coin: {
+                        "oi_delta_1h_pct": delta,
+                        "oi_delta_15m_pct": None,
+                        "funding_rate_1h_delta": None,
+                    }
+                    for coin, delta in oi_deltas.items()
+                }
 
-        available_deltas = [v for v in oi_deltas.values() if v is not None]
+        available_deltas = [
+            m.get("oi_delta_1h_pct")
+            for m in oi_metrics.values()
+            if m.get("oi_delta_1h_pct") is not None
+        ]
         if not available_deltas and not allow_cold_start_oi:
             logger.info(
                 "[INFO] Gate 1 Hyperliquid cold-start warmup: stored %d OI snapshots; waiting for 1h history.",
@@ -398,31 +976,59 @@ class Gate1QuantFilter:
             )
             return []
 
-        async with self._candle_semaphore:
-            btc_candles = await self._hl_client.fetch_candles(
-                coin="BTC",
-                interval="15m",
-                start_time_ms=now_ms - 2 * 3_600_000,
-                end_time_ms=now_ms,
+        try:
+            async with self._candle_semaphore:
+                btc_candles = await self._hl_client.fetch_candles(
+                    coin="BTC",
+                    interval="15m",
+                    start_time_ms=now_ms - 2 * 3_600_000,
+                    end_time_ms=now_ms,
+                )
+        except Exception as exc:
+            logger.warning(
+                "[WARN] Gate 1 Hyperliquid BTC macro candle fetch failed (aborting cycle fail-closed): %s",
+                exc,
             )
+            return []
+
+        if not btc_candles:
+            logger.warning(
+                "[WARN] Gate 1 Hyperliquid BTC candles empty (aborting cycle fail-closed)."
+            )
+            return []
         btc_1h_ret = calculate_1h_return_pct(btc_candles)
 
         liquid_assets = [
             a for a in assets if a.day_ntl_vlm >= self.MIN_HL_24H_VOLUME_USD
         ]
 
-        candidates_to_fetch: List[tuple[HyperliquidAssetContextDTO, Optional[float]]] = []
+        candidates_to_fetch: List[
+            tuple[HyperliquidAssetContextDTO, Optional[float], Optional[float], Optional[float]]
+        ] = []
         for asset in liquid_assets:
-            oi_delta = oi_deltas.get(asset.coin)
+            coin_metrics = oi_metrics.get(asset.coin, {})
+            oi_delta = coin_metrics.get("oi_delta_1h_pct")
+            oi_delta_15m = coin_metrics.get("oi_delta_15m_pct")
+            funding_1h_delta = coin_metrics.get("funding_rate_1h_delta")
             if oi_delta is None and not allow_cold_start_oi:
                 continue
-            if oi_delta is not None and oi_delta < self.MIN_OI_DELTA_1H_PCT:
+            if oi_delta is not None and oi_delta < self._min_oi_delta_1h_pct:
                 continue
-            candidates_to_fetch.append((asset, oi_delta))
+            if (
+                oi_delta_15m is not None
+                and (
+                    not math.isfinite(oi_delta_15m)
+                    or oi_delta_15m <= self.MIN_OI_DELTA_15M_EXHAUSTION_PCT
+                )
+            ):
+                continue
+            candidates_to_fetch.append((asset, oi_delta, oi_delta_15m, funding_1h_delta))
 
         async def _evaluate_with_semaphore(
             asset: HyperliquidAssetContextDTO,
             oi_delta: Optional[float],
+            oi_delta_15m: Optional[float],
+            funding_1h_delta: Optional[float],
         ) -> Optional[MarketAnomalyDTO]:
             assert self._hl_client is not None
             async with self._candle_semaphore:
@@ -438,20 +1044,122 @@ class Gate1QuantFilter:
                 oi_delta_1h_pct=oi_delta,
                 btc_1h_return_pct=btc_1h_ret,
                 allow_cold_start_oi=allow_cold_start_oi,
+                now_ms=now_ms,
+                oi_delta_15m_pct=oi_delta_15m,
+                funding_rate_1h_delta=funding_1h_delta,
             )
 
-        results = await asyncio.gather(
-            *[_evaluate_with_semaphore(a, d) for a, d in candidates_to_fetch]
+        raw_results = await asyncio.gather(
+            *[
+                _evaluate_with_semaphore(a, d1h, d15m, fd1h)
+                for a, d1h, d15m, fd1h in candidates_to_fetch
+            ],
+            return_exceptions=True,
         )
-        return [r for r in results if r is not None]
 
-    async def scan_polymarket(self) -> List[MarketAnomalyDTO]:
+        anomalies: List[MarketAnomalyDTO] = []
+        for (asset, _, _, _), res in zip(candidates_to_fetch, raw_results):
+            if isinstance(res, BaseException):
+                logger.warning(
+                    "[WARN] Gate 1 candle evaluation failed for %s (continuing scan): %s",
+                    asset.coin,
+                    res,
+                )
+                continue
+            if res is not None:
+                anomalies.append(res)
+        return anomalies
+
+    async def scan_polymarket(
+        self,
+        now_ms: Optional[int] = None,
+    ) -> List[MarketAnomalyDTO]:
+        self.last_pm_scanned_count = 0
         if self._pm_client is None:
             return []
         candidates = await self._pm_client.discover_short_horizon_markets()
+        self.last_pm_scanned_count = len(candidates)
+        if not candidates:
+            return []
+
+        ref_now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        activity_by_mkt: Dict[str, Dict[str, Optional[float]]] = {}
+        if self._pm_snapshot_repo is not None:
+            snapshots = [
+                PolymarketSnapshotDTO(
+                    market_id=c.market_id,
+                    timestamp_epoch_ms=ref_now_ms,
+                    yes_midpoint=float(c.midpoint_yes),
+                    volume_24h=float(c.volume_24h_usd),
+                    volume_total=float(c.volume_usd),
+                )
+                for c in candidates
+            ]
+            await self._pm_snapshot_repo.insert_snapshots_bulk(snapshots)
+            await self._pm_snapshot_repo.retain_recent_window(ref_now_ms)
+            if hasattr(self._pm_snapshot_repo, "get_activity_metrics_1h_bulk"):
+                activity_by_mkt = await self._pm_snapshot_repo.get_activity_metrics_1h_bulk(  # type: ignore[attr-defined]
+                    market_states={
+                        c.market_id: (
+                            float(c.midpoint_yes),
+                            float(c.volume_24h_usd),
+                            float(c.volume_usd),
+                        )
+                        for c in candidates
+                    },
+                    current_epoch_ms=ref_now_ms,
+                )
+            elif hasattr(self._pm_snapshot_repo, "get_activity_metrics_1h"):
+                for c in candidates:
+                    activity_by_mkt[c.market_id] = (
+                        await self._pm_snapshot_repo.get_activity_metrics_1h(
+                            market_id=c.market_id,
+                            current_yes_midpoint=float(c.midpoint_yes),
+                            current_volume_24h=float(c.volume_24h_usd),
+                            current_epoch_ms=ref_now_ms,
+                            current_volume_total=float(c.volume_usd),
+                        )
+                    )
+            else:
+                for c in candidates:
+                    snap = await self._pm_snapshot_repo.get_snapshot_1h_ago(
+                        market_id=c.market_id,
+                        current_epoch_ms=ref_now_ms,
+                    )
+                    activity_by_mkt[c.market_id] = (
+                        {
+                            "yes_midpoint_1h_ago": snap.yes_midpoint,
+                            "volume_24h_1h_ago": snap.volume_24h,
+                            "volume_total_1h_ago": snap.volume_total,
+                            "pm_price_delta_1h": round(
+                                float(c.midpoint_yes) - snap.yes_midpoint, 6
+                            ),
+                            "pm_volume_delta_1h": (
+                                round(float(c.volume_usd) - snap.volume_total, 6)
+                                if snap.volume_total is not None
+                                else round(float(c.volume_24h_usd) - snap.volume_24h, 6)
+                            ),
+                        }
+                        if snap is not None
+                        else {
+                            "yes_midpoint_1h_ago": None,
+                            "volume_24h_1h_ago": None,
+                            "volume_total_1h_ago": None,
+                            "pm_price_delta_1h": None,
+                            "pm_volume_delta_1h": None,
+                        }
+                    )
+
         anomalies: List[MarketAnomalyDTO] = []
         for cand in candidates:
-            anomaly = self.evaluate_polymarket_market(cand)
+            m = activity_by_mkt.get(cand.market_id, {})
+            anomaly = self.evaluate_polymarket_market(
+                cand,
+                pm_price_delta_1h=m.get("pm_price_delta_1h"),
+                yes_midpoint_1h_ago=m.get("yes_midpoint_1h_ago"),
+                volume_24h_1h_ago=m.get("volume_24h_1h_ago"),
+                volume_total_1h_ago=m.get("volume_total_1h_ago"),
+            )
             if anomaly is not None:
                 anomalies.append(anomaly)
         return anomalies
