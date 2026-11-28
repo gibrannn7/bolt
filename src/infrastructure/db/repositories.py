@@ -348,6 +348,7 @@ class RiskStateRepository:
             if row is not None:
                 return self._row_to_dto(row)
 
+            now_iso = to_utc_iso(ref_now)
             await conn.execute(
                 """
                 INSERT OR IGNORE INTO risk_state (
@@ -360,9 +361,9 @@ class RiskStateRepository:
                     last_weekly_digest_utc,
                     last_monthly_digest_utc,
                     updated_at_utc
-                ) VALUES (1, NULL, '', NULL, ?, ?, NULL, NULL, ?)
+                ) VALUES (1, NULL, '', NULL, ?, ?, ?, ?, ?)
                 """,
-                (str(eq_q), date_str, to_utc_iso(ref_now)),
+                (str(eq_q), date_str, now_iso, now_iso, now_iso),
             )
             cursor2 = await conn.execute("SELECT * FROM risk_state WHERE id = 1")
             row2 = await cursor2.fetchone()
@@ -1559,6 +1560,22 @@ class TradeRepository:
                 WHERE order_id = ?
                 """,
                 (round(float(mfe_pct), 6), round(float(mae_pct), 6), order_id),
+            )
+            await conn.commit()
+
+    async def update_filled_units(
+        self,
+        order_id: str,
+        filled_units: Decimal,
+    ) -> None:
+        async with self._client.session() as conn:
+            await conn.execute(
+                """
+                UPDATE trades
+                SET filled_units = ?
+                WHERE order_id = ?
+                """,
+                (str(filled_units), order_id),
             )
             await conn.commit()
 

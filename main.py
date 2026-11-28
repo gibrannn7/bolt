@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.config.settings import (
     Settings,
+    _is_valid_non_zero_evm_address,
     get_settings,
     install_secret_redaction_filter,
 )
@@ -114,6 +115,7 @@ class BoltEngineOrchestrator:
     POLYMARKET_SCAN_INTERVAL_SEC: int = 600
     RECONCILE_INTERVAL_SEC: int = 60
     DIGEST_CHECK_INTERVAL_SEC: int = 60
+    EMPTY_BOOK_ORPHAN_CHECK_INTERVAL_TICKS: int = 5
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self.settings = settings or get_settings()
@@ -127,6 +129,7 @@ class BoltEngineOrchestrator:
         self._funnel_lock = asyncio.Lock()
         self._latest_live_prices: Dict[str, Decimal] = {}
         self._latest_pm_token_prices: Dict[str, Decimal] = {}
+        self._empty_reconcile_ticks: int = 0
 
         self.ledger_repo = AccountLedgerRepository(self.db_client)
         self.risk_state_repo = RiskStateRepository(self.db_client)
@@ -496,19 +499,22 @@ class BoltEngineOrchestrator:
         if not anomalies:
             return []
         async with self._funnel_lock:
+            batch_now_utc = anomalies[0].timestamp_utc
             shielded = await self.portfolio.filter_anomalies_pre_gate2(
                 anomalies=anomalies,
                 risk_engine=self.gate3,
+                now_utc=batch_now_utc,
             )
             blocked_count = max(0, len(anomalies) - len(shielded))
             if blocked_count > 0:
                 await self._record_funnel_metrics(
-                    pre_gate2_shield_blocked=blocked_count
+                    now_utc=batch_now_utc,
+                    pre_gate2_shield_blocked=blocked_count,
                 )
             approved_orders: list[ApprovedOrderDTO] = []
-            for anomaly in shielded:
+            for idx, anomaly in enumerate(shielded):
                 order = await self.process_anomaly_through_funnel(
-                    anomaly, bypass_pre_gate2_shield=False
+                    anomaly, bypass_pre_gate2_shield=(idx == 0)
                 )
                 if order is not None:
                     approved_orders.append(order)
@@ -531,12 +537,64 @@ class BoltEngineOrchestrator:
         await self.reconcile_positions_once()
         return len(all_anomalies)
 
+    async def _check_empty_book_hl_orphans(self) -> None:
+        if not _is_valid_non_zero_evm_address(
+            self.settings.hyperliquid_wallet_address
+        ) and not getattr(self.hl_client, "_external_client", False):
+            return
+        try:
+            ch_state = await self.hl_client.fetch_clearinghouse_state()
+        except Exception as exc:
+            logger.warning(
+                "[WARN] Empty-book live HL clearinghouseState check failed: %s",
+                exc,
+            )
+            return
+
+        hl_pos_map = self.portfolio._parse_hl_positions(ch_state)
+        if not hl_pos_map:
+            return
+
+        async with self._funnel_lock:
+            current_open = await self.trade_repo.list_open_trades(
+                venue=VenueType.HYPERLIQUID
+            )
+            tracked_coins = {t.symbol_or_market_id for t in current_open}
+            orphan_summaries = [
+                f"{coin} (szi={pos.get('szi')}, entryPx={pos.get('entryPx')})"
+                for coin, pos in sorted(hl_pos_map.items())
+                if coin not in tracked_coins
+            ]
+
+        if orphan_summaries:
+            details = ", ".join(orphan_summaries)
+            logger.error(
+                "[ERROR] Untracked live Hyperliquid orphan position(s) detected with empty SQLite book: %s",
+                details,
+            )
+            await self.telegram_c2.send_message(
+                f"[VETO] URGENT UNTRACKED LIVE HYPERLIQUID POSITION DETECTED\n"
+                f"SQLite open_trades is empty, but clearinghouseState reports: {details}\n"
+                f"Send /halt immediately to flatten all orphaned exposure."
+            )
+
     async def reconcile_positions_once(self) -> None:
         self._touch_heartbeat()
         await self.pending_approval_repo.expire_stale()
         open_trades = await self.trade_repo.list_open_trades()
         if not open_trades:
+            if self.settings.execution_mode != ExecutionMode.PAPER:
+                self._empty_reconcile_ticks += 1
+                if (
+                    self._empty_reconcile_ticks
+                    >= self.EMPTY_BOOK_ORPHAN_CHECK_INTERVAL_TICKS
+                ):
+                    self._empty_reconcile_ticks = 0
+                    await self._check_empty_book_hl_orphans()
+            else:
+                self._empty_reconcile_ticks = 0
             return
+        self._empty_reconcile_ticks = 0
 
         live_prices: Dict[str, Decimal] = {}
         pm_token_prices: Dict[str, Decimal] = {}

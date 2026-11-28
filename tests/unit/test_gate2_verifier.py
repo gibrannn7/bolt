@@ -616,8 +616,8 @@ async def test_gate2_hybrid_grok_step2a_and_gemini_decision_1_step2b() -> None:
         assert passed is True
         assert res_pass.red_team_veto is False
         assert res_pass.bull_thesis_score == 88
-        assert res_pass.red_team_penalty == 5
-        assert res_pass.final_confidence_score == 83
+        assert res_pass.red_team_penalty == 4
+        assert res_pass.final_confidence_score == 84
         assert res_pass.estimated_win_probability == pytest.approx(0.725)
 
         anom_trap = _sample_anomaly(anomaly_id="anom-gemini-trap", price=Decimal("42.75"))
@@ -671,3 +671,57 @@ def test_v112_price_redaction_preserves_whale_magnitudes_and_venue_step2b_prompt
     )
     assert "2R take-profit" in hl_payload["input"][0]["content"]
     assert "resolves YES" in pm_payload["input"][0]["content"]
+
+
+def test_v113_gate2_non_veto_penalty_calibration_35x() -> None:
+    """
+    MED-NEW-02 regression:
+    - Non-veto penalty multiplier is 35.0 so 80-anchored catalysts with low trap risk pass >= 78.
+    - Hard veto at is_bull_trap_or_manipulation_prob >= 0.45 remains strictly enforced.
+    """
+    anom = _sample_anomaly(anomaly_id="anom-v113-cal")
+    catalyst = CatalystExtractionDTO(
+        catalyst_found=True,
+        primary_catalyst_summary="Verified protocol upgrade and fresh OI expansion",
+        earliest_post_timestamp_utc="2026-11-16T07:15:00Z",
+        age_in_minutes=15,
+        verifiable_source_urls=["https://x.com/official/status/777"],
+        is_recycled_or_old_news=False,
+    )
+
+    # 80.0 rubric score with 0.07 trap prob -> penalty = round(2.45) = 2 -> final = 78 -> PASSES!
+    dec_80_low_trap = GeminiDecisionOutputDTO(
+        is_fresh_and_verifiable_prob=0.88,
+        is_bull_trap_or_manipulation_prob=0.07,
+        win_probability=0.68,
+        thesis_quality_score=80.0,
+    )
+    res_80 = Gate2AIVerifier.score_gemini_decision(anom, catalyst, dec_80_low_trap)
+    assert res_80.red_team_veto is False
+    assert res_80.red_team_penalty == 2
+    assert res_80.final_confidence_score == 78
+    assert Gate2AIVerifier.passes_gate2(res_80) is True
+
+    # 80.6 rubric score (rounds to 81) with 0.08 trap prob -> penalty = round(2.80) = 3 -> final = 78 -> PASSES!
+    dec_81_trap_08 = GeminiDecisionOutputDTO(
+        is_fresh_and_verifiable_prob=0.90,
+        is_bull_trap_or_manipulation_prob=0.08,
+        win_probability=0.70,
+        thesis_quality_score=80.6,
+    )
+    res_81 = Gate2AIVerifier.score_gemini_decision(anom, catalyst, dec_81_trap_08)
+    assert res_81.red_team_veto is False
+    assert res_81.red_team_penalty == 3
+    assert res_81.final_confidence_score == 78
+    assert Gate2AIVerifier.passes_gate2(res_81) is True
+
+    # Hard veto at >= 0.45 still triggers red_team_veto=True even if rubric score is 95
+    dec_hard_veto = GeminiDecisionOutputDTO(
+        is_fresh_and_verifiable_prob=0.90,
+        is_bull_trap_or_manipulation_prob=0.45,
+        win_probability=0.75,
+        thesis_quality_score=95.0,
+    )
+    res_veto = Gate2AIVerifier.score_gemini_decision(anom, catalyst, dec_hard_veto)
+    assert res_veto.red_team_veto is True
+    assert Gate2AIVerifier.passes_gate2(res_veto) is False

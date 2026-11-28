@@ -155,6 +155,18 @@ class PortfolioManager:
             return trade_client
         return None
 
+    async def _persist_remaining_filled_units(
+        self,
+        trade: TradeRecordDTO,
+        remaining_units: Decimal,
+    ) -> None:
+        if hasattr(self._trade_repo, "update_filled_units"):
+            await self._trade_repo.update_filled_units(trade.order_id, remaining_units)
+        else:
+            await self._trade_repo.create_trade(
+                trade.model_copy(update={"filled_units": remaining_units})
+            )
+
     @staticmethod
     def compute_candidate_priority_score(anomaly: MarketAnomalyDTO) -> float:
         """
@@ -930,6 +942,12 @@ class PortfolioManager:
                         )
                         sold_units = safe_decimal(sell_res.get("filled_size"), Decimal("0"))
                         if sold_units <= Decimal("0") or (units - sold_units) > Decimal("0.01"):
+                            if Decimal("0") < sold_units < units:
+                                remaining_units = (units - sold_units).quantize(Decimal("0.01"))
+                                if remaining_units > Decimal("0"):
+                                    await self._persist_remaining_filled_units(
+                                        trade, remaining_units
+                                    )
                             raise RuntimeError(
                                 f"Incomplete live Polymarket SELL during halt "
                                 f"(filled={sold_units}/{units})"
@@ -1419,6 +1437,14 @@ class PortfolioManager:
                             )
                             sold_units = safe_decimal(sell_res.get("filled_size"), Decimal("0"))
                             if sold_units <= Decimal("0") or (units - sold_units) > Decimal("0.01"):
+                                if Decimal("0") < sold_units < units:
+                                    remaining_units = (units - sold_units).quantize(
+                                        Decimal("0.01")
+                                    )
+                                    if remaining_units > Decimal("0"):
+                                        await self._persist_remaining_filled_units(
+                                            trade, remaining_units
+                                        )
                                 raise RuntimeError(
                                     f"Incomplete live Polymarket SELL exit "
                                     f"(filled={sold_units}/{units})"

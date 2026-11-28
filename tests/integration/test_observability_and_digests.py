@@ -616,3 +616,85 @@ async def test_telegram_per_trade_notifications_send_document_and_digest_idempot
             assert res_catchup_dup == {"weekly": False, "monthly": False}
     finally:
         await orch_restarted.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_v113_initial_digest_timestamps_and_batch_shield_deduplication(
+    tmp_path: Path,
+) -> None:
+    """
+    LOW-NEW-01 & LOW-NEW-03 regressions:
+    1. `get_or_init_risk_state()` initializes `last_weekly_digest_utc` and `last_monthly_digest_utc`
+       to `ref_now` (non-NULL) so first-week missed Sunday digest catches up on Monday morning
+       even if `check_circuit_breaker()` has already rolled `daily_equity_anchor_date_utc` to Monday.
+    2. `process_anomalies_batch()` passes `now_utc=anomalies[0].timestamp_utc` and skips the
+       duplicate per-item shield query for `idx == 0` while still re-checking `idx >= 1`.
+    """
+    db_path = tmp_path / "v113_digest_and_batch.db"
+    reports_dir = tmp_path / "reports"
+    logs_dir = tmp_path / "logs"
+
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        EXECUTION_MODE=ExecutionMode.PAPER,
+        PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
+        SQLITE_DB_PATH=str(db_path),
+        REPORTS_DIR=str(reports_dir),
+        LOGS_DIR=str(logs_dir),
+        XAI_API_KEY="MOCK",
+    )
+
+    orch = BoltEngineOrchestrator(settings=settings)
+    await orch.db_client.initialize()
+    try:
+        wed_boot = datetime(2026, 11, 18, 10, 0, 0, tzinfo=timezone.utc)
+        await orch.ledger_repo.initialize_ledger(Decimal("100.00"), now_utc=wed_boot)
+        rs0 = await orch.risk_state_repo.get_or_init_risk_state(
+            Decimal("100.00"), now_utc=wed_boot
+        )
+        assert rs0.last_weekly_digest_utc == wed_boot
+        assert rs0.last_monthly_digest_utc == wed_boot
+        orch._initialized = True
+
+        # Does not fire prematurely on Wednesday startup
+        res_wed = await orch.check_and_send_digests_once(
+            now_utc=wed_boot + timedelta(minutes=5)
+        )
+        assert res_wed == {"weekly": False, "monthly": False}
+
+        # Simulate downtime across Sunday 2026-11-22 23:55..23:59 UTC, restarting Monday 00:05 UTC,
+        # where check_circuit_breaker() runs FIRST and rolls daily_equity_anchor_date_utc to Monday!
+        mon_morning = datetime(2026, 11, 23, 0, 5, 0, tzinfo=timezone.utc)
+        await orch.gate3.check_circuit_breaker(now_utc=mon_morning)
+        rs_mon = await orch.risk_state_repo.get_or_init_risk_state(now_utc=mon_morning)
+        assert rs_mon.daily_equity_anchor_date_utc == "2026-11-23"
+
+        res_mon_catchup = await orch.check_and_send_digests_once(now_utc=mon_morning)
+        assert res_mon_catchup == {"weekly": True, "monthly": False}
+        assert (reports_dir / "bolt_weekly_20261122.csv").exists()
+
+        # Verify process_anomalies_batch calls filter_anomalies_pre_gate2 ONCE (not twice) for 1 item
+        # and TWICE (batch + idx=1 re-check) for 2 items, passing batch_now_utc on the batch call.
+        shield_calls: List[datetime | None] = []
+        orig_filter = orch.portfolio.filter_anomalies_pre_gate2
+
+        async def _spy_filter(*args: Any, **kwargs: Any) -> Any:
+            shield_calls.append(kwargs.get("now_utc"))
+            return await orig_filter(*args, **kwargs)
+
+        orch.portfolio.filter_anomalies_pre_gate2 = _spy_filter  # type: ignore[method-assign]
+
+        batch_ts = datetime(2026, 11, 23, 1, 0, 0, tzinfo=timezone.utc)
+        a1 = _make_hl_anomaly("anom-batch-1", symbol="SOL", ts=batch_ts)
+        await orch.process_anomalies_batch([a1])
+        assert shield_calls == [batch_ts]
+
+        shield_calls.clear()
+        a2 = _make_hl_anomaly("anom-batch-2", symbol="ETH", ts=batch_ts + timedelta(minutes=5))
+        a3 = _make_hl_anomaly("anom-batch-3", symbol="SUI", ts=batch_ts + timedelta(minutes=5))
+        await orch.process_anomalies_batch([a2, a3])
+        # Batch shield (1) + idx=0 bypassed (0) + idx=1 re-checked (1) = 2 calls total!
+        assert len(shield_calls) == 2
+        assert shield_calls[0] == a2.timestamp_utc
+    finally:
+        await orch.shutdown()

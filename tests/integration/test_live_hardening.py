@@ -994,3 +994,232 @@ async def test_v112_live_hl_multifill_orphan_sz_decimals_missing_sl_rehedge_and_
             assert doge_calls[0][2] == pytest.approx(142.0)
     finally:
         await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_v113_polymarket_partial_sell_decrement_and_empty_book_hl_orphan_alert(
+    tmp_path: Path,
+) -> None:
+    """
+    MED-NEW-01 regression:
+    1. Partial live Polymarket SELL exit during reconcile persists remaining `filled_units`
+       (`units - sold_units`) in SQLite before retrying, so the next cycle sells ONLY the unsold remainder.
+    2. Partial live Polymarket SELL during `/halt` (`emergency_halt_and_cancel`) likewise persists
+       remaining `filled_units` in SQLite so the retry sells only the remaining shares.
+    3. When `open_trades` is empty in live mode, `reconcile_positions_once()` checks Hyperliquid
+       `clearinghouseState` every 5 reconcile ticks and sends an urgent Telegram alert if an
+       untracked orphan position exists.
+    """
+    db_path = tmp_path / "v113_partial_and_orphan.db"
+    settings = _make_live_settings(db_path, ExecutionMode.FULL_AUTO)
+    now_utc = datetime(2026, 11, 23, 12, 0, 0, tzinfo=timezone.utc)
+
+    ch_calls = 0
+    hl_orphan_positions: List[Dict[str, Any]] = []
+    tg_messages: List[str] = []
+
+    def hl_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal ch_calls
+        body = json.loads(request.content.decode("utf-8"))
+        req_type = body.get("type")
+        if req_type == "clearinghouseState":
+            ch_calls += 1
+            return httpx.Response(200, json={"assetPositions": hl_orphan_positions})
+        if req_type == "openOrders":
+            return httpx.Response(200, json=[])
+        if req_type == "metaAndAssetCtxs":
+            return httpx.Response(
+                200,
+                json=[
+                    {"universe": [{"name": "SOL", "szDecimals": 2, "maxLeverage": 20}]},
+                    [
+                        {
+                            "dayNtlVlm": "50000000",
+                            "funding": "0.00001",
+                            "openInterest": "100000",
+                            "markPx": "100.0",
+                            "midPx": "100.0",
+                            "oraclePx": "100.0",
+                            "prevDayPx": "100.0",
+                        }
+                    ],
+                ],
+            )
+        return httpx.Response(404)
+
+    pm_midpoints: Dict[str, str] = {"yes-tok-500": "0.80", "yes-tok-502": "0.45"}
+    pm_positions_state: List[Dict[str, Any]] = [
+        {"asset": "yes-tok-500", "size": "12.50"},
+        {"asset": "yes-tok-502", "size": "10.00"},
+    ]
+
+    def pm_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/book" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "bids": [{"price": "0.78", "size": "50"}],
+                    "asks": [{"price": "0.40", "size": "50"}],
+                },
+            )
+        if url.endswith("/midpoints"):
+            return httpx.Response(200, json=pm_midpoints)
+        if "/positions" in url:
+            return httpx.Response(200, json=pm_positions_state)
+        if "/markets/" in url:
+            return httpx.Response(
+                200,
+                json={"closed": False, "outcomes": '["Yes","No"]', "outcomePrices": '["0.50","0.50"]'},
+            )
+        return httpx.Response(404)
+
+    def tg_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        if "text" in payload:
+            tg_messages.append(str(payload["text"]))
+        return httpx.Response(200, json={"ok": True})
+
+    class _PartialSellClob(_IntegrationMockClob):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sell_sizes_requested: List[float] = []
+            self.next_sell_matched_override: float | None = None
+
+        def post_order(self, signed_order: Any, order_type: Any) -> Dict[str, Any]:
+            if signed_order["args"].side == "SELL":
+                req_sz = float(signed_order["args"].size)
+                self.sell_sizes_requested.append(req_sz)
+                if self.next_sell_matched_override is not None:
+                    matched = self.next_sell_matched_override
+                    self.next_sell_matched_override = None
+                    oid = f"clob-partial-sell-{self.next_oid}"
+                    self.next_oid += 1
+                    return {
+                        "success": True,
+                        "orderID": oid,
+                        "status": "cancelled",
+                        "size_matched": f"{matched:.2f}",
+                    }
+            return super().post_order(signed_order, order_type)
+
+        def get_order(self, order_id: str) -> Dict[str, Any]:
+            if order_id.startswith("clob-partial-sell-"):
+                return {"id": order_id, "status": "cancelled", "size_matched": "0"}
+            return super().get_order(order_id)
+
+    mock_ex = _IntegrationMockExchange()
+    mock_clob = _PartialSellClob()
+    orch = BoltEngineOrchestrator(settings=settings)
+    await orch.initialize()
+    try:
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(hl_handler)) as hl_http,
+            httpx.AsyncClient(transport=httpx.MockTransport(pm_handler)) as pm_http,
+            httpx.AsyncClient(transport=httpx.MockTransport(tg_handler)) as tg_http,
+        ):
+            orch.hl_client._client = hl_http
+            orch.hl_client._external_client = True
+            orch.hl_client._exchange = mock_ex
+            orch.hl_client._external_exchange = True
+
+            orch.pm_client._client = pm_http
+            orch.pm_client._external_client = True
+            orch.pm_client._clob_client = mock_clob
+            orch.pm_client._external_clob_client = True
+            orch.pm_client._fill_poll_attempts = 1
+            orch.pm_client._fill_poll_interval_sec = 0.0
+
+            orch.telegram_c2._client = tg_http
+            orch.telegram_c2._external_client = True
+
+            # 1. Reconcile partial SELL: open 12.50 shares -> partial sell 7.50 -> persists filled_units=5.00
+            pm_anom1 = _sample_pm_anomaly("anom-v113-pm1", now=now_utc)
+            pm_verif1 = _sample_verification("anom-v113-pm1", prob=0.56)
+            await orch.anomaly_repo.save_anomaly(pm_anom1, passed_gate2=True)
+            pm_ord1 = await orch.gate3.evaluate_and_size(pm_anom1, pm_verif1, now_utc=now_utc)
+            assert pm_ord1 is not None
+            pm_trade1 = await orch.portfolio.execute_approved_order(pm_ord1, pm_verif1, now_utc=now_utc)
+            assert pm_trade1.filled_units == Decimal("12.50")
+
+            mock_clob.next_sell_matched_override = 7.50
+            await orch.reconcile_positions_once()
+
+            after_partial = await orch.trade_repo.get_trade(pm_trade1.order_id)
+            assert after_partial is not None
+            assert after_partial.status == OrderStatus.OPEN
+            assert after_partial.filled_units == Decimal("5.00")
+            assert mock_clob.sell_sizes_requested[-1] == pytest.approx(12.50)
+
+            # Next reconcile cycle MUST request only the remaining 5.00 shares and close cleanly!
+            pm_positions_state[0]["size"] = "5.00"
+            await orch.reconcile_positions_once()
+            after_retry = await orch.trade_repo.get_trade(pm_trade1.order_id)
+            assert after_retry is not None
+            assert after_retry.status == OrderStatus.CLOSED_TP
+            assert mock_clob.sell_sizes_requested[-1] == pytest.approx(5.00)
+
+            # 2. Emergency halt partial SELL: open 10.00 shares -> partial sell 6.00 -> persists filled_units=4.00
+            pm_anom2 = _sample_pm_anomaly(
+                "anom-v113-pm2",
+                market_id="mkt-live-502",
+                yes_tok="yes-tok-502",
+                no_tok="no-tok-502",
+                now=now_utc + timedelta(minutes=5),
+            )
+            pm_verif2 = _sample_verification("anom-v113-pm2", prob=0.72)
+            await orch.anomaly_repo.save_anomaly(pm_anom2, passed_gate2=True)
+            pm_ord2 = await orch.gate3.evaluate_and_size(
+                pm_anom2, pm_verif2, now_utc=now_utc + timedelta(minutes=5)
+            )
+            assert pm_ord2 is not None
+            pm_ord2_10 = pm_ord2.model_copy(
+                update={"position_size_units": Decimal("10.00"), "position_size_usd": Decimal("4.00")}
+            )
+            pm_trade2 = await orch.portfolio.execute_approved_order(
+                pm_ord2_10, pm_verif2, now_utc=now_utc + timedelta(minutes=5)
+            )
+            assert pm_trade2.filled_units == Decimal("10.00")
+
+            mock_clob.next_sell_matched_override = 6.00
+            closed_halt_1 = await orch.portfolio.emergency_halt_and_cancel(
+                now_utc=now_utc + timedelta(minutes=6),
+                reason="TEST_PARTIAL_HALT",
+                live_token_prices={"yes-tok-502": Decimal("0.45")},
+            )
+            assert closed_halt_1 == 0
+            pm2_after_halt1 = await orch.trade_repo.get_trade(pm_trade2.order_id)
+            assert pm2_after_halt1 is not None
+            assert pm2_after_halt1.status == OrderStatus.OPEN
+            assert pm2_after_halt1.filled_units == Decimal("4.00")
+
+            # Second halt sells ONLY the remaining 4.00 shares and closes cleanly!
+            closed_halt_2 = await orch.portfolio.emergency_halt_and_cancel(
+                now_utc=now_utc + timedelta(minutes=7),
+                reason="TEST_PARTIAL_HALT_RETRY",
+                live_token_prices={"yes-tok-502": Decimal("0.45")},
+            )
+            assert closed_halt_2 == 1
+            assert mock_clob.sell_sizes_requested[-1] == pytest.approx(4.00)
+            assert len(await orch.trade_repo.list_open_trades()) == 0
+
+            # 3. Empty-book live orphan check every 5 reconcile ticks
+            ch_calls = 0
+            hl_orphan_positions.append(
+                {"position": {"coin": "SOL", "szi": "0.42", "entryPx": "101.5"}}
+            )
+            msg_before_orphan = len(tg_messages)
+            for tick in range(1, 5):
+                await orch.reconcile_positions_once()
+                assert ch_calls == 0, f"Should not query clearinghouseState on tick {tick}"
+
+            # 5th empty-book reconcile tick queries clearinghouseState and dispatches urgent Telegram alert!
+            await orch.reconcile_positions_once()
+            assert ch_calls == 1
+            new_alerts = tg_messages[msg_before_orphan:]
+            assert any(
+                "URGENT UNTRACKED LIVE HYPERLIQUID POSITION DETECTED" in m and "SOL" in m
+                for m in new_alerts
+            )
+    finally:
+        await orch.shutdown()

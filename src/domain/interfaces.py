@@ -259,6 +259,12 @@ class TradeRepositoryProtocol(Protocol):
         mae_pct: float,
     ) -> None: ...
 
+    async def update_filled_units(
+        self,
+        order_id: str,
+        filled_units: Decimal,
+    ) -> None: ...
+
     async def close_trade(
         self,
         order_id: str,

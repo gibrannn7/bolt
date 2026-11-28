@@ -953,7 +953,7 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
     await db_client.initialize()
     try:
         pm_repo = PolymarketSnapshotRepository(db_client)
-        now_utc = datetime(2026, 11, 22, 12, 0, 0, tzinfo=timezone.utc)
+        now_utc = datetime.now(timezone.utc).replace(microsecond=0)
         now_ms = int(now_utc.timestamp() * 1000)
         end_iso = (now_utc + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
 
@@ -1266,3 +1266,24 @@ def test_v112_closed_candle_atr14_excludes_forming_bar() -> None:
     )
     assert res is not None
     assert res.atr_14 == expected_atr
+
+    # LOW-NEW-02 regression: a 1-second forming bar dipping below the 45m-ago bar close
+    # must NOT corrupt 1h closed-candle return (`closed_candles[-1]` vs `closed_candles[-5]`)
+    # or daily UTC VWAP selection!
+    closed_for_1h = list(base_closed)
+    closed_for_1h[-4] = base_closed[-4].model_copy(update={"close": Decimal("104.0")})
+    dipping_forming = forming_bar.model_copy(
+        update={
+            "low": Decimal("98.0"),
+            "close": Decimal("98.2"),
+        }
+    )
+    res_closed_1h = gate1.evaluate_hyperliquid_asset(
+        asset=asset,
+        candles_15m=closed_for_1h + [dipping_forming],
+        oi_delta_1h_pct=0.08,
+        btc_1h_return_pct=0.005,
+        now_ms=now_ms,
+    )
+    assert res_closed_1h is not None
+    assert res_closed_1h.proposed_direction == SignalDirection.LONG

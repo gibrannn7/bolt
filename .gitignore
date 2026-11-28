@@ -5,11 +5,13 @@
 
 # SQLite Databases & WAL Journals
 *.db
+*.db*
 *.db-wal
 *.db-shm
 *.sqlite
 *.sqlite3
 data/*.db
+data/*.db*
 data/*.db-wal
 data/*.db-shm
 !data/.gitkeep
@@ -28,11 +30,14 @@ build/
 dist/
 *.egg-info/
 
-# Generated Audit Reports & Logs
+# Generated Audit Reports, Logs & Runtime Heartbeat
 reports/*.csv
 reports/*.xlsx
 !reports/.gitkeep
 logs/*.log
+logs/*.log*
 logs/*.log.*
 !logs/.gitkeep
 *.log
+.bolt_heartbeat
+data/.bolt_heartbeat

@@ -35,7 +35,7 @@ BOLT is a capital-efficient, production-grade quantitative trading and predictio
 |   extracting <180m catalysts, bull arguments, bear flaws, and audit trace     |
 | - Step 2B (Google gemini-decision-1 via /v1beta/decisions): Zero-output-token |
 |   calibrated probabilities (freshness, bull-trap risk, win probability, and   |
-|   thesis rubric score) with price masked to eliminate anchoring bias          |
+|   thesis rubric score; 35x trap penalty, hard veto >= 0.45) with price masked |
 | - Fallback Hierarchy: gemini-decision-1 -> grok-4.7 Prosecutor -> $0 Quant    |
 +-------------------------------------------------------------------------------+
                                        | (Passes if Veto == False & Score >= 78)
@@ -54,8 +54,9 @@ BOLT is a capital-efficient, production-grade quantitative trading and predictio
 +-------------------------------------------------------------------------------+
 | EXECUTION, DYNAMIC ACCOUNT LEDGER & TELEMETRY LAYER                           |
 | - Modes: PAPER | SEMI_AUTO | FULL_AUTO                                        |
-| - Dynamic SQLite WAL account_ledger tracking equity, margin, fees, MFE/MAE    |
-| - Telegram Command Center (/status, /pnl, /export, /halt & approval buttons)  |
+| - Dynamic SQLite WAL account_ledger, funnel_metrics & rotating logs/bolt.log  |
+| - Telegram C2 (/status, /pnl, /export CSV upload, /halt), per-trade Open/Close|
+|   alerts & automated Weekly/Monthly performance digests with CSV attachments  |
 +-------------------------------------------------------------------------------+
 ```
 
@@ -63,16 +64,25 @@ BOLT is a capital-efficient, production-grade quantitative trading and predictio
 
 ```plaintext
 bolt/
+├── .dockerignore
 ├── .gitignore
 ├── .env.example
+├── Dockerfile
+├── docker-compose.yml
 ├── pyproject.toml
 ├── README.md
+├── data/
+│   └── .gitkeep                     # SQLite WAL database & runtime heartbeat (data/bolt.db)
 ├── docs/
-│   ├── blueprint.md                 # Master architectural & math specification
+│   ├── blueprint.md                 # Master architectural & math specification (v1.1.3)
 │   ├── gemini_decision_api.md       # Google gemini-decision-1 REST Decisions API spec
 │   ├── hyperliquid_api.md           # Hyperliquid Info/Exchange REST & SDK spec
 │   ├── polymarket_api.md            # Polymarket Gamma & CLOB batch API spec
 │   └── xai_grok_api.md              # xAI grok-4.7 Responses API & JSON schema spec
+├── logs/
+│   └── .gitkeep                     # Persistent rotating runtime logs (logs/bolt.log, 5MB x 5)
+├── reports/
+│   └── .gitkeep                     # Exported post-mortem & weekly/monthly digest CSVs
 ├── scripts/
 │   ├── live_smoke_test.py           # Mainnet read-only + $0 paper smoke test
 │   └── export_audit_report.py       # Post-mortem CSV/Excel audit report exporter
@@ -112,7 +122,8 @@ bolt/
     │   └── test_live_execution.py
     └── integration/
         ├── test_paper_execution.py
-        └── test_live_hardening.py
+        ├── test_live_hardening.py
+        └── test_observability_and_digests.py
 ```
 
 ---
@@ -163,6 +174,9 @@ Key configuration variables in `.env`:
 | `TELEGRAM_BOT_TOKEN` | `""` | Telegram Bot token for Command & Control notifications |
 | `TELEGRAM_CHAT_ID` | `""` | Authorized Telegram chat ID |
 | `TELEGRAM_ALLOWED_USER_ID` | `""` | Authorized Telegram sender user ID (required for live modes and group chats) |
+| `SQLITE_DB_PATH` | `data/bolt.db` | SQLite WAL database path (co-locates `.bolt_heartbeat`) |
+| `REPORTS_DIR` | `reports` | Output directory for `/export` and weekly/monthly CSV digests |
+| `LOGS_DIR` | `logs` | Output directory for secret-redacted rotating `bolt.log` files |
 
 ---
 
@@ -195,13 +209,19 @@ To test live mainnet ingestion (`https://api.hyperliquid.xyz/info` and Polymarke
 python scripts/live_smoke_test.py
 ```
 
-### Export Post-Mortem Audit Report (CSV / Excel)
+### Export Post-Mortem Audit Report & Automated Telegram Digests
 
-To join `anomalies`, `ai_verifications`, `trades`, `brier_tracking`, and `account_ledger` into `reports/bolt_audit_report.csv` (or trigger via `/export` in Telegram):
+To join evaluated `anomalies` (`INNER JOIN ai_verifications`, `LEFT JOIN trades`, `brier_tracking`, and `account_ledger`—capturing both executed trades and Gate 2 vetoed signals along with `ai_latency_ms`) into `reports/bolt_audit_report.csv`:
 
 ```bash
 python scripts/export_audit_report.py --db data/bolt.db --out reports/bolt_audit_report.csv
 ```
+
+When Telegram C2 is configured:
+- **On-Demand `/export`:** Generates `reports/bolt_audit_report.csv` and uploads the `.csv` file directly into the authorized Telegram chat via `sendDocument`.
+- **Per-Trade Open/Close Alerts:** Immediately posts structured trade summaries (entry/SL/TP, Gate 1 metrics, Step 2A catalyst, Step 2B scores + `ai_latency_ms`, net PnL, fees, slippage, MFE/MAE, updated equity, and rolling Mean Brier Score).
+- **Automated Weekly Digest (Sunday >= 23:55 UTC):** Exports the trailing 7-day CSV (`reports/bolt_weekly_YYYYMMDD.csv`), posts Win Rate %, Profit Factor, Net PnL, Total Fees, Mean Brier Score, Paid AI Calls, and 7-day `funnel_metrics` conversion counts, and attaches the CSV via `sendDocument`.
+- **Automated Monthly Digest (1st of month >= 00:05 UTC):** Exports the prior calendar month CSV (`reports/bolt_monthly_YYYYMM.csv`), posts the full monthly summary, and attaches the CSV via `sendDocument` (idempotently tracked via `risk_state` across container restarts).
 
 ### Run the Main Engine
 
@@ -217,21 +237,24 @@ python main.py
 
 ## 5. Docker & Linux VPS 24/7 Deployment (2vCPU / 2GB RAM)
 
-BOLT ships with a multi-stage `Dockerfile` (`python:3.12-slim`, non-root `boltuser`) and `docker-compose.yml` capped at `1024m` RAM with rotating JSON logs (`max-size: 10m`, `max-file: 3`). SQLite WAL persistence is mounted at the directory level (`./data:/app/data`) so `.db`, `-wal`, and `-shm` files are safely persisted together.
+BOLT ships with a multi-stage `Dockerfile` (`python:3.12-slim`, non-root `boltuser`) and `docker-compose.yml` capped at `1024m` RAM with Docker JSON log rotation (`max-size: 10m`, `max-file: 3`) plus persistent secret-redacted application logs (`logs/bolt.log`, 5 MB x 5 backups). SQLite WAL files, CSV reports, and rotating logs are bind-mounted at the directory level (`./data:/app/data`, `./reports:/app/reports`, `./logs:/app/logs`).
 
 ```bash
-# 1. Build and start the 24/7 background container
+# 1. Prepare host directories with non-root boltuser (UID/GID 1000) ownership
+mkdir -p data reports logs && sudo chown -R 1000:1000 data reports logs
+
+# 2. Build and start the 24/7 background container
 docker compose up -d --build
 
-# 2. Monitor live container logs
+# 3. Monitor live container logs (or inspect persistent logs/bolt.log on host)
 docker compose logs -f --tail=100 bolt
 
-# 3. Run the $0 Live Market Smoke Test inside the container
+# 4. Run the $0 Live Market Smoke Test inside the container
 docker compose run --rm bolt python scripts/live_smoke_test.py
 
-# 4. Export the Post-Mortem Audit CSV from the running container
+# 5. Export the Post-Mortem Audit CSV from the running container
 docker compose exec bolt python scripts/export_audit_report.py
 
-# 5. Pull latest updates from GitHub on the VPS and redeploy
+# 6. Pull latest updates from GitHub on the VPS and redeploy
 git pull && docker compose up -d --build
 ```

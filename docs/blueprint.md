@@ -1,6 +1,6 @@
 # BOLT: Quantitative Microstructure & Adversarial AI Trading Engine
 
-# Architectural & Execution Blueprint (v1.1.2)
+# Architectural & Execution Blueprint (v1.1.3)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
@@ -60,8 +60,10 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
                                   v
 +-------------------------------------------------------------------+
 | EXECUTION & TELEMETRY LAYER                                       |
-| - Modes: PAPER_TRADING | SEMI_AUTO_TELEGRAM | FULL_AUTO_LIVE      |
-| - Persist state to SQLite (WAL mode) & notify via Telegram Bot    |
+| - Modes: PAPER | SEMI_AUTO | FULL_AUTO                            |
+| - Persist state to SQLite (WAL mode) & rotating logs (logs/)      |
+| - Immediate per-trade Telegram Open/Close alerts & C2 commands    |
+| - Automated Weekly/Monthly performance digests + CSV sendDocument |
 +-------------------------------------------------------------------+
 ```
 
@@ -95,12 +97,18 @@ bolt/
 ├── docker-compose.yml
 ├── pyproject.toml
 ├── README.md
+├── data/
+│   └── .gitkeep                     # SQLite WAL database & runtime heartbeat (data/bolt.db)
 ├── docs/
 │   ├── blueprint.md                 # Master architectural & math specification
 │   ├── gemini_decision_api.md       # Google gemini-decision-1 REST Decisions API spec
 │   ├── hyperliquid_api.md           # Hyperliquid Info/Exchange REST & SDK spec
 │   ├── polymarket_api.md            # Polymarket Gamma & CLOB batch API spec
 │   └── xai_grok_api.md              # xAI grok-4.7 Responses API & JSON schema spec
+├── logs/
+│   └── .gitkeep                     # Persistent rotating runtime logs (logs/bolt.log, 5MB x 5)
+├── reports/
+│   └── .gitkeep                     # Exported post-mortem & weekly/monthly digest CSVs
 ├── scripts/
 │   ├── live_smoke_test.py           # Mainnet read-only + $0 paper smoke test
 │   └── export_audit_report.py       # Post-mortem CSV/Excel audit report exporter
@@ -113,6 +121,7 @@ bolt/
 │   │   ├── __init__.py
 │   │   ├── enums.py                 # VenueType, SignalDirection, ExecutionMode, OrderStatus
 │   │   ├── dtos.py                  # Strict Pydantic DTOs for all layers
+│   │   ├── precision.py             # Hyperliquid 5-sig-fig & Polymarket tick rounding helpers
 │   │   └── interfaces.py            # Abstract Base Classes (Protocols) for repositories & adapters
 │   ├── use_cases/
 │   │   ├── __init__.py
@@ -124,23 +133,27 @@ bolt/
 │   │   ├── __init__.py
 │   │   ├── db/
 │   │   │   ├── sqlite_client.py     # Async SQLite connection pool with WAL mode
-│   │   │   └── repositories.py      # Concrete implementations of Trade & Signal repositories
+│   │   │   ├── repositories.py      # Concrete implementations of Trade, Signal & Funnel repositories
+│   │   │   └── audit_exporter.py    # Read-only CSV post-mortem exporter (executed + vetoed rows)
 │   │   ├── venues/
 │   │   │   ├── hyperliquid_client.py# Wrapper for Hyperliquid Info & Exchange endpoints
 │   │   │   └── polymarket_client.py # Wrapper for Polymarket Gamma & CLOB endpoints
 │   │   ├── llm/
-│   │   │   ├── router.py            # Multi-model LLM router with retry & fallback logic
+│   │   │   ├── router.py            # Multi-model LLM router with retry, fallback & latency telemetry
 │   │   │   └── prompts.py           # Strict system & user prompt templates
 │   │   └── notifications/
-│   │       └── telegram_bot.py      # Telemetry alerts & interactive confirmation callbacks
+│   │       └── telegram_bot.py      # Per-trade alerts, sendDocument CSV upload & C2 callbacks
 └── tests/
     ├── unit/
     │   ├── test_dtos.py
     │   ├── test_gate1_math.py
     │   ├── test_gate2_verifier.py
-    │   └── test_gate3_risk.py
+    │   ├── test_gate3_risk.py
+    │   └── test_live_execution.py
     └── integration/
-        └── test_paper_execution.py
+        ├── test_paper_execution.py
+        ├── test_live_hardening.py
+        └── test_observability_and_digests.py
 ```
 
 ---
@@ -245,9 +258,9 @@ class ApprovedOrderDTO(BaseModel):
 
 ## 6. MATHEMATICAL SPECIFICATIONS (GATE 1 & GATE 3)
 
-### 6.1 Gate 1: Hyperliquid Crypto Anomaly Filter (v1.1.1 Zero-Extra-API Microstructure Guards)
+### 6.1 Gate 1: Hyperliquid Crypto Anomaly Filter (v1.1.3 Closed-Candle & Zero-Extra-API Microstructure Guards)
 
-Scan interval: Every 5 minutes on 15-minute candles (`candleSnapshot`) and live ticker state (`metaAndAssetCtxs`: `markPx`, `oraclePx`, `funding`, `openInterest`). Zero additional venue API calls are required.
+Scan interval: Every 5 minutes on 15-minute candles (`candleSnapshot`, filtering out any unclosed forming bar into `closed_candles` for RVOL, ATR-14, Daily UTC VWAP + StdDev, and 1-hour asset return) and live ticker state (`metaAndAssetCtxs`: `markPx`, `oraclePx`, `funding`, `openInterest`). Zero additional venue API calls are required.
 
 An asset passes Gate 1 for a `LONG` candidate if and only if ALL conditions hold:
 
@@ -302,14 +315,14 @@ Before any Gate 1 anomaly invokes Gate 2 (`grok-4.7` and `gemini-decision-1`), f
 3. **Layer 3 — Venue-Fair Top-K Ranking per Scan Cycle (`MAX_GATE2_CALLS_PER_SCAN = 2`):** Sort candidates descending by normalized priority score (`PortfolioManager.compute_candidate_priority_score`) and forward at most `2` candidates per scan cycle:
    - **Hyperliquid:** $\text{score}_{HL} = \text{rvol\_ratio} \times (|\Delta \text{OI}_{1h}| \times 100.0)$ (falls back to $\text{rvol\_ratio}$ if $\Delta \text{OI}_{1h}$ is unavailable/zero).
    - **Polymarket:** $\text{score}_{PM} = \frac{\max(0.005,\; 0.04 - \text{spread})}{0.04} \times \log_{10}(\max(10,\; \text{volume\_usd})) \times \sqrt{\frac{72}{\max(6,\; \text{hours\_to\_resolution})}}$.
-4. **Layer 4 — Hard Daily AI Budget Cap (`MAX_DAILY_AI_CALLS = 12`):** Count paid Gate 2 evaluations recorded in `ai_verifications` over the rolling 24 hours. If `count >= 12`, block further paid AI calls for the remainder of the rolling window.
+4. **Layer 4 — Hard Daily AI Budget Cap (`MAX_DAILY_AI_CALLS = 12`):** Count paid Gate 2 evaluations recorded in `ai_verifications` over the rolling 24 hours. If `count >= 12`, block further paid AI calls for the remainder of the rolling window. (In batch processing, `process_anomalies_batch()` passes `now_utc=anomalies[0].timestamp_utc` once to `filter_anomalies_pre_gate2()` and skips the duplicate per-item shield query for `idx == 0` while re-checking `idx >= 1` after any state changes.)
 
-#### Adversarial AI Scoring Formula
+#### Adversarial AI Scoring Formula (v1.1.3 Calibrated Penalty)
 For `gemini-decision-1` (with fallback to `grok-4.7` Step 2B):
 
-- `source_timestamps_verified = (P(is_fresh_and_verifiable) >= 0.60) and age_in_minutes <= 120`.
+- `source_timestamps_verified = (P(is_fresh_and_verifiable) >= 0.60) and catalyst_found and (0 <= age_in_minutes <= 120) and (not is_recycled_or_old_news) and len(verifiable_source_urls) > 0`.
 - `red_team_veto = True` if `not source_timestamps_verified` OR `P(is_bull_trap_or_manipulation) >= 0.45` OR `is_recycled_or_old_news == True`.
-- `bull_thesis_score = round(thesis_quality_rubric.score)` (0-100 scale), `red_team_penalty = round(P(is_bull_trap_or_manipulation) * 50)`, and `final_confidence_score = max(0, bull_thesis_score - red_team_penalty)`.
+- `bull_thesis_score = round(thesis_quality_rubric.score)` (0-100 scale), `red_team_penalty = round(P(is_bull_trap_or_manipulation) * 35)`, and `final_confidence_score = max(0, bull_thesis_score - red_team_penalty)`.
 - `estimated_win_probability = round(P(win_probability), 4)` (for Hyperliquid: $P(\text{hits 2R TP before 1R SL})$; for Polymarket: unconditional $P(\text{YES})$).
 
 Final Confidence Score:
@@ -363,11 +376,11 @@ Before any order is emitted by Gate 3, query SQLite for the rolling 24-hour perf
 - **Rule 1 (Consecutive Losses with Scratch Immunity):** If the last 3 closed trades resulted in genuine losses (`realized_pnl_usd < -0.2% * anchor_equity`, excluding tiny breakeven scratches), trigger `CIRCUIT_BREAKER_ACTIVE` for 24 hours.
 - **Rule 2 (Daily Drawdown Limit):** If rolling 24-hour realized + unrealized PnL is <= $-5.0\%$ of starting daily equity, cancel all open entry orders and trigger `CIRCUIT_BREAKER_ACTIVE` for 24 hours.
 
-#### Live Execution & Reconciliation Hardening (v1.1.2)
+#### Live Execution & Reconciliation Hardening (v1.1.3)
 
-- **Hyperliquid `normalTpsl` Brackets:** Accepts `"waitingForTrigger"` / `"waitingForFill"` status strings, resolves trigger OIDs via `openOrders` matching `cloid`, refreshes live mid/book price immediately before submission, applies bounded IOC entry slippage (`+/-0.35%`) and protective market-trigger SL limit buffers (`+/-3.0%` while keeping `triggerPx` exact), aggregates multi-fill `userFills` exits, looks up per-coin `sz_decimals` during `/halt` orphan sweeps, and alerts + re-places protective SL triggers if a live SL disappears from `openOrders`.
-- **Polymarket CLOB Execution:** Inspects live `/book` best ask on `BUY` (capped to preserve `edge >= 0.12`) and best bid on `SELL` (with `0.95` protective floor), polls `get_order()`, cancels unfilled remainders, re-reads `get_order()` once post-cancel for in-flight partial fills, and raises `RuntimeError` if a `SELL` exit records zero filled shares so SQLite never closes an unexecuted position.
-- **Concurrency & Migration Safety:** Reconciliation fetches live prices outside `self._funnel_lock` and wraps all state mutations and Rule 2 evaluation inside `self._funnel_lock`. SQLite migrations add missing columns before creating indexes on migrated columns.
+- **Hyperliquid `normalTpsl` Brackets & Empty-Book Orphan Sweep:** Accepts `"waitingForTrigger"` / `"waitingForFill"` status strings, resolves trigger OIDs via `openOrders` matching `cloid`, refreshes live mid/book price immediately before submission, applies bounded IOC entry slippage (`+/-0.35%`) and protective market-trigger SL limit buffers (`+/-3.0%` while keeping `triggerPx` exact), aggregates multi-fill `userFills` exits, looks up per-coin `sz_decimals` during `/halt` orphan sweeps, alerts + re-places protective SL triggers if a live SL disappears from `openOrders`, and periodically checks `fetch_clearinghouse_state()` every 5 empty-book reconcile ticks in live modes to alert via Telegram if any untracked Hyperliquid position exists.
+- **Polymarket CLOB Execution & Partial `SELL` Persistence:** Inspects live `/book` best ask on `BUY` (capped to preserve `edge >= 0.12`) and best bid on `SELL` (with `0.95` protective floor), polls `get_order()`, cancels unfilled remainders, re-reads `get_order()` once post-cancel for in-flight partial fills, and persists remaining unsold `filled_units` (`units - sold_units`) in SQLite before raising `RuntimeError` when a live `SELL` only partially fills (or zero-fills) during reconciliation or `/halt` so subsequent retries sell only the remaining shares.
+- **Concurrency, Digest Initialization & Migration Safety:** Reconciliation fetches live prices outside `self._funnel_lock` and wraps all state mutations and Rule 2 evaluation inside `self._funnel_lock`. Initial `risk_state` creation seeds `last_weekly_digest_utc` and `last_monthly_digest_utc` with `ref_now` so missed Sunday/month-end windows catch up cleanly without premature first-boot firing. SQLite migrations add missing columns before creating indexes on migrated columns.
 
 ---
 
@@ -452,6 +465,13 @@ CREATE TABLE IF NOT EXISTS anomalies (
     rvol_ratio REAL NOT NULL,
     oi_delta_1h_pct REAL,
     funding_rate_hourly REAL,
+    vwap_distance_pct REAL,
+    btc_1h_return_pct REAL,
+    atr_14 TEXT,
+    hours_to_resolution REAL,
+    bid_ask_spread TEXT DEFAULT '0.0',
+    market_volume_usd TEXT,
+    neg_risk INTEGER DEFAULT 0,
     spot_perp_basis_pct REAL,
     funding_rate_1h_delta REAL,
     vwap_zscore REAL,
@@ -459,6 +479,10 @@ CREATE TABLE IF NOT EXISTS anomalies (
     pm_price_delta_1h REAL,
     passed_gate2 INTEGER DEFAULT 0
 );
+
+CREATE INDEX IF NOT EXISTS idx_anomalies_sym_ts ON anomalies(symbol_or_market_id, timestamp_utc);
+CREATE INDEX IF NOT EXISTS idx_anomalies_venue_sym_ts ON anomalies(venue, symbol_or_market_id, timestamp_utc);
+CREATE INDEX IF NOT EXISTS idx_anomalies_ts ON anomalies(timestamp_utc);
 
 CREATE TABLE IF NOT EXISTS ai_verifications (
     anomaly_id TEXT PRIMARY KEY,
@@ -470,16 +494,34 @@ CREATE TABLE IF NOT EXISTS ai_verifications (
     estimated_win_probability REAL NOT NULL,
     final_confidence_score INTEGER NOT NULL,
     raw_json_response TEXT NOT NULL,
+    is_paid_call INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'COMPLETED',
+    evaluated_at_utc TEXT,
+    ai_latency_ms INTEGER,
     FOREIGN KEY(anomaly_id) REFERENCES anomalies(anomaly_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_ai_verif_eval_ts ON ai_verifications(evaluated_at_utc, is_paid_call);
 
 CREATE TABLE IF NOT EXISTS account_ledger (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     equity_usd TEXT NOT NULL,
     available_margin_usd TEXT NOT NULL,
-    locked_margin_usd TEXT NOT NULL DEFAULT '0.0',
-    realized_pnl_cumulative_usd TEXT NOT NULL DEFAULT '0.0',
-    total_fees_paid_usd TEXT NOT NULL DEFAULT '0.0',
+    locked_margin_usd TEXT NOT NULL DEFAULT '0.000000',
+    realized_pnl_cumulative_usd TEXT NOT NULL DEFAULT '0.000000',
+    total_fees_paid_usd TEXT NOT NULL DEFAULT '0.000000',
+    updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS risk_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    circuit_breaker_until_utc TEXT,
+    circuit_breaker_reason TEXT DEFAULT '',
+    last_loss_streak_closed_at_utc TEXT,
+    daily_equity_anchor_usd TEXT NOT NULL,
+    daily_equity_anchor_date_utc TEXT NOT NULL,
+    last_weekly_digest_utc TEXT,
+    last_monthly_digest_utc TEXT,
     updated_at_utc TEXT NOT NULL
 );
 
@@ -505,8 +547,38 @@ CREATE TABLE IF NOT EXISTS trades (
     close_reason TEXT,
     opened_at_utc TEXT NOT NULL,
     closed_at_utc TEXT,
+    target_token_id TEXT,
+    initial_atr_14 TEXT,
+    trailing_be_activated INTEGER DEFAULT 0,
+    margin_locked_usd TEXT DEFAULT '0.0',
+    sz_decimals INTEGER,
+    tick_size TEXT DEFAULT '0.01',
+    neg_risk INTEGER DEFAULT 0,
+    exchange_order_id TEXT,
+    sl_order_id TEXT,
+    tp_order_id TEXT,
+    cloid TEXT,
+    filled_units TEXT,
     FOREIGN KEY(anomaly_id) REFERENCES anomalies(anomaly_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_trades_status_closed ON trades(status, closed_at_utc);
+
+CREATE TABLE IF NOT EXISTS pending_approvals (
+    order_id TEXT PRIMARY KEY,
+    anomaly_id TEXT NOT NULL,
+    venue TEXT NOT NULL,
+    symbol_or_market_id TEXT NOT NULL,
+    anomaly_json TEXT NOT NULL,
+    verification_json TEXT NOT NULL,
+    order_json TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    resolution_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_approvals_status_exp ON pending_approvals(status, expires_at_utc);
 
 CREATE TABLE IF NOT EXISTS brier_tracking (
     prediction_id TEXT PRIMARY KEY,
@@ -515,6 +587,18 @@ CREATE TABLE IF NOT EXISTS brier_tracking (
     actual_outcome INTEGER, -- 1 for win/resolved YES, 0 for loss/resolved NO
     brier_score_component REAL,
     recorded_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS funnel_metrics (
+    metric_date_utc TEXT PRIMARY KEY,
+    hl_scanned INTEGER NOT NULL DEFAULT 0,
+    hl_passed_gate1 INTEGER NOT NULL DEFAULT 0,
+    pm_scanned INTEGER NOT NULL DEFAULT 0,
+    pm_passed_gate1 INTEGER NOT NULL DEFAULT 0,
+    pre_gate2_shield_blocked INTEGER NOT NULL DEFAULT 0,
+    gate2_approved INTEGER NOT NULL DEFAULT 0,
+    gate2_vetoed INTEGER NOT NULL DEFAULT 0,
+    trades_opened INTEGER NOT NULL DEFAULT 0
 );
 ```
 

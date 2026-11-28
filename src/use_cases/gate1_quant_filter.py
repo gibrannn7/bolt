@@ -650,8 +650,8 @@ class Gate1QuantFilter:
         atr_14 = calculate_atr_14(closed_candles, period=14)
         if atr_14 <= Decimal("0"):
             return None
-        daily_candles = select_daily_utc_candles(candles_15m)
-        utc_closed_bars = count_active_utc_closed_candles(candles_15m, now_ms=ref_now_ms)
+        daily_candles = select_daily_utc_candles(closed_candles)
+        utc_closed_bars = count_active_utc_closed_candles(closed_candles, now_ms=ref_now_ms)
         daily_vwap, vwap_std = calculate_daily_vwap_with_std(
             daily_candles,
             atr_14=atr_14,
@@ -661,7 +661,7 @@ class Gate1QuantFilter:
         if daily_vwap <= Decimal("0"):
             return None
         vwap_dist = calculate_vwap_distance_pct(current_px, daily_vwap)
-        asset_1h_ret = calculate_1h_return_pct(candles_15m)
+        asset_1h_ret = calculate_1h_return_pct(closed_candles)
         spot_perp_basis_pct = calculate_spot_perp_basis_pct(asset.mark_px, asset.oracle_px)
 
         vwap_f = float(daily_vwap)

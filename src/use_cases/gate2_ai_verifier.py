@@ -123,7 +123,7 @@ class Gate2AIVerifier:
         - red_team_veto = True if not source_timestamps_verified OR P(is_bull_trap_or_manipulation) >= 0.45
           OR is_recycled_or_old_news == True
         - bull_thesis_score = round(thesis_quality_rubric.score) (0-100 scale)
-        - red_team_penalty = round(P(is_bull_trap_or_manipulation) * 50)
+        - red_team_penalty = round(P(is_bull_trap_or_manipulation) * 35)
         - final_confidence_score = max(0, bull_thesis_score - red_team_penalty)
         - estimated_win_probability = round(P(win_probability), 4)
         """
@@ -164,7 +164,7 @@ class Gate2AIVerifier:
 
         bull_score = min(100, max(0, round(decision.thesis_quality_score)))
         penalty = min(
-            100, max(0, round(decision.is_bull_trap_or_manipulation_prob * 50.0))
+            100, max(0, round(decision.is_bull_trap_or_manipulation_prob * 35.0))
         )
         final_score = max(0, bull_score - penalty)
         win_prob = min(1.0, max(0.0, round(decision.win_probability, 4)))
