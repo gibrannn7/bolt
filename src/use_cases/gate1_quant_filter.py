@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import math
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -28,6 +29,25 @@ logger = logging.getLogger(__name__)
 _FIFTEEN_MIN_MS: int = 900_000
 _MIN_FORMING_ELAPSED_MS: int = 180_000
 _ONE_DAY_MS: int = 86_400_000
+
+_PM_SPORTS_NOISE_RE = re.compile(
+    r"(?i)(?:"
+    r"\bvs\."
+    r"|\bcs2\b"
+    r"|\bdota\b"
+    r"|\bleague\s+of\s+legends\b"
+    r"|\bvalorant\b"
+    r"|\bnba\b"
+    r"|\bnfl\b"
+    r"|\bnhl\b"
+    r"|\bmlb\b"
+    r"|\bpremier\s+league\b"
+    r"|\bla\s+liga\b"
+    r"|\bchampions\s+league\b"
+    r"|\bufc\b"
+    r"|\btennis\b"
+    r")"
+)
 
 
 def _to_finite_float_array(values: Sequence[float | Decimal] | np.ndarray) -> np.ndarray:
@@ -451,13 +471,21 @@ class Gate1QuantFilter:
 
     MIN_PM_HOURS: float = 6.0
     MAX_PM_HOURS: float = 72.0
-    MIN_PM_VOLUME_USD: Decimal = Decimal("25000")
+    MIN_PM_VOLUME_USD: Decimal = Decimal("50000")
     MAX_PM_SPREAD: Decimal = Decimal("0.03")
     MIN_PM_PROB: Decimal = Decimal("0.15")
     MAX_PM_PROB: Decimal = Decimal("0.85")
-    MIN_PM_PRICE_SHIFT_1H: float = 0.030
-    MIN_PM_VOLUME_DELTA_1H_USD: float = 5000.0
+    MIN_PM_PRICE_SHIFT_1H: Decimal = Decimal("0.025")
+    MIN_PM_MAJOR_PRICE_SHIFT_1H: Decimal = Decimal("0.050")
+    MIN_PM_VOLUME_DELTA_1H_USD: Decimal = Decimal("5000")
     MIN_PM_TURNOVER_RATIO: Decimal = Decimal("1.5")
+
+    @staticmethod
+    def is_polymarket_sports_noise(question: str) -> bool:
+        """Returns True when a Polymarket question matches filtered sports/esports match markets."""
+        if not question:
+            return False
+        return bool(_PM_SPORTS_NOISE_RE.search(question))
 
     def __init__(
         self,
@@ -813,19 +841,25 @@ class Gate1QuantFilter:
         yes_midpoint_1h_ago: Optional[float] = None,
         volume_24h_1h_ago: Optional[float] = None,
         volume_total_1h_ago: Optional[float] = None,
+        volume_1h_delta: Optional[float | Decimal] = None,
+        is_warmup: Optional[bool] = None,
     ) -> Optional[MarketAnomalyDTO]:
         """
-        Evaluates a Polymarket market against all Gate 1 v1.1.2 Short-Horizon criteria (Section 6.2):
+        Evaluates a Polymarket market against Gate 1 Short-Horizon criteria:
         - 6 <= Hours to Resolution <= 72
-        - Total Market Volume >= $25,000 AND Best Bid-Ask Spread <= $0.03
+        - Exclude low-signal sports/esports match markets (`vs.`, `CS2`, `Dota`, `NBA`, `NFL`, etc.)
+        - Total Market Volume >= $50,000 AND Best Bid-Ask Spread <= $0.03
         - Current Implied Probability (P_market) between $0.15 and $0.85
-        - Warmup Cold-Start Quota Guard (no 1h snapshot yet):
-          require `volume_24h / liquidity >= 1.5`
-        - Post-Warmup Fresh 1h Activity Detector (1h snapshot exists):
-          require `abs(yes_midpoint - yes_midpoint_1h_ago) >= 0.030`
-          OR monotonic cumulative 1h volume growth `(volume_usd - volume_total_1h_ago) >= 5000.0`
-          (falling back to `volume_24h - volume_24h_1h_ago` only when cumulative baseline is absent).
+        - Cold-start warmup (`is_warmup == True` or no 1h midpoint baseline): do NOT emit anomalies;
+          store baseline snapshots and wait for 1h history just like Hyperliquid.
+        - Post-Warmup Genuine 1h Odds Movement Detector:
+          require (`abs(pm_price_delta_1h) >= 0.025` AND `volume_1h_delta >= $5,000`)
+          OR a major odds shift `abs(pm_price_delta_1h) >= 0.050`.
         """
+        if is_warmup is True:
+            return None
+        if self.is_polymarket_sports_noise(candidate.question):
+            return None
         if not math.isfinite(candidate.hours_to_resolution):
             return None
         if not (self.MIN_PM_HOURS <= candidate.hours_to_resolution <= self.MAX_PM_HOURS):
@@ -847,51 +881,38 @@ class Gate1QuantFilter:
                 float(candidate.midpoint_yes) - yes_midpoint_1h_ago, 6
             )
 
-        has_1h_snapshot = (
-            yes_midpoint_1h_ago is not None
-            or volume_total_1h_ago is not None
-            or volume_24h_1h_ago is not None
-            or pm_price_delta_1h is not None
-        )
+        # Warmup: wait for 1h history before emitting any Polymarket anomaly
+        if effective_price_delta_1h is None or not math.isfinite(effective_price_delta_1h):
+            return None
 
-        if not has_1h_snapshot:
-            # Cold-start 60m warmup guard: require active 24h turnover >= 1.5x liquidity
-            has_warmup_turnover = (
-                candidate.liquidity_usd.is_finite()
-                and candidate.liquidity_usd > Decimal("0")
-                and candidate.volume_24h_usd.is_finite()
-                and (candidate.volume_24h_usd / candidate.liquidity_usd)
-                >= self.MIN_PM_TURNOVER_RATIO
-            )
-            if not has_warmup_turnover:
-                return None
-        else:
-            # Post-warmup fresh 1h activity detector (price shift >= 3.0c OR cumulative 1h vol >= $5,000)
-            if effective_price_delta_1h is not None and not math.isfinite(
-                effective_price_delta_1h
-            ):
-                return None
-            has_price_shift = (
-                effective_price_delta_1h is not None
-                and abs(round(effective_price_delta_1h, 6)) >= self.MIN_PM_PRICE_SHIFT_1H
-            )
-            if volume_total_1h_ago is not None:
-                has_volume_surge = (
-                    math.isfinite(volume_total_1h_ago)
-                    and candidate.volume_usd.is_finite()
-                    and round(float(candidate.volume_usd) - volume_total_1h_ago, 6)
-                    >= self.MIN_PM_VOLUME_DELTA_1H_USD
+        abs_price_delta = abs(Decimal(str(round(effective_price_delta_1h, 6))))
+
+        resolved_vol_1h_delta: Optional[Decimal] = None
+        if volume_1h_delta is not None:
+            if isinstance(volume_1h_delta, Decimal):
+                if volume_1h_delta.is_finite():
+                    resolved_vol_1h_delta = volume_1h_delta
+            elif math.isfinite(float(volume_1h_delta)):
+                resolved_vol_1h_delta = Decimal(str(round(float(volume_1h_delta), 6)))
+        elif volume_total_1h_ago is not None:
+            if math.isfinite(volume_total_1h_ago) and candidate.volume_usd.is_finite():
+                resolved_vol_1h_delta = candidate.volume_usd - Decimal(
+                    str(round(volume_total_1h_ago, 6))
                 )
-            else:
-                has_volume_surge = (
-                    volume_24h_1h_ago is not None
-                    and math.isfinite(volume_24h_1h_ago)
-                    and candidate.volume_24h_usd.is_finite()
-                    and round(float(candidate.volume_24h_usd) - volume_24h_1h_ago, 6)
-                    >= self.MIN_PM_VOLUME_DELTA_1H_USD
+        elif volume_24h_1h_ago is not None:
+            if math.isfinite(volume_24h_1h_ago) and candidate.volume_24h_usd.is_finite():
+                resolved_vol_1h_delta = candidate.volume_24h_usd - Decimal(
+                    str(round(volume_24h_1h_ago, 6))
                 )
-            if not (has_price_shift or has_volume_surge):
-                return None
+
+        has_major_odds_shift = abs_price_delta >= self.MIN_PM_MAJOR_PRICE_SHIFT_1H
+        has_confirmed_odds_and_volume = (
+            abs_price_delta >= self.MIN_PM_PRICE_SHIFT_1H
+            and resolved_vol_1h_delta is not None
+            and resolved_vol_1h_delta >= self.MIN_PM_VOLUME_DELTA_1H_USD
+        )
+        if not (has_major_odds_shift or has_confirmed_odds_and_volume):
+            return None
 
         anomaly = MarketAnomalyDTO(
             anomaly_id=f"pm-{candidate.market_id}-{uuid.uuid4().hex[:10]}",
@@ -916,23 +937,47 @@ class Gate1QuantFilter:
             neg_risk=candidate.neg_risk,
             bid_ask_spread=candidate.spread_yes,
             proposed_direction=SignalDirection.BUY_YES,
-            pm_price_delta_1h=(
-                round(effective_price_delta_1h, 4)
-                if effective_price_delta_1h is not None
-                else None
-            ),
+            pm_price_delta_1h=round(effective_price_delta_1h, 4),
         )
         logger.info(
-            "[ANOMALY] Gate 1 POLYMARKET match: id=%s mid=%s spread=%s hrs=%.1f delta_1h=%s",
+            "[ANOMALY] Gate 1 POLYMARKET match: id=%s mid=%s spread=%s hrs=%.1f delta_1h=%+.4f vol_1h=%s",
             candidate.market_id,
             candidate.midpoint_yes,
             candidate.spread_yes,
             candidate.hours_to_resolution,
-            f"{anomaly.pm_price_delta_1h:+.4f}"
-            if anomaly.pm_price_delta_1h is not None
-            else "WARMUP",
+            anomaly.pm_price_delta_1h or 0.0,
+            f"${resolved_vol_1h_delta:.0f}" if resolved_vol_1h_delta is not None else "NA",
         )
         return anomaly
+
+    def evaluate_polymarket_markets(
+        self,
+        candidates: Sequence[PolymarketCandidateDTO],
+        activity_by_mkt: Optional[Dict[str, Dict[str, Optional[float]]]] = None,
+        *,
+        is_warmup: bool = False,
+        now_utc: Optional[datetime] = None,
+    ) -> List[MarketAnomalyDTO]:
+        """Batch-evaluates Polymarket candidates, returning [] during cold-start warmup."""
+        if is_warmup or not candidates:
+            return []
+        metrics_map = activity_by_mkt or {}
+        anomalies: List[MarketAnomalyDTO] = []
+        for cand in candidates:
+            m = metrics_map.get(cand.market_id, {})
+            anomaly = self.evaluate_polymarket_market(
+                cand,
+                now_utc=now_utc,
+                pm_price_delta_1h=m.get("pm_price_delta_1h"),
+                yes_midpoint_1h_ago=m.get("yes_midpoint_1h_ago"),
+                volume_24h_1h_ago=m.get("volume_24h_1h_ago"),
+                volume_total_1h_ago=m.get("volume_total_1h_ago"),
+                volume_1h_delta=m.get("pm_volume_delta_1h"),
+                is_warmup=False,
+            )
+            if anomaly is not None:
+                anomalies.append(anomaly)
+        return anomalies
 
     async def scan_hyperliquid(
         self,
@@ -1150,16 +1195,19 @@ class Gate1QuantFilter:
                         }
                     )
 
-        anomalies: List[MarketAnomalyDTO] = []
-        for cand in candidates:
-            m = activity_by_mkt.get(cand.market_id, {})
-            anomaly = self.evaluate_polymarket_market(
-                cand,
-                pm_price_delta_1h=m.get("pm_price_delta_1h"),
-                yes_midpoint_1h_ago=m.get("yes_midpoint_1h_ago"),
-                volume_24h_1h_ago=m.get("volume_24h_1h_ago"),
-                volume_total_1h_ago=m.get("volume_total_1h_ago"),
+        has_1h_history = any(
+            m.get("pm_price_delta_1h") is not None or m.get("yes_midpoint_1h_ago") is not None
+            for m in activity_by_mkt.values()
+        )
+        if not has_1h_history:
+            logger.info(
+                "[INFO] Gate 1 Polymarket cold-start warmup: stored %d market snapshots; waiting for 1h history.",
+                len(candidates),
             )
-            if anomaly is not None:
-                anomalies.append(anomaly)
-        return anomalies
+            return []
+
+        return self.evaluate_polymarket_markets(
+            candidates=candidates,
+            activity_by_mkt=activity_by_mkt,
+            is_warmup=False,
+        )

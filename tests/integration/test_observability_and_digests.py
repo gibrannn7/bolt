@@ -638,6 +638,7 @@ async def test_v113_initial_digest_timestamps_and_batch_shield_deduplication(
         _env_file=None,  # type: ignore[call-arg]
         EXECUTION_MODE=ExecutionMode.PAPER,
         PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
+        MAX_GATE2_CALLS_PER_SCAN=2,
         SQLITE_DB_PATH=str(db_path),
         REPORTS_DIR=str(reports_dir),
         LOGS_DIR=str(logs_dir),

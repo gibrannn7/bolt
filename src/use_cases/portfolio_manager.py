@@ -167,6 +167,30 @@ class PortfolioManager:
                 trade.model_copy(update={"filled_units": remaining_units})
             )
 
+    EXTREME_BREAKOUT_MIN_RVOL: Decimal = Decimal("3.5")
+    EXTREME_BREAKOUT_MIN_ABS_OI_DELTA_1H: Decimal = Decimal("0.06")
+
+    @classmethod
+    def is_extreme_hyperliquid_breakout(cls, anomaly: MarketAnomalyDTO) -> bool:
+        """
+        Identifies high-conviction Hyperliquid breakouts eligible to bypass the routine
+        hourly pacing cap and access reserved daily AI slots:
+        - venue == VenueType.HYPERLIQUID
+        - rvol_ratio >= 3.5
+        - abs(oi_delta_1h_pct) >= 0.06
+        """
+        if anomaly.venue != VenueType.HYPERLIQUID:
+            return False
+        if anomaly.oi_delta_1h_pct is None or not math.isfinite(anomaly.oi_delta_1h_pct):
+            return False
+        if not math.isfinite(anomaly.rvol_ratio):
+            return False
+        return (
+            Decimal(str(anomaly.rvol_ratio)) >= cls.EXTREME_BREAKOUT_MIN_RVOL
+            and abs(Decimal(str(anomaly.oi_delta_1h_pct)))
+            >= cls.EXTREME_BREAKOUT_MIN_ABS_OI_DELTA_1H
+        )
+
     @staticmethod
     def compute_candidate_priority_score(anomaly: MarketAnomalyDTO) -> float:
         """
@@ -331,33 +355,94 @@ class PortfolioManager:
         if not cooldown_passed:
             return []
 
-        # Layer 3: Top-K Ranking per Scan Cycle (MAX_GATE2_CALLS_PER_SCAN = 2)
+        # Layer 3 & Layer 4: Top-K Ranking, Hourly Pacing Cap, Breakout Quota Reserve & Hard 24h Ceiling
         ranked = sorted(
             cooldown_passed,
             key=self.compute_candidate_priority_score,
             reverse=True,
         )
-        top_k = ranked[: self._settings.max_gate2_calls_per_scan]
 
-        # Layer 4: Hard Daily AI Budget Cap (MAX_DAILY_AI_CALLS = 12)
-        if self._verification_repo is not None and hasattr(
+        max_per_scan = max(1, int(self._settings.max_gate2_calls_per_scan))
+        if self._verification_repo is None or not hasattr(
             self._verification_repo, "count_rolling_24h_ai_calls"
         ):
-            since_24h_iso = (ref_now - timedelta(hours=24)).isoformat()
-            calls_last_24h = await self._verification_repo.count_rolling_24h_ai_calls(
-                since_utc_iso=since_24h_iso,
+            return ranked[:max_per_scan]
+
+        since_24h_iso = (ref_now - timedelta(hours=24)).isoformat()
+        calls_last_24h = await self._verification_repo.count_rolling_24h_ai_calls(
+            since_utc_iso=since_24h_iso,
+            exclude_fallback_quant_only=True,
+        )
+        max_daily = int(self._settings.max_daily_ai_calls)
+        if calls_last_24h >= max_daily:
+            logger.warning(
+                "[WARN] Pre-Gate-2 Shield: Daily AI call cap (%d/24h) reached.",
+                max_daily,
+            )
+            return []
+
+        since_1h_iso = (ref_now - timedelta(hours=1)).isoformat()
+        if hasattr(self._verification_repo, "count_rolling_1h_ai_calls"):
+            calls_last_1h = await self._verification_repo.count_rolling_1h_ai_calls(
+                since_utc_iso=since_1h_iso,
                 exclude_fallback_quant_only=True,
             )
-            if calls_last_24h >= self._settings.max_daily_ai_calls:
-                logger.warning(
-                    "[WARN] Pre-Gate-2 Shield: Daily AI call cap (%d/24h) reached.",
-                    self._settings.max_daily_ai_calls,
-                )
-                return []
-            remaining_budget = self._settings.max_daily_ai_calls - calls_last_24h
-            top_k = top_k[:remaining_budget]
+        elif hasattr(self._verification_repo, "count_ai_calls_in_window"):
+            calls_last_1h = await self._verification_repo.count_ai_calls_in_window(
+                since_utc_iso=since_1h_iso,
+                until_utc_iso=None,
+                exclude_fallback_quant_only=True,
+            )
+        else:
+            calls_last_1h = 0
 
-        return top_k
+        reserve_slots = min(max_daily, max(0, int(self._settings.daily_ai_breakout_reserve)))
+        routine_daily_limit = max(0, max_daily - reserve_slots)
+        max_hourly = max(1, int(self._settings.max_hourly_ai_calls))
+
+        selected: List[MarketAnomalyDTO] = []
+        projected_24h = calls_last_24h
+        projected_1h = calls_last_1h
+
+        for anom in ranked:
+            if len(selected) >= max_per_scan or projected_24h >= max_daily:
+                break
+            is_breakout = self.is_extreme_hyperliquid_breakout(anom)
+            if not is_breakout:
+                if projected_1h >= max_hourly:
+                    logger.info(
+                        "[INFO] Pre-Gate-2 Shield: Routine candidate %s blocked by hourly pacing cap (%d/%d in rolling 1h).",
+                        anom.symbol_or_market_id,
+                        projected_1h,
+                        max_hourly,
+                    )
+                    continue
+                if projected_24h >= routine_daily_limit:
+                    logger.info(
+                        "[INFO] Pre-Gate-2 Shield: Routine candidate %s blocked by daily breakout reserve (%d/%d routine cap; %d slots reserved).",
+                        anom.symbol_or_market_id,
+                        projected_24h,
+                        routine_daily_limit,
+                        reserve_slots,
+                    )
+                    continue
+            elif projected_1h >= max_hourly or projected_24h >= routine_daily_limit:
+                logger.info(
+                    "[INFO] Pre-Gate-2 Shield: Extreme HL breakout %s (RVOL=%.2fx, |OI_1h|=%.2f%%) bypassing routine pacing/reserve (24h=%d/%d, 1h=%d/%d).",
+                    anom.symbol_or_market_id,
+                    anom.rvol_ratio,
+                    abs(anom.oi_delta_1h_pct or 0.0) * 100.0,
+                    projected_24h,
+                    max_daily,
+                    projected_1h,
+                    max_hourly,
+                )
+
+            selected.append(anom)
+            projected_24h += 1
+            projected_1h += 1
+
+        return selected
 
     async def validate_semi_auto_approval(
         self,

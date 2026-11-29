@@ -88,12 +88,23 @@ class Settings(BaseSettings):
         alias="ANOMALY_COOLDOWN_MINUTES",
     )
     max_gate2_calls_per_scan: int = Field(
-        default=2,
+        default=1,
+        ge=1,
         alias="MAX_GATE2_CALLS_PER_SCAN",
+    )
+    max_hourly_ai_calls: int = Field(
+        default=2,
+        ge=1,
+        alias="MAX_HOURLY_AI_CALLS",
     )
     max_daily_ai_calls: int = Field(
         default=12,
         alias="MAX_DAILY_AI_CALLS",
+    )
+    daily_ai_breakout_reserve: int = Field(
+        default=2,
+        ge=0,
+        alias="DAILY_AI_BREAKOUT_RESERVE",
     )
     hyperliquid_wallet_address: str = Field(
         default="0x0000000000000000000000000000000000000000",

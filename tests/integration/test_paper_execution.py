@@ -990,3 +990,192 @@ def test_clean_architecture_and_zero_emojis_policy() -> None:
         assert emoji_pattern.search(text) is None, f"Emoji found in {checked_file}"
         if checked_file.suffix == ".py":
             assert todo_marker not in text, f"Placeholder marker found in {checked_file}"
+
+
+@pytest.mark.asyncio
+async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies Upgrade 5:
+    - Default `MAX_GATE2_CALLS_PER_SCAN=1`, `MAX_HOURLY_AI_CALLS=2`, `DAILY_AI_BREAKOUT_RESERVE=2`.
+    - Routine signals (Polymarket or routine HL) are blocked once rolling 1h calls >= 2,
+      while extreme HL breakouts (`rvol >= 3.5` and `|oi_delta_1h| >= 0.06`) bypass hourly pacing.
+    - The final `2` daily slots (`10 -> 12`) are reserved exclusively for extreme HL breakouts;
+      routine signals are blocked at `10/12`, extreme HL breakouts pass at `10/12` and `11/12`,
+      and ALL signals (including extreme HL breakouts) are blocked at `12/12`.
+    """
+    db_path = tmp_path / "pacing_reserve.db"
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        EXECUTION_MODE=ExecutionMode.PAPER,
+        PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
+        SQLITE_DB_PATH=str(db_path),
+        XAI_API_KEY="MOCK",
+        GEMINI_API_KEY="",
+    )
+    assert settings.max_gate2_calls_per_scan == 1
+    assert settings.max_hourly_ai_calls == 2
+    assert settings.max_daily_ai_calls == 12
+    assert settings.daily_ai_breakout_reserve == 2
+
+    orch = BoltEngineOrchestrator(settings=settings)
+    await orch.initialize()
+    try:
+        base_now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+        async def _record_paid_call(idx: int, ts: datetime) -> None:
+            paid_anom = MarketAnomalyDTO(
+                anomaly_id=f"paid-hist-{idx}",
+                timestamp_utc=ts,
+                venue=VenueType.HYPERLIQUID,
+                symbol_or_market_id=f"HIST{idx}",
+                asset_name_or_question=f"HIST{idx} Perps",
+                sz_decimals=2,
+                tick_size=Decimal("0.01"),
+                sz_decimals_or_tick=Decimal("0.01"),
+                current_price=Decimal("50.0"),
+                rvol_ratio=2.5,
+                oi_delta_1h_pct=0.04,
+                funding_rate_hourly=0.00001,
+                vwap_distance_pct=0.02,
+                btc_1h_return_pct=0.01,
+                atr_14=Decimal("1.0"),
+                bid_ask_spread=Decimal("0.01"),
+                proposed_direction=SignalDirection.LONG,
+            )
+            await orch.anomaly_repo.save_anomaly(paid_anom, passed_gate2=False)
+            verif = orch.gate2.build_fallback_quant_only_verification(paid_anom).model_copy(
+                update={"primary_catalyst_summary": "Paid Gemini/Grok call"}
+            )
+            await orch.verification_repo.save_verification(
+                verification=verif,
+                raw_json_response=json.dumps({"step2b_provider": "gemini-decision-1"}),
+                is_paid_call=True,
+                evaluated_at_utc=ts,
+            )
+
+        routine_hl = MarketAnomalyDTO(
+            anomaly_id="cand-routine-hl",
+            timestamp_utc=base_now,
+            venue=VenueType.HYPERLIQUID,
+            symbol_or_market_id="ETH",
+            asset_name_or_question="ETH Perps",
+            sz_decimals=4,
+            tick_size=Decimal("0.0001"),
+            sz_decimals_or_tick=Decimal("0.0001"),
+            current_price=Decimal("3200.0"),
+            rvol_ratio=2.8,
+            oi_delta_1h_pct=0.04,
+            funding_rate_hourly=0.00001,
+            vwap_distance_pct=0.02,
+            btc_1h_return_pct=0.01,
+            atr_14=Decimal("40.0"),
+            bid_ask_spread=Decimal("0.10"),
+            proposed_direction=SignalDirection.LONG,
+        )
+        routine_pm = MarketAnomalyDTO(
+            anomaly_id="cand-routine-pm",
+            timestamp_utc=base_now,
+            venue=VenueType.POLYMARKET,
+            symbol_or_market_id="pm-fed",
+            asset_name_or_question="Will Fed hold rates?",
+            target_token_id="yes-fed",
+            no_token_id="no-fed",
+            tick_size=Decimal("0.01"),
+            sz_decimals_or_tick=Decimal("0.01"),
+            current_price=Decimal("0.55"),
+            rvol_ratio=4.5,  # High rvol on PM must NEVER qualify as HL breakout
+            hours_to_resolution=18.0,
+            market_volume_usd=Decimal("150000"),
+            bid_ask_spread=Decimal("0.01"),
+            proposed_direction=SignalDirection.BUY_YES,
+            pm_price_delta_1h=0.06,
+        )
+        extreme_hl = routine_hl.model_copy(
+            update={
+                "anomaly_id": "cand-extreme-hl",
+                "symbol_or_market_id": "SOL",
+                "rvol_ratio": 3.5,
+                "oi_delta_1h_pct": -0.06,
+                "proposed_direction": SignalDirection.SHORT,
+            }
+        )
+
+        # 1. Default per-scan cap is 1
+        first_pick = await orch.portfolio.filter_anomalies_pre_gate2(
+            anomalies=[routine_hl, routine_pm],
+            risk_engine=orch.gate3,
+            now_utc=base_now,
+        )
+        assert len(first_pick) == 1
+
+        # 2. Record 2 paid calls within the last 1 hour -> hourly pacing blocks routine signals,
+        #    while extreme HL breakout bypasses hourly pacing
+        await _record_paid_call(0, base_now - timedelta(minutes=20))
+        await _record_paid_call(1, base_now - timedelta(minutes=10))
+        assert (
+            await orch.verification_repo.count_rolling_1h_ai_calls(
+                (base_now - timedelta(hours=1)).isoformat()
+            )
+            == 2
+        )
+
+        blocked_hourly = await orch.portfolio.filter_anomalies_pre_gate2(
+            anomalies=[routine_hl, routine_pm],
+            risk_engine=orch.gate3,
+            now_utc=base_now,
+        )
+        assert blocked_hourly == []
+
+        passed_breakout_hourly = await orch.portfolio.filter_anomalies_pre_gate2(
+            anomalies=[routine_pm, extreme_hl],
+            risk_engine=orch.gate3,
+            now_utc=base_now,
+        )
+        assert [a.symbol_or_market_id for a in passed_breakout_hourly] == ["SOL"]
+
+        # 3. Record 8 older paid calls (3h-10h ago) -> total 10/12 in 24h, 0 in last 1h at base_now + 2h
+        for i in range(2, 10):
+            await _record_paid_call(i, base_now - timedelta(hours=3, minutes=i))
+        later_now = base_now + timedelta(hours=2)
+        assert (
+            await orch.verification_repo.count_rolling_1h_ai_calls(
+                (later_now - timedelta(hours=1)).isoformat()
+            )
+            == 0
+        )
+        assert (
+            await orch.verification_repo.count_rolling_24h_ai_calls(
+                (later_now - timedelta(hours=24)).isoformat()
+            )
+            == 10
+        )
+
+        # At 10/12 (last 2 slots reserved), routine signals are BLOCKED even with 0 calls in last 1h
+        blocked_reserve = await orch.portfolio.filter_anomalies_pre_gate2(
+            anomalies=[routine_hl, routine_pm],
+            risk_engine=orch.gate3,
+            now_utc=later_now,
+        )
+        assert blocked_reserve == []
+
+        # Extreme HL breakout claims reserved slot #11
+        passed_slot11 = await orch.portfolio.filter_anomalies_pre_gate2(
+            anomalies=[routine_hl, extreme_hl],
+            risk_engine=orch.gate3,
+            now_utc=later_now,
+        )
+        assert [a.symbol_or_market_id for a in passed_slot11] == ["SOL"]
+
+        # 4. Fill remaining 2 reserved slots -> at 12/12, EVEN extreme HL breakout is BLOCKED
+        await _record_paid_call(10, later_now - timedelta(minutes=5))
+        await _record_paid_call(11, later_now - timedelta(minutes=2))
+        blocked_hard_ceiling = await orch.portfolio.filter_anomalies_pre_gate2(
+            anomalies=[extreme_hl],
+            risk_engine=orch.gate3,
+            now_utc=later_now,
+        )
+        assert blocked_hard_ceiling == []
+    finally:
+        await orch.shutdown()

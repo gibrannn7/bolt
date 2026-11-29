@@ -306,7 +306,21 @@ def test_gate1_polymarket_short_horizon_filter() -> None:
         minimum_tick_size=Decimal("0.01"),
         neg_risk=True,
     )
-    anomaly = gate1.evaluate_polymarket_market(valid_candidate)
+    # Warmup (no 1h snapshot) MUST return None (wait for 1h history just like Hyperliquid)
+    assert gate1.evaluate_polymarket_market(valid_candidate) is None
+    assert (
+        gate1.evaluate_polymarket_market(
+            valid_candidate, pm_price_delta_1h=0.06, is_warmup=True
+        )
+        is None
+    )
+
+    # Genuine 1h odds movement >= 0.025 paired with >= $5,000 1h volume passes
+    anomaly = gate1.evaluate_polymarket_market(
+        valid_candidate,
+        pm_price_delta_1h=0.025,
+        volume_total_1h_ago=80000.0,
+    )
     assert anomaly is not None
     assert anomaly.venue == VenueType.POLYMARKET
     assert anomaly.target_token_id == "tok-yes-1"
@@ -315,20 +329,87 @@ def test_gate1_polymarket_short_horizon_filter() -> None:
     assert anomaly.market_volume_usd == Decimal("85000")
     assert anomaly.neg_risk is True
 
-    # Warmup cold-start quota protection: stagnant low-turnover market rejected during warmup
-    low_turnover = valid_candidate.model_copy(
-        update={"volume_24h_usd": Decimal("10000"), "liquidity_usd": Decimal("25000")}
+    # Major 1h odds shift >= 0.050 passes standalone even with modest 1h volume
+    major_shift_anom = gate1.evaluate_polymarket_market(
+        valid_candidate,
+        pm_price_delta_1h=-0.050,
+        volume_total_1h_ago=84500.0,
     )
-    assert gate1.evaluate_polymarket_market(low_turnover) is None
+    assert major_shift_anom is not None
+    assert major_shift_anom.pm_price_delta_1h == pytest.approx(-0.05)
+
+    # Flat odds (+0.005) with huge volume surge (+$15,000) MUST be rejected
+    assert (
+        gate1.evaluate_polymarket_market(
+            valid_candidate,
+            pm_price_delta_1h=0.005,
+            volume_total_1h_ago=70000.0,
+        )
+        is None
+    )
+
+    # Moderate shift (+0.030) without >= $5,000 1h volume MUST be rejected
+    assert (
+        gate1.evaluate_polymarket_market(
+            valid_candidate,
+            pm_price_delta_1h=0.030,
+            volume_total_1h_ago=82000.0,
+        )
+        is None
+    )
+
+    # Sub-$50,000 liquidity MUST be rejected even on a major odds shift
+    low_liq = valid_candidate.model_copy(update={"volume_usd": Decimal("49999")})
+    assert gate1.evaluate_polymarket_market(low_liq, pm_price_delta_1h=0.060) is None
+
+    # Sports & esports noise MUST be filtered out even on major odds shifts
+    for sports_q in (
+        "Lakers vs. Celtics: Who wins?",
+        "Will Team Spirit win CS2 Major?",
+        "Dota 2 ESL One Finals winner?",
+        "League of Legends Worlds winner?",
+        "Valorant Masters match winner?",
+        "NBA Eastern Conference winner?",
+        "NFL Sunday Night Football winner?",
+        "NHL Stanley Cup game winner?",
+        "MLB World Series Game 1?",
+        "Premier League Arsenal match?",
+        "La Liga title match?",
+        "Champions League Quarterfinal?",
+        "UFC 312 Main Event winner?",
+        "Wimbledon Tennis Final winner?",
+    ):
+        sports_cand = valid_candidate.model_copy(update={"question": sports_q})
+        assert (
+            gate1.evaluate_polymarket_market(
+                sports_cand, pm_price_delta_1h=0.070, volume_total_1h_ago=75000.0
+            )
+            is None
+        ), f"Failed to filter sports question: {sports_q}"
 
     wide_spread = valid_candidate.model_copy(update={"spread_yes": Decimal("0.05")})
-    assert gate1.evaluate_polymarket_market(wide_spread) is None
+    assert (
+        gate1.evaluate_polymarket_market(
+            wide_spread, pm_price_delta_1h=0.060, volume_total_1h_ago=75000.0
+        )
+        is None
+    )
 
     long_horizon = valid_candidate.model_copy(update={"hours_to_resolution": 96.0})
-    assert gate1.evaluate_polymarket_market(long_horizon) is None
+    assert (
+        gate1.evaluate_polymarket_market(
+            long_horizon, pm_price_delta_1h=0.060, volume_total_1h_ago=75000.0
+        )
+        is None
+    )
 
     tail_prob = valid_candidate.model_copy(update={"midpoint_yes": Decimal("0.08")})
-    assert gate1.evaluate_polymarket_market(tail_prob) is None
+    assert (
+        gate1.evaluate_polymarket_market(
+            tail_prob, pm_price_delta_1h=0.060, volume_total_1h_ago=75000.0
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -967,24 +1048,32 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
             )
         )
 
-        # Gamma mock with 3 valid short-horizon markets:
-        # mkt-shift:         warmup turnover=0.2 (blocked during warmup); post-warmup moves +0.032 (>= 0.030) -> PASS
-        # mkt-vol-surge:     warmup turnover=0.2 (blocked during warmup); post-warmup flat price (+0.005), +$6,000 1h volume -> PASS
-        # mkt-stale-turn:    warmup turnover=2.0 (>= 1.5 -> PASS during warmup); post-warmup flat price (+0.005) & +$500 1h vol -> REJECT (stale turnover override removed!)
+        # Gamma mock with 5 short-horizon markets:
+        # mkt-major-shift:   post-warmup moves +0.052 (>= 0.050) with small 1h vol -> PASS
+        # mkt-vol-confirm:   post-warmup moves +0.028 (>= 0.025) AND +$6,000 cumulative 1h vol (while vol24 drops!) -> PASS
+        # mkt-flat-vol:      post-warmup flat price (+0.005 < 0.025), +$12,000 1h vol -> REJECT (flat odds noise!)
+        # mkt-sports:        "Lakers vs. Celtics NBA game?" moves +0.080 & +$20,000 vol -> REJECT (sports noise!)
+        # mkt-low-vol:       volumeNum=40000 (< 50000) moves +0.080 -> REJECT (below $50k liquidity floor!)
         midpoints_state = {
-            "tok-shift": "0.45",
-            "tok-vol": "0.50",
-            "tok-stale": "0.60",
+            "tok-major": "0.45",
+            "tok-confirm": "0.50",
+            "tok-flat": "0.60",
+            "tok-sports": "0.48",
+            "tok-small": "0.40",
         }
         vol24_state = {
-            "mkt-shift": "10000",
-            "mkt-vol-surge": "10000",
-            "mkt-stale-turn": "60000",
+            "mkt-major-shift": "10000",
+            "mkt-vol-confirm": "10000",
+            "mkt-flat-vol": "60000",
+            "mkt-sports": "50000",
+            "mkt-low-vol": "20000",
         }
         vol_total_state = {
-            "mkt-shift": "90000",
-            "mkt-vol-surge": "90000",
-            "mkt-stale-turn": "90000",
+            "mkt-major-shift": "90000",
+            "mkt-vol-confirm": "90000",
+            "mkt-flat-vol": "90000",
+            "mkt-sports": "120000",
+            "mkt-low-vol": "40000",
         }
 
         def pm_handler(request: httpx.Request) -> httpx.Response:
@@ -994,13 +1083,13 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
                     200,
                     json=[
                         {
-                            "id": "mkt-shift",
-                            "question": "Will event A resolve YES?",
+                            "id": "mkt-major-shift",
+                            "question": "Will CPI surprise below consensus tomorrow?",
                             "outcomes": '["Yes", "No"]',
                             "outcomePrices": '["0.45", "0.55"]',
-                            "clobTokenIds": '["tok-shift", "tok-shift-no"]',
-                            "volumeNum": vol_total_state["mkt-shift"],
-                            "volume24hr": vol24_state["mkt-shift"],
+                            "clobTokenIds": '["tok-major", "tok-major-no"]',
+                            "volumeNum": vol_total_state["mkt-major-shift"],
+                            "volume24hr": vol24_state["mkt-major-shift"],
                             "liquidityNum": "50000",
                             "endDate": end_iso,
                             "orderPriceMinTickSize": "0.01",
@@ -1010,13 +1099,13 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
                             "acceptingOrders": True,
                         },
                         {
-                            "id": "mkt-vol-surge",
-                            "question": "Will event B resolve YES?",
+                            "id": "mkt-vol-confirm",
+                            "question": "Will Congress pass the spending bill before Friday?",
                             "outcomes": '["Yes", "No"]',
                             "outcomePrices": '["0.50", "0.50"]',
-                            "clobTokenIds": '["tok-vol", "tok-vol-no"]',
-                            "volumeNum": vol_total_state["mkt-vol-surge"],
-                            "volume24hr": vol24_state["mkt-vol-surge"],
+                            "clobTokenIds": '["tok-confirm", "tok-confirm-no"]',
+                            "volumeNum": vol_total_state["mkt-vol-confirm"],
+                            "volume24hr": vol24_state["mkt-vol-confirm"],
                             "liquidityNum": "50000",
                             "endDate": end_iso,
                             "orderPriceMinTickSize": "0.01",
@@ -1026,14 +1115,46 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
                             "acceptingOrders": True,
                         },
                         {
-                            "id": "mkt-stale-turn",
-                            "question": "Will event C resolve YES?",
+                            "id": "mkt-flat-vol",
+                            "question": "Will Treasury yields close above 4.5% tomorrow?",
                             "outcomes": '["Yes", "No"]',
                             "outcomePrices": '["0.60", "0.40"]',
-                            "clobTokenIds": '["tok-stale", "tok-stale-no"]',
-                            "volumeNum": vol_total_state["mkt-stale-turn"],
-                            "volume24hr": vol24_state["mkt-stale-turn"],
+                            "clobTokenIds": '["tok-flat", "tok-flat-no"]',
+                            "volumeNum": vol_total_state["mkt-flat-vol"],
+                            "volume24hr": vol24_state["mkt-flat-vol"],
                             "liquidityNum": "30000",
+                            "endDate": end_iso,
+                            "orderPriceMinTickSize": "0.01",
+                            "closed": False,
+                            "active": True,
+                            "enableOrderBook": True,
+                            "acceptingOrders": True,
+                        },
+                        {
+                            "id": "mkt-sports",
+                            "question": "Lakers vs. Celtics: NBA Finals Game 1?",
+                            "outcomes": '["Yes", "No"]',
+                            "outcomePrices": '["0.48", "0.52"]',
+                            "clobTokenIds": '["tok-sports", "tok-sports-no"]',
+                            "volumeNum": vol_total_state["mkt-sports"],
+                            "volume24hr": vol24_state["mkt-sports"],
+                            "liquidityNum": "60000",
+                            "endDate": end_iso,
+                            "orderPriceMinTickSize": "0.01",
+                            "closed": False,
+                            "active": True,
+                            "enableOrderBook": True,
+                            "acceptingOrders": True,
+                        },
+                        {
+                            "id": "mkt-low-vol",
+                            "question": "Will small protocol launch v2 tomorrow?",
+                            "outcomes": '["Yes", "No"]',
+                            "outcomePrices": '["0.40", "0.60"]',
+                            "clobTokenIds": '["tok-small", "tok-small-no"]',
+                            "volumeNum": vol_total_state["mkt-low-vol"],
+                            "volume24hr": vol24_state["mkt-low-vol"],
+                            "liquidityNum": "25000",
                             "endDate": end_iso,
                             "orderPriceMinTickSize": "0.01",
                             "closed": False,
@@ -1046,7 +1167,13 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
             if url.endswith("/spreads"):
                 return httpx.Response(
                     200,
-                    json={"tok-shift": "0.01", "tok-vol": "0.01", "tok-stale": "0.01"},
+                    json={
+                        "tok-major": "0.01",
+                        "tok-confirm": "0.01",
+                        "tok-flat": "0.01",
+                        "tok-sports": "0.01",
+                        "tok-small": "0.01",
+                    },
                 )
             if url.endswith("/midpoints"):
                 return httpx.Response(200, json=midpoints_state)
@@ -1060,27 +1187,29 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
                 pm_snapshot_repo=pm_repo,
             )
 
-            # Warmup scan at T0 (no 1h history yet): ONLY turnover >= 1.5 passes (cold-start quota protection)
+            # Warmup scan at T0 (no 1h history yet): emits ZERO anomalies, stores baseline snapshots
             t0_ms = now_ms - 3_600_000
             warmup_anoms = await gate1.scan_polymarket(now_ms=t0_ms)
-            assert {a.symbol_or_market_id for a in warmup_anoms} == {"mkt-stale-turn"}
-            assert warmup_anoms[0].pm_price_delta_1h is None
+            assert warmup_anoms == []
 
             # Advance 1 hour to now_ms:
-            # MED-01 test: for mkt-vol-surge, volume24hr DROPS (8500 < 10000 due to 24h window roll-off)
-            # while cumulative volumeNum increases +$6,000 (90000 -> 96000) -> MUST STILL PASS!
-            midpoints_state["tok-shift"] = "0.482"     # +0.032 >= 0.030 -> PASS
-            midpoints_state["tok-vol"] = "0.505"       # +0.005 < 0.030, +$6,000 cumulative 1h vol -> PASS
-            vol24_state["mkt-vol-surge"] = "8500"
-            vol_total_state["mkt-vol-surge"] = "96000"
-            midpoints_state["tok-stale"] = "0.605"     # +0.005 < 0.030, +$500 1h vol, stale turnover -> REJECT!
-            vol24_state["mkt-stale-turn"] = "60500"
-            vol_total_state["mkt-stale-turn"] = "90500"
+            # MED-01 + v1.1.5 test: for mkt-vol-confirm, volume24hr DROPS (8500 < 10000 due to roll-off)
+            # while cumulative volumeNum increases +$6,000 (90000 -> 96000) AND odds shift +0.028 (>= 0.025) -> PASS!
+            midpoints_state["tok-major"] = "0.502"     # +0.052 >= 0.050 -> PASS standalone
+            midpoints_state["tok-confirm"] = "0.528"   # +0.028 >= 0.025 AND +$6,000 cumulative 1h vol -> PASS
+            vol24_state["mkt-vol-confirm"] = "8500"
+            vol_total_state["mkt-vol-confirm"] = "96000"
+            midpoints_state["tok-flat"] = "0.605"      # +0.005 < 0.025 even with +$12,000 1h vol -> REJECT!
+            vol24_state["mkt-flat-vol"] = "72000"
+            vol_total_state["mkt-flat-vol"] = "102000"
+            midpoints_state["tok-sports"] = "0.560"    # +0.080 & +$20,000 vol, but NBA / vs. -> REJECT!
+            vol_total_state["mkt-sports"] = "140000"
+            midpoints_state["tok-small"] = "0.480"     # +0.080, but < $50k total volume -> REJECT!
 
             # Verify repository returns yes_midpoint_1h_ago, volume_24h_1h_ago, and monotonic volume_total_1h_ago
             act_vol = await pm_repo.get_activity_metrics_1h(
-                market_id="mkt-vol-surge",
-                current_yes_midpoint=0.505,
+                market_id="mkt-vol-confirm",
+                current_yes_midpoint=0.528,
                 current_volume_24h=8500.0,
                 current_epoch_ms=now_ms,
                 current_volume_total=96000.0,
@@ -1092,10 +1221,12 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
 
             post_warmup_anoms = await gate1.scan_polymarket(now_ms=now_ms)
             passed_by_id = {a.symbol_or_market_id: a for a in post_warmup_anoms}
-            assert set(passed_by_id.keys()) == {"mkt-shift", "mkt-vol-surge"}
-            assert passed_by_id["mkt-shift"].pm_price_delta_1h == pytest.approx(0.032)
-            assert passed_by_id["mkt-vol-surge"].pm_price_delta_1h == pytest.approx(0.005)
-            assert "mkt-stale-turn" not in passed_by_id
+            assert set(passed_by_id.keys()) == {"mkt-major-shift", "mkt-vol-confirm"}
+            assert passed_by_id["mkt-major-shift"].pm_price_delta_1h == pytest.approx(0.052)
+            assert passed_by_id["mkt-vol-confirm"].pm_price_delta_1h == pytest.approx(0.028)
+            assert "mkt-flat-vol" not in passed_by_id
+            assert "mkt-sports" not in passed_by_id
+            assert "mkt-low-vol" not in passed_by_id
 
             # Verify >24h snapshot (`mkt-old`) was automatically pruned
             assert (

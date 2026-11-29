@@ -370,11 +370,11 @@ class PolymarketClient(PolymarketVenueAdapter):
         max_pages: int = DEFAULT_MAX_PAGES,
         min_hours: float = 6.0,
         max_hours: float = 72.0,
-        min_volume_usd: Decimal = Decimal("25000"),
+        min_volume_usd: Decimal = Decimal("50000"),
     ) -> List[Dict[str, Any]]:
         """
         Paginates active orderbook-enabled Polymarket Gamma markets filtered to the
-        short-horizon resolution window (6h-72h) and volume floor (>= $25k).
+        short-horizon resolution window (6h-72h) and volume floor (>= $50k).
         """
         ref_now = now_utc or datetime.now(timezone.utc)
         end_min_iso = (ref_now + timedelta(hours=min_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -589,7 +589,7 @@ class PolymarketClient(PolymarketVenueAdapter):
                 m.get("volumeNum") if m.get("volumeNum") is not None else m.get("volume", "0")
             )
             volume_usd = safe_decimal(vol_raw, Decimal("-1"))
-            if volume_usd < Decimal("25000"):
+            if volume_usd < Decimal("50000"):
                 continue
 
             vol_24h_raw = (

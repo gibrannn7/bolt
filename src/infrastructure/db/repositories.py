@@ -1359,6 +1359,17 @@ class AIVerificationRepository:
             exclude_fallback_quant_only=exclude_fallback_quant_only,
         )
 
+    async def count_rolling_1h_ai_calls(
+        self,
+        since_utc_iso: str,
+        exclude_fallback_quant_only: bool = True,
+    ) -> int:
+        return await self.count_ai_calls_in_window(
+            since_utc_iso=since_utc_iso,
+            until_utc_iso=None,
+            exclude_fallback_quant_only=exclude_fallback_quant_only,
+        )
+
     async def count_ai_calls_in_window(
         self,
         since_utc_iso: str,

@@ -108,6 +108,11 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
         "SQLITE_DB_PATH",
         "DB_PATH",
         "REPORTS_DIR",
+        "MAX_GATE2_CALLS_PER_SCAN",
+        "MAX_HOURLY_AI_CALLS",
+        "MAX_DAILY_AI_CALLS",
+        "DAILY_AI_BREAKOUT_RESERVE",
+        "XAI_JUDGE_EFFORT",
         "XAI_API_KEY",
         "GEMINI_API_KEY",
         "TELEGRAM_BOT_TOKEN",
@@ -121,6 +126,11 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
     settings = Settings(_env_file=None)  # type: ignore[call-arg]
     assert settings.execution_mode == ExecutionMode.PAPER
     assert settings.xai_model == "grok-4.7"
+    assert settings.xai_judge_effort == "medium"
+    assert settings.max_gate2_calls_per_scan == 1
+    assert settings.max_hourly_ai_calls == 2
+    assert settings.max_daily_ai_calls == 12
+    assert settings.daily_ai_breakout_reserve == 2
     assert settings.gemini_decision_model == "gemini-decision-1"
     assert settings.paper_initial_equity_usd == Decimal("100.00")
     assert settings.sqlite_db_path == "data/bolt.db"

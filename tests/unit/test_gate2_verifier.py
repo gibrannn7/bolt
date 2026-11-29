@@ -79,6 +79,8 @@ def test_step2a_and_step2b_payload_masking_anti_leak_and_injection_framing() -> 
     for tracker in ("Lookonchain", "Arkham", "Spot On Chain", "Whale Alert"):
         assert tracker in STEP2A_SYSTEM_PROMPT
     assert "bear_flaws_detected" in STEP2A_SYSTEM_PROMPT
+    assert "at most 2 concise search queries" in STEP2A_SYSTEM_PROMPT
+    assert "at most 5 posts" in STEP2A_SYSTEM_PROMPT
 
     catalyst = CatalystExtractionDTO(
         catalyst_found=True,
@@ -133,8 +135,35 @@ def test_step2a_and_step2b_payload_masking_anti_leak_and_injection_framing() -> 
     assert len(rubric_q["criteria"]) == 5
 
     pm_anom = _sample_anomaly(venue=VenueType.POLYMARKET, price=Decimal("0.45"))
+    pm_step2a = XAIResponsesRouter.build_step2a_request_payload(pm_anom)
+    pm_step2a_user = pm_step2a["input"][1]["content"]
+    assert "at most 2 concise search queries" in pm_step2a_user
+    for hl_only_field in (
+        "spot_perp_basis_pct",
+        "funding_rate_1h_delta",
+        "vwap_zscore",
+        "clv_ratio",
+    ):
+        assert hl_only_field not in pm_step2a_user
+
     pm_gem = XAIResponsesRouter.build_gemini_decision_request_payload(pm_anom, catalyst)
     assert "resolves YES" in pm_gem["questions"]["win_probability"]["instructions"]
+    pm_masked_g1 = json.loads(pm_gem["input"])["gate1_metrics_price_masked"]
+    for hl_only_field in (
+        "spot_perp_basis_pct",
+        "funding_rate_1h_delta",
+        "vwap_zscore",
+        "clv_ratio",
+        "oi_delta_1h_pct",
+        "funding_rate_hourly",
+        "vwap_distance_pct",
+        "btc_1h_return_pct",
+        "sz_decimals",
+    ):
+        assert hl_only_field not in pm_masked_g1
+    pm_step2b = XAIResponsesRouter.build_step2b_request_payload(pm_anom, catalyst)
+    assert "spot_perp_basis_pct" not in pm_step2b["input"][0]["content"]
+    assert "spot_perp_basis_pct" not in pm_step2b["input"][1]["content"]
 
     step2b_payload_default = XAIResponsesRouter.build_step2b_request_payload(
         anom_normal, catalyst

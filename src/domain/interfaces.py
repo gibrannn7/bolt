@@ -221,6 +221,12 @@ class AIVerificationRepositoryProtocol(Protocol):
         exclude_fallback_quant_only: bool = True,
     ) -> int: ...
 
+    async def count_rolling_1h_ai_calls(
+        self,
+        since_utc_iso: str,
+        exclude_fallback_quant_only: bool = True,
+    ) -> int: ...
+
     async def count_ai_calls_in_window(
         self,
         since_utc_iso: str,
