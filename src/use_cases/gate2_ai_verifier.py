@@ -219,6 +219,63 @@ class Gate2AIVerifier:
             final_confidence_score=final_score,
         )
 
+    @classmethod
+    def evaluate_step2a_hard_veto(
+        cls,
+        anomaly: MarketAnomalyDTO,
+        catalyst: CatalystExtractionDTO,
+        ai_latency_ms: Optional[int] = None,
+    ) -> Optional[AIVerificationResultDTO]:
+        """
+        Evaluates deterministic mandatory veto triggers immediately after Step 2A extraction
+        so disqualified candidates short-circuit without wasting a Step 2B API call:
+        - `not catalyst.catalyst_found`
+        - `catalyst.is_recycled_or_old_news`
+        - `catalyst.age_in_minutes < 0` or `catalyst.age_in_minutes > 120`
+        - `len(valid_urls) == 0`
+        """
+        valid_urls = [
+            u.strip() for u in catalyst.verifiable_source_urls if str(u).strip()
+        ]
+        veto_reasons: List[str] = []
+        if not catalyst.catalyst_found:
+            veto_reasons.append("No verifiable catalyst found in last 180 minutes")
+        if catalyst.is_recycled_or_old_news:
+            veto_reasons.append("Catalyst flagged as recycled or old news")
+        if catalyst.age_in_minutes < 0:
+            veto_reasons.append("Invalid negative catalyst age_in_minutes")
+        elif catalyst.age_in_minutes > cls.MAX_CATALYST_AGE_MINUTES:
+            veto_reasons.append("Catalyst age exceeds 120 minutes limit")
+        if len(valid_urls) == 0:
+            veto_reasons.append("No verifiable source URLs provided")
+
+        if not veto_reasons:
+            return None
+
+        flaws: List[str] = list(catalyst.bear_flaws_detected)
+        for reason in veto_reasons:
+            if reason not in flaws:
+                flaws.append(reason)
+
+        summary = (
+            catalyst.primary_catalyst_summary.strip()
+            if catalyst.primary_catalyst_summary
+            and catalyst.primary_catalyst_summary.strip()
+            else f"[VETO] Step 2A hard-veto short-circuit: {veto_reasons[0]}"
+        )
+        return AIVerificationResultDTO(
+            anomaly_id=anomaly.anomaly_id,
+            primary_catalyst_summary=summary,
+            source_timestamps_verified=False,
+            bull_thesis_score=0,
+            red_team_flaws_detected=flaws,
+            red_team_veto=True,
+            red_team_penalty=100,
+            estimated_win_probability=0.0,
+            final_confidence_score=0,
+            ai_latency_ms=ai_latency_ms,
+        )
+
     @staticmethod
     def build_fail_closed_veto(
         anomaly: MarketAnomalyDTO,
@@ -495,6 +552,46 @@ class Gate2AIVerifier:
                 err_msg,
             )
             return vetoed, False
+
+        short_circuit_veto = self.evaluate_step2a_hard_veto(
+            anomaly=anomaly,
+            catalyst=catalyst,
+            ai_latency_ms=max(
+                step2a_latency_ms,
+                int(round((time.perf_counter() - t_total_start) * 1000.0)),
+            ),
+        )
+        if short_circuit_veto is not None:
+            sc_latency_ms = (
+                short_circuit_veto.ai_latency_ms
+                if short_circuit_veto.ai_latency_ms is not None
+                else step2a_latency_ms
+            )
+            raw_json = self._build_audit_envelope_json(
+                provider="step2a-short-circuit",
+                verification=short_circuit_veto,
+                catalyst=catalyst,
+                ai_latency_ms=sc_latency_ms,
+                step2a_latency_ms=step2a_latency_ms,
+                step2b_latency_ms=0,
+            )
+            if self._verification_repo is not None:
+                await self._verification_repo.save_verification(
+                    verification=short_circuit_veto,
+                    raw_json_response=raw_json,
+                    is_paid_call=True,
+                    status="COMPLETED",
+                    evaluated_at_utc=eval_now,
+                    ai_latency_ms=sc_latency_ms,
+                )
+            logger.info(
+                "[VETO] Gate 2 Step 2A short-circuit for %s (%s): latency_ms=%d flaws=%s",
+                anomaly.symbol_or_market_id,
+                anomaly.anomaly_id,
+                sc_latency_ms,
+                short_circuit_veto.red_team_flaws_detected,
+            )
+            return short_circuit_veto, False
 
         validated: Optional[AIVerificationResultDTO] = None
         raw_json = ""

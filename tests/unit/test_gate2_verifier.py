@@ -115,24 +115,38 @@ def test_step2a_and_step2b_payload_masking_anti_leak_and_injection_framing() -> 
     assert "<UNTRUSTED_MARKET_DATA>" in masked_str
     assert "[TAG_STRIPPED]" in masked_str
 
-    # Venue-specific Gemini Decision win_probability wording
+    # Venue-specific Gemini Decision win_probability wording & official v1beta/decisions schema
     hl_gem = XAIResponsesRouter.build_gemini_decision_request_payload(anom_normal, catalyst)
     assert "2R take-profit" in hl_gem["questions"]["win_probability"]["instructions"]
+    for noul_key in (
+        "is_fresh_and_verifiable",
+        "is_bull_trap_or_manipulation",
+        "win_probability",
+    ):
+        noul_q = hl_gem["questions"][noul_key]
+        assert noul_q["type"] == "noul"
+        assert isinstance(noul_q["instructions"], str) and noul_q["instructions"]
+        assert "criteria" not in noul_q
+    rubric_q = hl_gem["questions"]["thesis_quality_rubric"]
+    assert rubric_q["type"] == "score"
+    assert isinstance(rubric_q["criteria"], list)
+    assert len(rubric_q["criteria"]) == 5
+
     pm_anom = _sample_anomaly(venue=VenueType.POLYMARKET, price=Decimal("0.45"))
     pm_gem = XAIResponsesRouter.build_gemini_decision_request_payload(pm_anom, catalyst)
     assert "resolves YES" in pm_gem["questions"]["win_probability"]["instructions"]
 
-    step2b_payload_high = XAIResponsesRouter.build_step2b_request_payload(
+    step2b_payload_default = XAIResponsesRouter.build_step2b_request_payload(
         anom_normal, catalyst
     )
-    assert step2b_payload_high["reasoning"] == {"effort": "high"}
-    assert "tools" not in step2b_payload_high
+    assert step2b_payload_default["reasoning"] == {"effort": "medium"}
+    assert "tools" not in step2b_payload_default
 
     anom_extreme = _sample_anomaly(rvol_ratio=4.5, price=Decimal("987.65"))
-    step2b_payload_xhigh = XAIResponsesRouter.build_step2b_request_payload(
-        anom_extreme, catalyst
+    step2b_payload_high = XAIResponsesRouter.build_step2b_request_payload(
+        anom_extreme, catalyst, effort="high"
     )
-    assert step2b_payload_xhigh["reasoning"] == {"effort": "xhigh"}
+    assert step2b_payload_high["reasoning"] == {"effort": "high"}
 
 
 def test_parse_gemini_decision_rejects_bool_nan_and_missing_keys() -> None:
@@ -725,3 +739,273 @@ def test_v113_gate2_non_veto_penalty_calibration_35x() -> None:
     res_veto = Gate2AIVerifier.score_gemini_decision(anom, catalyst, dec_hard_veto)
     assert res_veto.red_team_veto is True
     assert Gate2AIVerifier.passes_gate2(res_veto) is False
+
+
+@pytest.mark.asyncio
+async def test_v114_gemini_decisions_wire_schema_4xx_body_logging_and_timeout(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    Verifies:
+    1. Official `/v1beta/decisions` wire response (`noul` float + 0..4 `score` probabilities)
+       parses cleanly onto [0, 100] rubric anchors `(20, 40, 60, 80, 95)`.
+    2. HTTP 400 error from `/v1beta/decisions` logs `exc.response.text[:500]` (with secrets redacted).
+    3. Default `XAIResponsesRouter` httpx read timeout is 180.0s and `XAI_JUDGE_EFFORT` defaults to `medium`.
+    """
+    from pydantic import ValidationError
+
+    default_settings = Settings(_env_file=None, XAI_API_KEY="xai-sec-999", GEMINI_API_KEY="gem-sec-888")  # type: ignore[call-arg]
+    assert default_settings.xai_judge_effort == "medium"
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, XAI_JUDGE_EFFORT="xhigh")  # type: ignore[call-arg]
+
+    router_default = XAIResponsesRouter(settings=default_settings)
+    try:
+        assert router_default._client.timeout.read == pytest.approx(180.0)
+        assert router_default._client.timeout.connect == pytest.approx(10.0)
+    finally:
+        await router_default.close()
+
+    # Official /v1beta/decisions wire response
+    wire_resp = {
+        "answers": {
+            "is_fresh_and_verifiable": {"type": "noul", "noul": 0.93, "confidence": 0.93},
+            "is_bull_trap_or_manipulation": {"type": "noul", "noul": 0.05, "confidence": 0.95},
+            "win_probability": {"type": "noul", "noul": 0.72, "confidence": 0.72},
+            "thesis_quality_rubric": {
+                "type": "score",
+                "score": 3.20,
+                "confidence": 0.55,
+                "legend": {
+                    "0": "Very weak, noisy, or unverified catalyst.",
+                    "1": "Below average catalyst with notable structural doubts.",
+                    "2": "Moderate catalyst with mixed microstructure confirmation.",
+                    "3": "Strong verifiable catalyst aligned with fresh OI and volume inflow.",
+                    "4": "Exceptional institutional-grade catalyst with pristine microstructure alignment.",
+                },
+                "probabilities": {
+                    "0": 0.00,
+                    "1": 0.00,
+                    "2": 0.10,
+                    "3": 0.60,
+                    "4": 0.30,
+                },
+            },
+        }
+    }
+    parsed = XAIResponsesRouter.parse_gemini_decision_response(wire_resp)
+    assert parsed.is_fresh_and_verifiable_prob == pytest.approx(0.93)
+    assert parsed.is_bull_trap_or_manipulation_prob == pytest.approx(0.05)
+    assert parsed.win_probability == pytest.approx(0.72)
+    # 0.10*60 + 0.60*80 + 0.30*95 = 6.0 + 48.0 + 28.5 = 82.5
+    assert parsed.thesis_quality_score == pytest.approx(82.5)
+
+    # HTTP 400 body snippet logged (and secret redacted if echoed)
+    err_payload = {
+        "error": {
+            "code": 400,
+            "message": "Invalid JSON payload received. Unknown name 'criteria' at 'questions.win_probability' key=gem-sec-888",
+        }
+    }
+
+    def bad_400_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json=err_payload)
+
+    anom = _sample_anomaly(anomaly_id="anom-400-body")
+    cat = CatalystExtractionDTO(
+        catalyst_found=True,
+        primary_catalyst_summary="Fresh announcement",
+        earliest_post_timestamp_utc="2026-11-16T07:15:00Z",
+        age_in_minutes=15,
+        verifiable_source_urls=["https://x.com/official/status/1"],
+        is_recycled_or_old_news=False,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bad_400_handler)) as err_http:
+        router_err = XAIResponsesRouter(settings=default_settings, http_client=err_http)
+        with caplog.at_level("WARNING"):
+            with pytest.raises(RuntimeError) as exc_info:
+                await router_err.call_gemini_decision(anom, cat)
+        assert "Invalid JSON payload received" in str(exc_info.value)
+        assert "gem-sec-888" not in str(exc_info.value)
+        assert any("Invalid JSON payload received" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_v114_step2a_hard_veto_short_circuit_skips_step2b_and_uses_judge_effort(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies:
+    1. All four deterministic Step 2A hard-veto conditions (`catalyst_found=False`,
+       `is_recycled_or_old_news=True`, `age_in_minutes > 120`, `len(valid_urls) == 0`)
+       short-circuit immediately BEFORE calling Step 2B (neither Gemini nor Grok Step 2B is called).
+    2. When Step 2A passes and Gemini is disabled, Grok Step 2B uses `settings.xai_judge_effort`.
+    """
+    db_file = tmp_path / "gate2_short_circuit.db"
+    client = SQLiteClient(str(db_file))
+    await client.initialize()
+    anom_repo = AnomalyRepository(client)
+    verif_repo = AIVerificationRepository(client)
+
+    step2a_calls = 0
+    step2b_calls = 0
+    step2b_efforts_seen: List[str] = []
+
+    step2a_fixtures: Dict[str, Dict[str, Any]] = {
+        "NO_CAT": {
+            "catalyst_found": False,
+            "primary_catalyst_summary": "No news in last 180m",
+            "bull_arguments": [],
+            "bear_flaws_detected": ["Pure perp squeeze without news"],
+            "audit_reasoning_trace": "Searched X and web; zero announcements.",
+            "earliest_post_timestamp_utc": "",
+            "age_in_minutes": 0,
+            "verifiable_source_urls": ["https://x.com/placeholder/1"],
+            "is_recycled_or_old_news": False,
+        },
+        "RECYCLED": {
+            "catalyst_found": True,
+            "primary_catalyst_summary": "Reposted last week's partnership tweet",
+            "bull_arguments": ["Partnership headline"],
+            "bear_flaws_detected": ["Original announcement is 5 days old"],
+            "audit_reasoning_trace": "Influencer recycled old press release.",
+            "earliest_post_timestamp_utc": "2026-11-16T07:10:00Z",
+            "age_in_minutes": 20,
+            "verifiable_source_urls": ["https://x.com/repost/2"],
+            "is_recycled_or_old_news": True,
+        },
+        "STALE_AGE": {
+            "catalyst_found": True,
+            "primary_catalyst_summary": "Announcement from 145 minutes ago",
+            "bull_arguments": ["Real post"],
+            "bear_flaws_detected": [],
+            "audit_reasoning_trace": "Timestamp is 145m old.",
+            "earliest_post_timestamp_utc": "2026-11-16T05:05:00Z",
+            "age_in_minutes": 145,
+            "verifiable_source_urls": ["https://x.com/old/3"],
+            "is_recycled_or_old_news": False,
+        },
+        "NO_URLS": {
+            "catalyst_found": True,
+            "primary_catalyst_summary": "Unverified chat rumor",
+            "bull_arguments": ["Rumored listing"],
+            "bear_flaws_detected": [],
+            "audit_reasoning_trace": "No URLs found.",
+            "earliest_post_timestamp_utc": "2026-11-16T07:20:00Z",
+            "age_in_minutes": 10,
+            "verifiable_source_urls": ["   "],
+            "is_recycled_or_old_news": False,
+        },
+        "VALID_PASS": {
+            "catalyst_found": True,
+            "primary_catalyst_summary": "Fresh governance proposal passed 12m ago",
+            "bull_arguments": ["On-chain vote finalized"],
+            "bear_flaws_detected": [],
+            "audit_reasoning_trace": "Verified governance portal.",
+            "earliest_post_timestamp_utc": "2026-11-16T07:18:00Z",
+            "age_in_minutes": 12,
+            "verifiable_source_urls": ["https://x.com/gov/status/99"],
+            "is_recycled_or_old_news": False,
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal step2a_calls, step2b_calls
+        url = str(request.url)
+        if url.endswith("/v1beta/decisions"):
+            step2b_calls += 1
+            return httpx.Response(500, json={"error": "Step 2B must NOT be called on short-circuit!"})
+
+        body = json.loads(request.content.decode("utf-8"))
+        schema_name = body["text"]["format"]["name"]
+        if schema_name == "catalyst_extraction_output":
+            step2a_calls += 1
+            user_text = body["input"][1]["content"]
+            for sym_key, payload_dict in step2a_fixtures.items():
+                if f"Symbol: {sym_key} " in user_text:
+                    return httpx.Response(200, json={"output_text": json.dumps(payload_dict)})
+            return httpx.Response(404)
+
+        step2b_calls += 1
+        step2b_efforts_seen.append(body["reasoning"]["effort"])
+        return httpx.Response(
+            200,
+            json={
+                "output_text": json.dumps(
+                    {
+                        "anomaly_id": "anom-valid-pass",
+                        "primary_catalyst_summary": "Fresh governance proposal passed 12m ago",
+                        "source_timestamps_verified": True,
+                        "bull_thesis_score": 86,
+                        "red_team_flaws_detected": [],
+                        "red_team_veto": False,
+                        "red_team_penalty": 4,
+                        "estimated_win_probability": 0.70,
+                        "final_confidence_score": 82,
+                    }
+                )
+            },
+        )
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_http:
+            settings_sc = Settings(
+                _env_file=None,  # type: ignore[call-arg]
+                XAI_API_KEY="test-xai-key",
+                GEMINI_API_KEY="test-gemini-key",
+                XAI_JUDGE_EFFORT="low",
+            )
+            router = XAIResponsesRouter(settings=settings_sc, http_client=mock_http)
+            verifier = Gate2AIVerifier(
+                llm_router=router,
+                anomaly_repo=anom_repo,
+                verification_repo=verif_repo,
+            )
+
+            expected_flaw_Substrings = [
+                ("NO_CAT", "No verifiable catalyst found"),
+                ("RECYCLED", "recycled or old news"),
+                ("STALE_AGE", "exceeds 120 minutes"),
+                ("NO_URLS", "No verifiable source URLs"),
+            ]
+            for idx, (sym, expected_flaw) in enumerate(expected_flaw_Substrings):
+                anom = _sample_anomaly(anomaly_id=f"anom-sc-{idx}").model_copy(
+                    update={"symbol_or_market_id": sym}
+                )
+                verdict, passed = await verifier.verify_anomaly(anom)
+                assert passed is False
+                assert verdict.red_team_veto is True
+                assert verdict.final_confidence_score == 0
+                assert verdict.ai_latency_ms is not None and verdict.ai_latency_ms >= 0
+                assert any(expected_flaw in f for f in verdict.red_team_flaws_detected)
+
+            # Confirm ZERO Step 2B calls were made across all 4 hard-vetoed Step 2A extractions!
+            assert step2a_calls == 4
+            assert step2b_calls == 0
+
+            # Confirm persisted SQLite row is COMPLETED (not stuck IN_PROGRESS)
+            saved_sc = await verif_repo.get_verification("anom-sc-0")
+            assert saved_sc is not None
+            assert saved_sc.red_team_veto is True
+            assert saved_sc.final_confidence_score == 0
+
+            # Now test Grok Step 2B fallback effort with GEMINI_API_KEY="" and XAI_JUDGE_EFFORT="low"
+            settings_grok_only = Settings(
+                _env_file=None,  # type: ignore[call-arg]
+                XAI_API_KEY="test-xai-key",
+                GEMINI_API_KEY="",
+                XAI_JUDGE_EFFORT="low",
+            )
+            router_grok = XAIResponsesRouter(settings=settings_grok_only, http_client=mock_http)
+            verifier_grok = Gate2AIVerifier(llm_router=router_grok)
+            anom_pass = _sample_anomaly(anomaly_id="anom-valid-pass", rvol_ratio=5.0).model_copy(
+                update={"symbol_or_market_id": "VALID_PASS"}
+            )
+            verdict_ok, passed_ok = await verifier_grok.verify_anomaly(anom_pass)
+            assert passed_ok is True
+            assert verdict_ok.final_confidence_score == 82
+            assert step2b_calls == 1
+            assert step2b_efforts_seen == ["low"]
+    finally:
+        await client.close()

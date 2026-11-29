@@ -2,7 +2,7 @@ import logging
 import re
 from decimal import Decimal
 from typing import Iterable, List
-from pydantic import AliasChoices, Field, SecretStr, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from src.domain.enums import ExecutionMode
 
@@ -165,6 +165,10 @@ class Settings(BaseSettings):
         default="low",
         alias="XAI_SEARCH_EFFORT",
     )
+    xai_judge_effort: str = Field(
+        default="medium",
+        alias="XAI_JUDGE_EFFORT",
+    )
     gemini_api_key: SecretStr = Field(
         default=SecretStr(""),
         alias="GEMINI_API_KEY",
@@ -261,6 +265,14 @@ class Settings(BaseSettings):
             self.get_gemini_api_key(),
             self.get_telegram_bot_token(),
         ]
+
+    @field_validator("xai_judge_effort")
+    @classmethod
+    def _validate_xai_judge_effort(cls, value: str) -> str:
+        normalized = str(value).strip().lower()
+        if normalized not in {"low", "medium", "high"}:
+            raise ValueError("XAI_JUDGE_EFFORT must be one of: low, medium, high")
+        return normalized
 
     @model_validator(mode="after")
     def _validate_startup_config(self) -> "Settings":
