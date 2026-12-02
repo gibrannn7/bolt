@@ -291,6 +291,11 @@ class TradeRepositoryProtocol(Protocol):
         since_utc_iso: Optional[str] = None,
     ) -> List[TradeRecordDTO]: ...
 
+    async def get_recent_closed_trades_summary(
+        self,
+        limit: int = 5,
+    ) -> Dict[str, Any]: ...
+
     async def list_closed_trades_in_window(
         self,
         since_utc_iso: str,
@@ -572,6 +577,7 @@ class LLMRouterAdapter(ABC):
     async def extract_catalyst_step2a(
         self,
         anomaly: MarketAnomalyDTO,
+        recent_trades_memory: Optional[str] = None,
     ) -> CatalystExtractionDTO:
         raise NotImplementedError
 
@@ -590,3 +596,6 @@ class LLMRouterAdapter(ABC):
         catalyst: CatalystExtractionDTO,
     ) -> tuple[AIVerificationResultDTO, str]:
         raise NotImplementedError
+
+
+LLMRouterPort = LLMRouterAdapter

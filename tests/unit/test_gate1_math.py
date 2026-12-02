@@ -329,14 +329,24 @@ def test_gate1_polymarket_short_horizon_filter() -> None:
     assert anomaly.market_volume_usd == Decimal("85000")
     assert anomaly.neg_risk is True
 
-    # Major 1h odds shift >= 0.050 passes standalone even with modest 1h volume
+    # Major 1h odds shift >= 0.050 passes with >= $2,000 1h volume
     major_shift_anom = gate1.evaluate_polymarket_market(
         valid_candidate,
         pm_price_delta_1h=-0.050,
-        volume_total_1h_ago=84500.0,
+        volume_total_1h_ago=82500.0,
     )
     assert major_shift_anom is not None
     assert major_shift_anom.pm_price_delta_1h == pytest.approx(-0.05)
+
+    # Major 1h odds shift >= 0.050 with thin (< $2,000) 1h volume MUST be rejected
+    assert (
+        gate1.evaluate_polymarket_market(
+            valid_candidate,
+            pm_price_delta_1h=-0.055,
+            volume_total_1h_ago=84500.0,
+        )
+        is None
+    )
 
     # Flat odds (+0.005) with huge volume surge (+$15,000) MUST be rejected
     assert (
@@ -1193,9 +1203,10 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
             assert warmup_anoms == []
 
             # Advance 1 hour to now_ms:
-            # MED-01 + v1.1.5 test: for mkt-vol-confirm, volume24hr DROPS (8500 < 10000 due to roll-off)
+            # MED-01 + v1.1.6 test: for mkt-vol-confirm, volume24hr DROPS (8500 < 10000 due to roll-off)
             # while cumulative volumeNum increases +$6,000 (90000 -> 96000) AND odds shift +0.028 (>= 0.025) -> PASS!
-            midpoints_state["tok-major"] = "0.502"     # +0.052 >= 0.050 -> PASS standalone
+            midpoints_state["tok-major"] = "0.502"     # +0.052 >= 0.050 AND +$2,500 1h vol -> PASS
+            vol_total_state["mkt-major-shift"] = "92500"
             midpoints_state["tok-confirm"] = "0.528"   # +0.028 >= 0.025 AND +$6,000 cumulative 1h vol -> PASS
             vol24_state["mkt-vol-confirm"] = "8500"
             vol_total_state["mkt-vol-confirm"] = "96000"
@@ -1241,8 +1252,8 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
 
 def test_v111_early_utc_vwap_std_floor_and_calibrated_hl_thresholds() -> None:
     gate1 = Gate1QuantFilter()
-    assert gate1.MIN_RVOL_RATIO == pytest.approx(2.2)
-    assert gate1.MIN_OI_DELTA_1H_PCT == pytest.approx(0.03)
+    assert gate1.MIN_RVOL_RATIO == pytest.approx(1.8)
+    assert gate1.MIN_OI_DELTA_1H_PCT == pytest.approx(0.02)
 
     # Build 21 closed 15m bars spanning 20:00 UTC (prev day) -> 01:15 UTC (active day):
     # Bars 0..15 are previous UTC day (high ATR ~ 3.0); bars 16..20 are ONLY 5 bars in active UTC session (< 8).
@@ -1323,31 +1334,42 @@ def test_v111_early_utc_vwap_std_floor_and_calibrated_hl_thresholds() -> None:
     assert float(Decimal("102.5") - vwap_floored) <= 2.2 * float(std_floored)
 
     asset_breakout = _sample_hl_asset(price=Decimal("102.5"))
-    # Passes with calibrated v1.1.1 thresholds (RVOL=2.25 >= 2.2, OI_1h=0.032 >= 0.03) and early-UTC floor!
+    # Passes with calibrated thresholds (RVOL=1.90 >= 1.8, OI_1h=0.022 >= 0.02) and early-UTC floor!
     res = gate1.evaluate_hyperliquid_asset(
         asset=asset_breakout,
         candles_15m=candles,
-        oi_delta_1h_pct=0.032,
+        oi_delta_1h_pct=0.022,
         btc_1h_return_pct=0.005,
     )
     assert res is not None
     assert res.rvol_ratio == pytest.approx(2.25)
     assert res.vwap_zscore is not None and 0.0 < res.vwap_zscore <= 2.2
 
-    # Rejects when OI_1h < 0.03
+    rvol_19_candles = list(candles)
+    rvol_19_candles[-1] = candles[-1].model_copy(update={"volume": Decimal("1900.0")})
+    res_19 = gate1.evaluate_hyperliquid_asset(
+        asset=asset_breakout,
+        candles_15m=rvol_19_candles,
+        oi_delta_1h_pct=0.022,
+        btc_1h_return_pct=0.005,
+    )
+    assert res_19 is not None
+    assert res_19.rvol_ratio == pytest.approx(1.90)
+
+    # Rejects when OI_1h < 0.02
     assert (
         gate1.evaluate_hyperliquid_asset(
             asset=asset_breakout,
             candles_15m=candles,
-            oi_delta_1h_pct=0.025,
+            oi_delta_1h_pct=0.015,
             btc_1h_return_pct=0.005,
         )
         is None
     )
 
-    # Rejects when RVOL < 2.2
+    # Rejects when RVOL < 1.8
     low_rvol_candles = list(candles)
-    low_rvol_candles[-1] = candles[-1].model_copy(update={"volume": Decimal("2150.0")})
+    low_rvol_candles[-1] = candles[-1].model_copy(update={"volume": Decimal("1750.0")})
     assert (
         gate1.evaluate_hyperliquid_asset(
             asset=asset_breakout,

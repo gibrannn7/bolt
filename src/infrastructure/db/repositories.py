@@ -1082,6 +1082,7 @@ class AnomalyRepository:
             await cursor.close()
             return [self._row_to_dto(r) for r in rows]
 
+
     async def has_recent_gate2_evaluation(
         self,
         symbol_or_market_id: str,
@@ -1533,6 +1534,7 @@ class TradeRepository:
             await cursor.close()
             return [self._row_to_dto(r) for r in rows]
 
+
     async def update_stop_loss(
         self,
         order_id: str,
@@ -1692,6 +1694,118 @@ class TradeRepository:
             await cursor.close()
             return [self._row_to_dto(r) for r in rows]
 
+    async def get_recent_closed_trades_summary(
+        self,
+        limit: int = 5,
+    ) -> Dict[str, Any]:
+        """
+        Returns the last `limit` closed trades joined with Gate 1 entry metrics
+        (`rvol_ratio`, `oi_delta_1h_pct`, `funding_rate_hourly`) plus rolling win rate
+        and current consecutive loss streak for Step 2A episodic post-mortem memory.
+        """
+        safe_limit = max(1, int(limit))
+        closed_statuses = (
+            OrderStatus.CLOSED_TP.value,
+            OrderStatus.CLOSED_SL.value,
+            OrderStatus.CLOSED_MANUAL.value,
+        )
+        async with self._client.session() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    t.symbol_or_market_id,
+                    t.venue,
+                    t.direction AS trade_direction,
+                    t.close_reason,
+                    t.realized_pnl_usd,
+                    t.max_favorable_excursion_pct,
+                    t.max_adverse_excursion_pct,
+                    a.rvol_ratio,
+                    a.oi_delta_1h_pct,
+                    a.funding_rate_hourly
+                FROM trades t
+                LEFT JOIN anomalies a ON a.anomaly_id = t.anomaly_id
+                WHERE t.status IN (?, ?, ?)
+                ORDER BY t.closed_at_utc DESC, t.rowid DESC
+                LIMIT ?
+                """,
+                (*closed_statuses, safe_limit),
+            )
+            recent_rows = await cursor.fetchall()
+            await cursor.close()
+
+            stats_cur = await conn.execute(
+                """
+                SELECT realized_pnl_usd
+                FROM trades
+                WHERE status IN (?, ?, ?)
+                ORDER BY closed_at_utc DESC, rowid DESC
+                LIMIT 50
+                """,
+                closed_statuses,
+            )
+            stats_rows = await stats_cur.fetchall()
+            await stats_cur.close()
+
+        recent_trades: List[Dict[str, Any]] = []
+        for row in recent_rows:
+            r = dict(row)
+            pnl_dec = safe_decimal(r.get("realized_pnl_usd"), Decimal("0"))
+            recent_trades.append(
+                {
+                    "symbol_or_market_id": str(r.get("symbol_or_market_id") or ""),
+                    "venue": str(r.get("venue") or ""),
+                    "trade_direction": str(r.get("trade_direction") or ""),
+                    "close_reason": str(r.get("close_reason") or ""),
+                    "realized_pnl_usd": float(pnl_dec),
+                    "max_favorable_excursion_pct": float(
+                        r.get("max_favorable_excursion_pct") or 0.0
+                    ),
+                    "max_adverse_excursion_pct": float(
+                        r.get("max_adverse_excursion_pct") or 0.0
+                    ),
+                    "rvol_ratio": (
+                        float(r["rvol_ratio"]) if r.get("rvol_ratio") is not None else None
+                    ),
+                    "oi_delta_1h_pct": (
+                        float(r["oi_delta_1h_pct"])
+                        if r.get("oi_delta_1h_pct") is not None
+                        else None
+                    ),
+                    "funding_rate_hourly": (
+                        float(r["funding_rate_hourly"])
+                        if r.get("funding_rate_hourly") is not None
+                        else None
+                    ),
+                }
+            )
+
+        total_closed = len(stats_rows)
+        wins = 0
+        consecutive_losses = 0
+        streak_open = True
+        for srow in stats_rows:
+            pnl = safe_decimal(srow["realized_pnl_usd"], Decimal("0"))
+            if pnl > Decimal("0"):
+                wins += 1
+                streak_open = False
+            elif pnl < Decimal("0"):
+                if streak_open:
+                    consecutive_losses += 1
+            else:
+                streak_open = False
+
+        win_rate_pct = (
+            round((wins / total_closed) * 100.0, 2) if total_closed > 0 else None
+        )
+        return {
+            "total_closed": total_closed,
+            "wins": wins,
+            "win_rate_pct": win_rate_pct,
+            "consecutive_losses": consecutive_losses,
+            "recent_trades": recent_trades,
+        }
+
     async def list_closed_trades_in_window(
         self,
         since_utc_iso: str,
@@ -1724,6 +1838,7 @@ class TradeRepository:
             rows = await cursor.fetchall()
             await cursor.close()
             return [self._row_to_dto(r) for r in rows]
+
 
     async def get_rolling_24h_realized_pnl(self, since_utc_iso: str) -> Decimal:
         cutoff = normalize_iso_cutoff(since_utc_iso)
@@ -1917,6 +2032,7 @@ class PendingApprovalRepository:
             rows = await cursor.fetchall()
             await cursor.close()
             return [self._row_to_dto(r) for r in rows]
+
 
     async def mark_status(
         self,

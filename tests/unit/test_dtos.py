@@ -108,10 +108,17 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
         "SQLITE_DB_PATH",
         "DB_PATH",
         "REPORTS_DIR",
+        "ANOMALY_COOLDOWN_MINUTES",
         "MAX_GATE2_CALLS_PER_SCAN",
         "MAX_HOURLY_AI_CALLS",
         "MAX_DAILY_AI_CALLS",
         "DAILY_AI_BREAKOUT_RESERVE",
+        "HL_MIN_RVOL",
+        "HL_MIN_OI_DELTA_1H",
+        "DEEPSEEK_API_KEY",
+        "DEEPSEEK_BASE_URL",
+        "DEEPSEEK_MODEL",
+        "DEEPSEEK_MAX_SEARCH_CALLS",
         "XAI_JUDGE_EFFORT",
         "XAI_API_KEY",
         "GEMINI_API_KEY",
@@ -125,12 +132,17 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
 
     settings = Settings(_env_file=None)  # type: ignore[call-arg]
     assert settings.execution_mode == ExecutionMode.PAPER
+    assert settings.deepseek_base_url == "https://api.deepseek.com"
+    assert settings.deepseek_model == "deepseek-flash"
+    assert settings.deepseek_max_search_calls == 2
+    assert isinstance(settings.deepseek_api_key, SecretStr)
     assert settings.xai_model == "grok-4.7"
     assert settings.xai_judge_effort == "medium"
-    assert settings.max_gate2_calls_per_scan == 1
-    assert settings.max_hourly_ai_calls == 2
-    assert settings.max_daily_ai_calls == 12
-    assert settings.daily_ai_breakout_reserve == 2
+    assert settings.anomaly_cooldown_minutes == 90
+    assert settings.max_gate2_calls_per_scan == 2
+    assert settings.max_hourly_ai_calls == 3
+    assert settings.max_daily_ai_calls == 30
+    assert settings.daily_ai_breakout_reserve == 6
     assert settings.gemini_decision_model == "gemini-decision-1"
     assert settings.paper_initial_equity_usd == Decimal("100.00")
     assert settings.sqlite_db_path == "data/bolt.db"
@@ -138,8 +150,8 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
     assert settings.reports_dir == "reports"
     assert settings.hl_taker_fee_bps == Decimal("3.5")
     assert settings.hl_min_order_usd == Decimal("10.00")
-    assert settings.hl_min_rvol == pytest.approx(2.2)
-    assert settings.hl_min_oi_delta_1h == pytest.approx(0.03)
+    assert settings.hl_min_rvol == Decimal("1.8")
+    assert settings.hl_min_oi_delta_1h == Decimal("0.02")
     assert settings.tp_sl_ratio == Decimal("2.0")
     assert settings.trailing_be_multiplier == Decimal("1.25")
     assert settings.polymarket_min_shares == Decimal("5.0")
@@ -189,6 +201,7 @@ def test_settings_live_startup_validator(monkeypatch: pytest.MonkeyPatch) -> Non
     """Wave 2 + v1.1.2: Settings startup validator rejects SEMI_AUTO/FULL_AUTO or group chats with missing/zero credentials."""
     for env_key in (
         "EXECUTION_MODE",
+        "DEEPSEEK_API_KEY",
         "XAI_API_KEY",
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_CHAT_ID",
@@ -203,7 +216,7 @@ def test_settings_live_startup_validator(monkeypatch: pytest.MonkeyPatch) -> Non
 
     base_valid = {
         "EXECUTION_MODE": ExecutionMode.FULL_AUTO,
-        "XAI_API_KEY": "xai-live-key",
+        "DEEPSEEK_API_KEY": "sk-deepseek-live-key",
         "TELEGRAM_BOT_TOKEN": "123456:AAGLiveToken",
         "TELEGRAM_CHAT_ID": "555001",
         "TELEGRAM_ALLOWED_USER_ID": "777001",
@@ -214,9 +227,16 @@ def test_settings_live_startup_validator(monkeypatch: pytest.MonkeyPatch) -> Non
     assert valid_live.polymarket_signature_type == 1
     assert not hasattr(valid_live, "initial_account_equity_usd")
 
-    # Missing/MOCK XAI key rejected
-    with pytest.raises(ValidationError, match="XAI_API_KEY"):
-        Settings(_env_file=None, **{**base_valid, "XAI_API_KEY": "MOCK"})  # type: ignore[arg-type]
+    # Legacy XAI_API_KEY without DEEPSEEK_API_KEY is also accepted
+    valid_legacy_xai = Settings(
+        _env_file=None,  # type: ignore[arg-type]
+        **{**base_valid, "DEEPSEEK_API_KEY": "", "XAI_API_KEY": "xai-live-key"},
+    )
+    assert valid_legacy_xai.get_xai_api_key() == "xai-live-key"
+
+    # Missing/MOCK search keys rejected
+    with pytest.raises(ValidationError, match="DEEPSEEK_API_KEY"):
+        Settings(_env_file=None, **{**base_valid, "DEEPSEEK_API_KEY": "MOCK", "XAI_API_KEY": ""})  # type: ignore[arg-type]
 
     # Missing Telegram credentials (including TELEGRAM_ALLOWED_USER_ID) rejected in SEMI_AUTO and FULL_AUTO
     with pytest.raises(ValidationError, match="TELEGRAM_BOT_TOKEN"):

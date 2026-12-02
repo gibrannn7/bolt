@@ -21,7 +21,7 @@ from src.infrastructure.llm.prompts import (
     redact_price_and_odds_leaks,
     wrap_untrusted_data,
 )
-from src.infrastructure.llm.router import XAIResponsesRouter
+from src.infrastructure.llm.router import DeepSeekRouter, XAIResponsesRouter
 from src.use_cases.gate2_ai_verifier import Gate2AIVerifier
 
 
@@ -906,12 +906,12 @@ async def test_v114_step2a_hard_veto_short_circuit_skips_step2b_and_uses_judge_e
         },
         "STALE_AGE": {
             "catalyst_found": True,
-            "primary_catalyst_summary": "Announcement from 145 minutes ago",
+            "primary_catalyst_summary": "Announcement from 195 minutes ago",
             "bull_arguments": ["Real post"],
             "bear_flaws_detected": [],
-            "audit_reasoning_trace": "Timestamp is 145m old.",
-            "earliest_post_timestamp_utc": "2026-11-16T05:05:00Z",
-            "age_in_minutes": 145,
+            "audit_reasoning_trace": "Timestamp is 195m old.",
+            "earliest_post_timestamp_utc": "2026-11-16T04:15:00Z",
+            "age_in_minutes": 195,
             "verifiable_source_urls": ["https://x.com/old/3"],
             "is_recycled_or_old_news": False,
         },
@@ -952,7 +952,7 @@ async def test_v114_step2a_hard_veto_short_circuit_skips_step2b_and_uses_judge_e
             step2a_calls += 1
             user_text = body["input"][1]["content"]
             for sym_key, payload_dict in step2a_fixtures.items():
-                if f"Symbol: {sym_key} " in user_text:
+                if f"Symbol: {sym_key} " in user_text or f"Market ID: {sym_key} " in user_text:
                     return httpx.Response(200, json={"output_text": json.dumps(payload_dict)})
             return httpx.Response(404)
 
@@ -992,16 +992,18 @@ async def test_v114_step2a_hard_veto_short_circuit_skips_step2b_and_uses_judge_e
                 verification_repo=verif_repo,
             )
 
-            expected_flaw_Substrings = [
+            expected_flaw_substrings = [
                 ("NO_CAT", "No verifiable catalyst found"),
                 ("RECYCLED", "recycled or old news"),
-                ("STALE_AGE", "exceeds 120 minutes"),
+                ("STALE_AGE", "exceeds 180 minutes"),
                 ("NO_URLS", "No verifiable source URLs"),
             ]
-            for idx, (sym, expected_flaw) in enumerate(expected_flaw_Substrings):
-                anom = _sample_anomaly(anomaly_id=f"anom-sc-{idx}").model_copy(
-                    update={"symbol_or_market_id": sym}
-                )
+            for idx, (sym, expected_flaw) in enumerate(expected_flaw_substrings):
+                anom = _sample_anomaly(
+                    anomaly_id=f"anom-sc-{idx}",
+                    venue=VenueType.POLYMARKET,
+                    price=Decimal("0.45"),
+                ).model_copy(update={"symbol_or_market_id": sym})
                 verdict, passed = await verifier.verify_anomaly(anom)
                 assert passed is False
                 assert verdict.red_team_veto is True
@@ -1009,7 +1011,7 @@ async def test_v114_step2a_hard_veto_short_circuit_skips_step2b_and_uses_judge_e
                 assert verdict.ai_latency_ms is not None and verdict.ai_latency_ms >= 0
                 assert any(expected_flaw in f for f in verdict.red_team_flaws_detected)
 
-            # Confirm ZERO Step 2B calls were made across all 4 hard-vetoed Step 2A extractions!
+            # Confirm ZERO Step 2B calls were made across all 4 Track B hard-vetoed extractions!
             assert step2a_calls == 4
             assert step2b_calls == 0
 
@@ -1036,5 +1038,412 @@ async def test_v114_step2a_hard_veto_short_circuit_skips_step2b_and_uses_judge_e
             assert verdict_ok.final_confidence_score == 82
             assert step2b_calls == 1
             assert step2b_efforts_seen == ["low"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_v116_deepseek_router_tool_cap_cot_capture_dual_track_and_episodic_memory(
+    tmp_path: Path,
+) -> None:
+    """
+    Verifies DeepSeek V4.1 Flash migration:
+    1. `DeepSeekRouter` default read timeout is 120.0s, stateless 2-message start per anomaly,
+       and capped `web_search` / `web_fetch` tool execution loop (`deepseek_max_search_calls=2`).
+    2. Extracts `reasoning_content` + `<think>...</think>` blocks and merges into
+       `audit_reasoning_trace` strictly capped at `<= 2500` chars.
+    3. Dual-Track Gate 2:
+       - Track A (HYPERLIQUID): Clean order-flow breakout (`catalyst_found=False, is_hazard_or_trap=False`)
+         passes Step 2A and proceeds to Step 2B (`gemini-decision-1` at $0) and PASSES Gate 2!
+       - Track A (HYPERLIQUID): Active hazard (`is_hazard_or_trap=True`) short-circuits in Step 2A
+         with 0 Step 2B calls!
+    4. Step 2B DeepSeek fallback when `GEMINI_API_KEY=""` parses JSON + captures reasoning.
+    5. Episodic Post-Mortem Memory (`get_recent_closed_trades_summary(limit=5)`) injects a
+       `<recent_closed_trades_memory>` block strictly `<= 900` chars into Step 2A user prompt.
+    """
+    from src.domain.dtos import TradeRecordDTO
+    from src.domain.enums import OrderStatus
+    from src.infrastructure.db.repositories import TradeRepository
+
+    db_file = tmp_path / "deepseek_v41.db"
+    client = SQLiteClient(str(db_file))
+    await client.initialize()
+    try:
+        anom_repo = AnomalyRepository(client)
+        verif_repo = AIVerificationRepository(client)
+        trade_repo = TradeRepository(client)
+
+        # Seed 6 closed trades in SQLite to test `get_recent_closed_trades_summary(limit=5)` & <=900 char cap
+        base_ts = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+        pnls = [Decimal("4.20"), Decimal("2.50"), Decimal("1.90"), Decimal("3.10"), Decimal("-1.85"), Decimal("-1.40")]
+        for i, pnl in enumerate(pnls):
+            hist_anom = _sample_anomaly(
+                anomaly_id=f"hist-anom-{i}",
+                rvol_ratio=2.4 + i * 0.2,
+                price=Decimal("100.0"),
+            ).model_copy(
+                update={
+                    "symbol_or_market_id": f"TOK{i}",
+                    "timestamp_utc": base_ts + timedelta(hours=i),
+                    "oi_delta_1h_pct": 0.035 + i * 0.005,
+                    "funding_rate_hourly": 0.00001 + i * 0.000005,
+                }
+            )
+            await anom_repo.save_anomaly(hist_anom, passed_gate2=True)
+            tr = TradeRecordDTO(
+                order_id=f"hist-ord-{i}",
+                anomaly_id=hist_anom.anomaly_id,
+                venue=VenueType.HYPERLIQUID,
+                symbol_or_market_id=f"TOK{i}",
+                execution_mode=ExecutionMode.PAPER,
+                direction=SignalDirection.LONG,
+                status=OrderStatus.CLOSED_TP if pnl > 0 else OrderStatus.CLOSED_SL,
+                entry_price=Decimal("100.0"),
+                exit_price=Decimal("104.0") if pnl > 0 else Decimal("98.0"),
+                stop_loss_price=Decimal("98.0"),
+                take_profit_price=Decimal("104.0"),
+                position_size_usd=Decimal("50.0"),
+                position_size_units=Decimal("0.5"),
+                realized_pnl_usd=pnl,
+                max_favorable_excursion_pct=4.1 if pnl > 0 else 0.4,
+                max_adverse_excursion_pct=-0.3 if pnl > 0 else -2.1,
+                close_reason="TAKE_PROFIT_HIT" if pnl > 0 else "STOP_LOSS_HIT",
+                opened_at_utc=base_ts + timedelta(hours=i),
+                closed_at_utc=base_ts + timedelta(hours=i, minutes=30),
+            )
+            await trade_repo.create_trade(tr)
+
+        summary = await trade_repo.get_recent_closed_trades_summary(limit=5)
+        assert len(summary["recent_trades"]) == 5
+        assert summary["total_closed"] == 6
+        assert summary["wins"] == 4
+        assert summary["consecutive_losses"] == 2
+        assert summary["win_rate_pct"] == pytest.approx(66.67, rel=1e-2)
+        newest_tr = summary["recent_trades"][0]
+        assert newest_tr["symbol_or_market_id"] == "TOK5"
+        assert newest_tr["trade_direction"] == "LONG"
+        assert newest_tr["rvol_ratio"] == pytest.approx(3.4)
+        assert newest_tr["oi_delta_1h_pct"] == pytest.approx(0.06)
+
+        ds_settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            DEEPSEEK_API_KEY="sk-ds-secret-12345",
+            DEEPSEEK_BASE_URL="https://api.deepseek.com",
+            DEEPSEEK_MODEL="deepseek-flash",
+            DEEPSEEK_MAX_SEARCH_CALLS=2,
+            GEMINI_API_KEY="gem-free-tier-key",
+        )
+        default_ds_router = DeepSeekRouter(settings=ds_settings)
+        try:
+            assert default_ds_router._client.timeout.read == pytest.approx(120.0)
+            assert default_ds_router._client.timeout.connect == pytest.approx(10.0)
+        finally:
+            await default_ds_router.close()
+
+        chat_requests: List[Dict[str, Any]] = []
+        search_tool_hits = 0
+        fetch_tool_hits = 0
+        gemini_hits = 0
+        ds_turn_counter = 0
+
+        def ds_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal search_tool_hits, fetch_tool_hits, gemini_hits, ds_turn_counter
+            url = str(request.url)
+            body = json.loads(request.content.decode("utf-8"))
+
+            if url.endswith("/v1/tools/search"):
+                search_tool_hits += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [
+                            {
+                                "title": "No exploit reports for SOL",
+                                "url": "https://example.com/sol-audit",
+                                "date": "2026-12-01T15:00:00Z",
+                                "summary": "Network healthy, no CEX whale dumps.",
+                            }
+                        ]
+                    },
+                )
+            if url.endswith("/v1/tools/fetch"):
+                fetch_tool_hits += 1
+                return httpx.Response(
+                    200,
+                    json={"title": "SOL Audit", "content": "Clean on-chain flow; no unlock."},
+                )
+            if url.endswith("/v1beta/decisions"):
+                gemini_hits += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "is_fresh_and_verifiable": {"type": "noul", "noul": 0.90, "confidence": 0.90},
+                            "is_bull_trap_or_manipulation": {"type": "noul", "noul": 0.06, "confidence": 0.94},
+                            "win_probability": {"type": "noul", "noul": 0.71, "confidence": 0.71},
+                            "thesis_quality_rubric": {
+                                "type": "score",
+                                "score": 3.3,
+                                "probabilities": {"0": 0.0, "1": 0.0, "2": 0.05, "3": 0.55, "4": 0.40},
+                            },
+                        }
+                    },
+                )
+
+            if url.endswith("/v1/chat/completions"):
+                assert request.headers.get("Authorization") == "Bearer sk-ds-secret-12345"
+                assert body["model"] == "deepseek-flash"
+                chat_requests.append(body)
+                user_content = body["messages"][1]["content"]
+
+                # Step 2B DeepSeek Prosecutor fallback request (no tools, has gate1_metrics_price_masked)
+                if "gate1_metrics_price_masked" in user_content:
+                    assert "tools" not in body
+                    return httpx.Response(
+                        200,
+                        json={
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "reasoning_content": "Clean order-flow breakout with zero hazard flags.",
+                                        "content": json.dumps(
+                                            {
+                                                "anomaly_id": "anom-ds-fallback",
+                                                "primary_catalyst_summary": "Pure order-flow breakout; clean minefield audit",
+                                                "source_timestamps_verified": True,
+                                                "bull_thesis_score": 85,
+                                                "red_team_flaws_detected": [],
+                                                "red_team_veto": False,
+                                                "red_team_penalty": 4,
+                                                "estimated_win_probability": 0.69,
+                                                "final_confidence_score": 81,
+                                            }
+                                        ),
+                                    }
+                                }
+                            ]
+                        },
+                    )
+
+                # Verify episodic memory block was injected and strictly <= 900 chars
+                assert "<recent_closed_trades_memory>" in user_content
+                mem_start = user_content.index("<recent_closed_trades_memory>")
+                mem_end = user_content.index("</recent_closed_trades_memory>") + len(
+                    "</recent_closed_trades_memory>"
+                )
+                assert (mem_end - mem_start) <= 900
+
+                if "Symbol: HAZARDCOIN " in user_content:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "reasoning_content": "Found active protocol exploit alert!",
+                                        "content": json.dumps(
+                                            {
+                                                "catalyst_found": True,
+                                                "primary_catalyst_summary": "Bridge exploit confirmed 15m ago",
+                                                "bull_arguments": [],
+                                                "bear_flaws_detected": ["Active $40M bridge exploit"],
+                                                "audit_reasoning_trace": "Exploit confirmed.",
+                                                "earliest_post_timestamp_utc": "2026-12-01T15:10:00Z",
+                                                "age_in_minutes": 15,
+                                                "verifiable_source_urls": ["https://x.com/peckshield/1"],
+                                                "is_recycled_or_old_news": False,
+                                                "is_hazard_or_trap": True,
+                                            }
+                                        ),
+                                    }
+                                }
+                            ]
+                        },
+                    )
+
+                # First evaluation (SOL): model tries 3 tool calls across turns -> cap strictly limits to 2!
+                if "Symbol: SOL " in user_content and len(body["messages"]) == 2:
+                    ds_turn_counter += 1
+                    assert "tools" in body
+                    return httpx.Response(
+                        200,
+                        json={
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "reasoning_content": "Running minefield search and fetch.",
+                                        "content": "",
+                                        "tool_calls": [
+                                            {
+                                                "id": "tc_1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "web_search",
+                                                    "arguments": json.dumps({"query": "SOL exploit unlock whale dump"}),
+                                                },
+                                            },
+                                            {
+                                                "id": "tc_2",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "web_fetch",
+                                                    "arguments": json.dumps({"url": "https://example.com/sol-audit"}),
+                                                },
+                                            },
+                                            {
+                                                "id": "tc_3_over_budget",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "web_search",
+                                                    "arguments": json.dumps({"query": "extra query must be blocked"}),
+                                                },
+                                            },
+                                        ],
+                                    }
+                                }
+                            ]
+                        },
+                    )
+
+                # Final turn after tools exhausted -> tools MUST be omitted & response_format=json_object
+                if "Symbol: SOL " in user_content and len(body["messages"]) > 2:
+                    assert "tools" not in body
+                    assert body.get("response_format") == {"type": "json_object"}
+                    # Third tool call message must contain budget-exhausted error
+                    assert "budget exhausted" in body["messages"][-1]["content"].lower()
+                    long_think = "R" * 3000
+                    return httpx.Response(
+                        200,
+                        json={
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "reasoning_content": "Verified clean order flow.",
+                                        "content": f"<think>{long_think}</think>\n"
+                                        + json.dumps(
+                                            {
+                                                "catalyst_found": False,
+                                                "primary_catalyst_summary": "Clean Hyperliquid order-flow breakout; no exploits, delistings, unlocks, or CEX whale dumps.",
+                                                "bull_arguments": ["Fresh OI +8.5% with balanced funding"],
+                                                "bear_flaws_detected": [],
+                                                "audit_reasoning_trace": "Minefield audit clear.",
+                                                "earliest_post_timestamp_utc": "",
+                                                "age_in_minutes": 0,
+                                                "verifiable_source_urls": [],
+                                                "is_recycled_or_old_news": False,
+                                                "is_hazard_or_trap": False,
+                                            }
+                                        ),
+                                    }
+                                }
+                            ]
+                        },
+                    )
+
+                # DeepSeek Step 2A for fallback test (ETH)
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "reasoning_content": "ETH order-flow clean.",
+                                    "content": json.dumps(
+                                        {
+                                            "catalyst_found": False,
+                                            "primary_catalyst_summary": "Pure ETH order-flow breakout; clean minefield audit",
+                                            "bull_arguments": ["Balanced funding"],
+                                            "bear_flaws_detected": [],
+                                            "audit_reasoning_trace": "Clean.",
+                                            "earliest_post_timestamp_utc": "",
+                                            "age_in_minutes": 0,
+                                            "verifiable_source_urls": [],
+                                            "is_recycled_or_old_news": False,
+                                            "is_hazard_or_trap": False,
+                                        }
+                                    ),
+                                }
+                            }
+                        ]
+                    },
+                )
+
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(ds_handler)) as mock_http:
+            router = DeepSeekRouter(settings=ds_settings, http_client=mock_http)
+            verifier = Gate2AIVerifier(
+                llm_router=router,
+                anomaly_repo=anom_repo,
+                verification_repo=verif_repo,
+                trade_repo=trade_repo,
+            )
+
+            # 1. Track A (HYPERLIQUID) catalyst-free breakout: tool calls capped at 2, CoT capped <=2500, PASSES!
+            sol_anom = _sample_anomaly(anomaly_id="anom-ds-sol").model_copy(
+                update={"symbol_or_market_id": "SOL"}
+            )
+            res_sol, passed_sol = await verifier.verify_anomaly(sol_anom)
+            assert passed_sol is True
+            assert res_sol.red_team_veto is False
+            assert res_sol.final_confidence_score >= 78
+            assert search_tool_hits == 1
+            assert fetch_tool_hits == 1
+            assert router.last_tool_calls_used == 2
+            assert gemini_hits == 1
+
+            # Verify persisted audit_reasoning_trace merged reasoning_content + <think> and capped <= 2500 chars
+            async with client.session() as conn:
+                cur = await conn.execute(
+                    "SELECT raw_json_response FROM ai_verifications WHERE anomaly_id = ?",
+                    ("anom-ds-sol",),
+                )
+                row = await cur.fetchone()
+                await cur.close()
+                assert row is not None
+                env_obj = json.loads(row["raw_json_response"])
+                trace = env_obj["step2a_catalyst"]["audit_reasoning_trace"]
+                assert "Minefield audit clear." in trace
+                assert "Verified clean order flow." in trace
+                assert len(trace) <= 2500
+
+            # 2. Track A (HYPERLIQUID) active hazard short-circuits BEFORE Step 2B (0 Gemini calls!)
+            haz_anom = _sample_anomaly(anomaly_id="anom-ds-haz").model_copy(
+                update={"symbol_or_market_id": "HAZARDCOIN"}
+            )
+            res_haz, passed_haz = await verifier.verify_anomaly(haz_anom)
+            assert passed_haz is False
+            assert res_haz.red_team_veto is True
+            assert res_haz.final_confidence_score == 0
+            assert gemini_hits == 1  # Still 1 — Step 2B was NOT called!
+            # Stateless check: fresh 2-message array started for HAZARDCOIN (no SOL history leaked)
+            assert len(chat_requests[-1]["messages"]) == 2
+            assert "SOL" not in chat_requests[-1]["messages"][1]["content"]
+
+            # 3. Step 2B DeepSeek fallback when GEMINI_API_KEY=""
+            ds_only_settings = Settings(
+                _env_file=None,  # type: ignore[call-arg]
+                DEEPSEEK_API_KEY="sk-ds-secret-12345",
+                GEMINI_API_KEY="",
+            )
+            router_fb = DeepSeekRouter(settings=ds_only_settings, http_client=mock_http)
+            verifier_fb = Gate2AIVerifier(
+                llm_router=router_fb,
+                anomaly_repo=anom_repo,
+                verification_repo=verif_repo,
+                trade_repo=trade_repo,
+            )
+            eth_anom = _sample_anomaly(anomaly_id="anom-ds-fallback").model_copy(
+                update={"symbol_or_market_id": "ETH"}
+            )
+            res_eth, passed_eth = await verifier_fb.verify_anomaly(eth_anom)
+            assert passed_eth is True
+            assert res_eth.final_confidence_score == 81
+            assert gemini_hits == 1
     finally:
         await client.close()

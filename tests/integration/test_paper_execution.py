@@ -995,15 +995,18 @@ def test_clean_architecture_and_zero_emojis_policy() -> None:
 @pytest.mark.asyncio
 async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
-    Verifies Upgrade 5:
-    - Default `MAX_GATE2_CALLS_PER_SCAN=1`, `MAX_HOURLY_AI_CALLS=2`, `DAILY_AI_BREAKOUT_RESERVE=2`.
-    - Routine signals (Polymarket or routine HL) are blocked once rolling 1h calls >= 2,
-      while extreme HL breakouts (`rvol >= 3.5` and `|oi_delta_1h| >= 0.06`) bypass hourly pacing.
-    - The final `2` daily slots (`10 -> 12`) are reserved exclusively for extreme HL breakouts;
-      routine signals are blocked at `10/12`, extreme HL breakouts pass at `10/12` and `11/12`,
-      and ALL signals (including extreme HL breakouts) are blocked at `12/12`.
+    Verifies Adaptive Quota, Pacing & Cooldown Bypass + DeepSeek Startup Logging:
+    - Defaults: `MAX_DAILY_AI_CALLS=30`, `DAILY_AI_BREAKOUT_RESERVE=6`, `MAX_HOURLY_AI_CALLS=3`,
+      `MAX_GATE2_CALLS_PER_SCAN=2`, `ANOMALY_COOLDOWN_MINUTES=90`.
+    - Routine signals (Polymarket or routine HL) are blocked by 90m per-symbol cooldown,
+      blocked once rolling 1h calls >= 3, and blocked at 24/30 (last 6 slots reserved).
+    - Extreme HL breakouts (`RVOL >= 3.2` and `|OI_1h| >= 5%`) bypass 90m per-symbol cooldown,
+      hourly pacing, and claim the 6 reserved daily slots (24 -> 30), while still obeying
+      the absolute `30` daily hard ceiling.
+    - Startup logs `search_model=deepseek-flash` when `DEEPSEEK_API_KEY` is configured.
     """
     db_path = tmp_path / "pacing_reserve.db"
     settings = Settings(
@@ -1011,26 +1014,39 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
         EXECUTION_MODE=ExecutionMode.PAPER,
         PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
         SQLITE_DB_PATH=str(db_path),
-        XAI_API_KEY="MOCK",
+        DEEPSEEK_API_KEY="sk-ds-startup-test",
+        XAI_API_KEY="",
         GEMINI_API_KEY="",
     )
-    assert settings.max_gate2_calls_per_scan == 1
-    assert settings.max_hourly_ai_calls == 2
-    assert settings.max_daily_ai_calls == 12
-    assert settings.daily_ai_breakout_reserve == 2
+    assert settings.max_daily_ai_calls == 30
+    assert settings.daily_ai_breakout_reserve == 6
+    assert settings.max_hourly_ai_calls == 3
+    assert settings.max_gate2_calls_per_scan == 2
+    assert settings.anomaly_cooldown_minutes == 90
 
     orch = BoltEngineOrchestrator(settings=settings)
-    await orch.initialize()
-    try:
-        base_now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    with caplog.at_level("INFO"):
+        await orch.initialize()
+    assert any(
+        "search_model=deepseek-flash" in rec.getMessage()
+        for rec in caplog.records
+    )
 
-        async def _record_paid_call(idx: int, ts: datetime) -> None:
+    try:
+        base_now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+
+        async def _record_paid_call(
+            idx: int,
+            ts: datetime,
+            symbol: str | None = None,
+        ) -> None:
+            sym = symbol or f"HIST{idx}"
             paid_anom = MarketAnomalyDTO(
                 anomaly_id=f"paid-hist-{idx}",
                 timestamp_utc=ts,
                 venue=VenueType.HYPERLIQUID,
-                symbol_or_market_id=f"HIST{idx}",
-                asset_name_or_question=f"HIST{idx} Perps",
+                symbol_or_market_id=sym,
+                asset_name_or_question=f"{sym} Perps",
                 sz_decimals=2,
                 tick_size=Decimal("0.01"),
                 sz_decimals_or_tick=Decimal("0.01"),
@@ -1046,7 +1062,7 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
             )
             await orch.anomaly_repo.save_anomaly(paid_anom, passed_gate2=False)
             verif = orch.gate2.build_fallback_quant_only_verification(paid_anom).model_copy(
-                update={"primary_catalyst_summary": "Paid Gemini/Grok call"}
+                update={"primary_catalyst_summary": "Paid DeepSeek/Gemini call"}
             )
             await orch.verification_repo.save_verification(
                 verification=verif,
@@ -1065,14 +1081,17 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
             tick_size=Decimal("0.0001"),
             sz_decimals_or_tick=Decimal("0.0001"),
             current_price=Decimal("3200.0"),
-            rvol_ratio=2.8,
-            oi_delta_1h_pct=0.04,
+            rvol_ratio=2.4,
+            oi_delta_1h_pct=0.03,
             funding_rate_hourly=0.00001,
             vwap_distance_pct=0.02,
             btc_1h_return_pct=0.01,
             atr_14=Decimal("40.0"),
             bid_ask_spread=Decimal("0.10"),
             proposed_direction=SignalDirection.LONG,
+        )
+        routine_hl_2 = routine_hl.model_copy(
+            update={"anomaly_id": "cand-routine-hl-2", "symbol_or_market_id": "ARB"}
         )
         routine_pm = MarketAnomalyDTO(
             anomaly_id="cand-routine-pm",
@@ -1096,38 +1115,58 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
             update={
                 "anomaly_id": "cand-extreme-hl",
                 "symbol_or_market_id": "SOL",
-                "rvol_ratio": 3.5,
-                "oi_delta_1h_pct": -0.06,
+                "rvol_ratio": 3.2,
+                "oi_delta_1h_pct": -0.05,  # RVOL >= 3.2 and |OI_1h| >= 5% -> qualifies!
                 "proposed_direction": SignalDirection.SHORT,
             }
         )
 
-        # 1. Default per-scan cap is 1
+        # 1. Default per-scan cap is 2
         first_pick = await orch.portfolio.filter_anomalies_pre_gate2(
-            anomalies=[routine_hl, routine_pm],
+            anomalies=[routine_hl, routine_hl_2, routine_pm],
             risk_engine=orch.gate3,
             now_utc=base_now,
         )
-        assert len(first_pick) == 1
+        assert len(first_pick) == 2
 
-        # 2. Record 2 paid calls within the last 1 hour -> hourly pacing blocks routine signals,
-        #    while extreme HL breakout bypasses hourly pacing
-        await _record_paid_call(0, base_now - timedelta(minutes=20))
-        await _record_paid_call(1, base_now - timedelta(minutes=10))
+        # 2. 90m cooldown blocks routine SOL re-evaluation, but extreme HL breakout bypasses cooldown!
+        await _record_paid_call(0, base_now - timedelta(minutes=30), symbol="SOL")
+        sol_routine_cd = routine_hl.model_copy(
+            update={"anomaly_id": "sol-routine-cd", "symbol_or_market_id": "SOL"}
+        )
+        assert (
+            await orch.portfolio.filter_anomalies_pre_gate2(
+                anomalies=[sol_routine_cd],
+                risk_engine=orch.gate3,
+                now_utc=base_now,
+            )
+            == []
+        )
+        bypass_cd = await orch.portfolio.filter_anomalies_pre_gate2(
+            anomalies=[extreme_hl],
+            risk_engine=orch.gate3,
+            now_utc=base_now,
+        )
+        assert [a.symbol_or_market_id for a in bypass_cd] == ["SOL"]
+
+        # 3. Record 2 more paid calls in the last 1h (total 3/3 hourly cap) -> routine blocked, breakout passes
+        await _record_paid_call(1, base_now - timedelta(minutes=20))
+        await _record_paid_call(2, base_now - timedelta(minutes=10))
         assert (
             await orch.verification_repo.count_rolling_1h_ai_calls(
                 (base_now - timedelta(hours=1)).isoformat()
             )
-            == 2
+            == 3
         )
 
-        blocked_hourly = await orch.portfolio.filter_anomalies_pre_gate2(
-            anomalies=[routine_hl, routine_pm],
-            risk_engine=orch.gate3,
-            now_utc=base_now,
+        assert (
+            await orch.portfolio.filter_anomalies_pre_gate2(
+                anomalies=[routine_hl, routine_pm],
+                risk_engine=orch.gate3,
+                now_utc=base_now,
+            )
+            == []
         )
-        assert blocked_hourly == []
-
         passed_breakout_hourly = await orch.portfolio.filter_anomalies_pre_gate2(
             anomalies=[routine_pm, extreme_hl],
             risk_engine=orch.gate3,
@@ -1135,8 +1174,8 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
         )
         assert [a.symbol_or_market_id for a in passed_breakout_hourly] == ["SOL"]
 
-        # 3. Record 8 older paid calls (3h-10h ago) -> total 10/12 in 24h, 0 in last 1h at base_now + 2h
-        for i in range(2, 10):
+        # 4. Record 21 older paid calls (3h-10h ago) -> total 24/30 in 24h, 0 in last 1h at base_now + 2h
+        for i in range(3, 24):
             await _record_paid_call(i, base_now - timedelta(hours=3, minutes=i))
         later_now = base_now + timedelta(hours=2)
         assert (
@@ -1149,33 +1188,37 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
             await orch.verification_repo.count_rolling_24h_ai_calls(
                 (later_now - timedelta(hours=24)).isoformat()
             )
-            == 10
+            == 24
         )
 
-        # At 10/12 (last 2 slots reserved), routine signals are BLOCKED even with 0 calls in last 1h
-        blocked_reserve = await orch.portfolio.filter_anomalies_pre_gate2(
-            anomalies=[routine_hl, routine_pm],
-            risk_engine=orch.gate3,
-            now_utc=later_now,
+        # At 24/30 (last 6 slots reserved), routine signals are BLOCKED even with 0 calls in last 1h
+        assert (
+            await orch.portfolio.filter_anomalies_pre_gate2(
+                anomalies=[routine_hl, routine_pm],
+                risk_engine=orch.gate3,
+                now_utc=later_now,
+            )
+            == []
         )
-        assert blocked_reserve == []
 
-        # Extreme HL breakout claims reserved slot #11
-        passed_slot11 = await orch.portfolio.filter_anomalies_pre_gate2(
+        # Extreme HL breakout claims reserved slot #25
+        passed_slot25 = await orch.portfolio.filter_anomalies_pre_gate2(
             anomalies=[routine_hl, extreme_hl],
             risk_engine=orch.gate3,
             now_utc=later_now,
         )
-        assert [a.symbol_or_market_id for a in passed_slot11] == ["SOL"]
+        assert [a.symbol_or_market_id for a in passed_slot25] == ["SOL"]
 
-        # 4. Fill remaining 2 reserved slots -> at 12/12, EVEN extreme HL breakout is BLOCKED
-        await _record_paid_call(10, later_now - timedelta(minutes=5))
-        await _record_paid_call(11, later_now - timedelta(minutes=2))
-        blocked_hard_ceiling = await orch.portfolio.filter_anomalies_pre_gate2(
-            anomalies=[extreme_hl],
-            risk_engine=orch.gate3,
-            now_utc=later_now,
+        # 5. Fill remaining 6 reserved slots -> at 30/30, EVEN extreme HL breakout is BLOCKED
+        for i in range(24, 30):
+            await _record_paid_call(i, later_now - timedelta(minutes=35 - i))
+        assert (
+            await orch.portfolio.filter_anomalies_pre_gate2(
+                anomalies=[extreme_hl],
+                risk_engine=orch.gate3,
+                now_utc=later_now,
+            )
+            == []
         )
-        assert blocked_hard_ceiling == []
     finally:
         await orch.shutdown()

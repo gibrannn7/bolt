@@ -1,6 +1,6 @@
 # BOLT: Quantitative Microstructure & Adversarial AI Trading Engine
 
-# Architectural & Execution Blueprint (v1.1.3)
+# Architectural & Execution Blueprint (v1.1.4)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
@@ -27,26 +27,29 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
                                   v
 +-------------------------------------------------------------------+
 | GATE 1: DETERMINISTIC QUANT & MICROSTRUCTURE FILTER (Pure Python) |
-| - Hyperliquid: RVOL >= 2.2x, OI_1h >= +3% 4-Quad + 15m Liq Guard, |
+| - Track A HL: RVOL >= 1.8x, OI_1h >= +2% 4-Quad + 15m Liq Guard,  |
 |   CLV >= 0.60, Basis +/-0.45%, 2.2-Sigma VWAP (+ Early-UTC Floor) |
-| - Polymarket: 6h-72h, Spread <= $0.03, 1h Shift >= 3c / Vol >=$5k |
+| - Track B PM: Non-sports, 6h-72h, Vol >= $50k, Spread <= $0.03,   |
+|   Warmup Guard, (|1h| >= 2.5c & $5k) OR (|1h| >= 5c & $2k)        |
 +-------------------------------------------------------------------+
                                   | (Only top 2% anomalies pass)
                                   v
 +-------------------------------------------------------------------+
-| 4-LAYER PRE-GATE-2 COST & MARGIN SHIELD (Pure Python, $0 Cost)    |
-| 1. Margin & Circuit Breaker Guard (Avail >= $10, Open < 3)        |
-| 2. Per-Symbol Cooldown (180m deduplication window in SQLite)      |
+| 4-LAYER PRE-GATE-2 COST, PACING & MARGIN SHIELD (Pure Python, $0) |
+| 1. Margin, Open-Symbol & Circuit Breaker Guard (Avail>=$10, < 3)  |
+| 2. 90m Per-Symbol Cooldown (bypassed: HL RVOL >= 3.2 & |OI| >= 5%)|
 | 3. Top-K Ranking per Scan (Normalized HL & PM Priority Score, K=2)|
-| 4. Hard Daily AI Budget Cap (Max 12 paid AI calls / rolling 24h)  |
+| 4. Adaptive Quota: Max 3/hr, Max 30/24h (6 breakout reserve slots)|
 +-------------------------------------------------------------------+
                                   |
                                   v
 +-------------------------------------------------------------------+
-| GATE 2: ADVERSARIAL AI CATALYST & RED-TEAM ENGINE (LLM Router)    |
-| - Step 2A (Grok API w/ Live X Search): Extract <2h social/news    |
-| - Step 2B (Gemini Decision-1 / Grok): Calibrated Risk & Prob Judge|
-| - Output: Validated Pydantic SignalDTO (Confidence Score 0-100)   |
+| GATE 2: DUAL-TRACK ADVERSARIAL AI + EPISODIC MEMORY (LLM Router)  |
+| - Episodic Memory: <= 900 chars of last 5 closed trades injected  |
+| - Step 2A (DeepSeek-V4.1-Flash `deepseek-flash`, <= 2 tools):     |
+|   Track A HL Minefield/Hazard Audit; Track B PM <= 180m Catalyst  |
+| - Step 2B (Gemini Decision-1 Free Tier $0 / deepseek-flash FB):   |
+|   Calibrated probability judge (35x penalty, veto >= 0.45)        |
 +-------------------------------------------------------------------+
                                   | (Passes if Score >= 78 & EV > 0)
                                   v
@@ -78,9 +81,9 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
 - **Venue SDKs & APIs:**
   - Hyperliquid: hyperliquid-python-sdk, eth-account (for L1 wallet signing)
   - Polymarket: py-clob-client, REST calls to https://gamma-api.polymarket.com
-- **AI / LLM Routing Layer (Hybrid xAI Grok-4.7 + Google Gemini Decision 1 via `httpx.AsyncClient`):**
-  - Step 2A (Live Search & Dual-Sided Evidence Extractor): xAI Responses API (`POST https://api.x.ai/v1/responses`) using `grok-4.7` (`reasoning={"effort": "low"}` or configurable via `.env`, with `x_search` and `web_search` enabled) to extract verifiable catalysts, bull arguments, bear flaws/risks, and an audit reasoning trace.
-  - Step 2B (Calibrated Probability & Risk Judge): Google Decisions API (`POST https://generativelanguage.googleapis.com/v1beta/decisions`) using `gemini-decision-1` (0 output tokens, single prefill pass) to compute calibrated probabilities (`is_fresh_and_verifiable`, `is_bull_trap_or_manipulation`, `win_probability`, and `thesis_quality_rubric`), with automatic fallback to `grok-4.7` (`effort="high"`) if `GEMINI_API_KEY` is not set.
+- **AI / LLM Routing Layer (Dual-Track DeepSeek-V4.1-Flash + Google Gemini Decision-1 via `httpx.AsyncClient`):**
+  - Step 2A (Primary — Live Search/Fetch & Dual-Track Audit): DeepSeek OpenAI-compatible Chat Completions API (`POST https://api.deepseek.com/v1/chat/completions`) using DeepSeek-V4.1-Flash (API model ID `deepseek-flash` per `/v1/models`) with stateless 2-message prompts per anomaly, `120.0s` read timeout (no retries on timeout/4xx), built-in `web_search` (`/v1/tools/search`) and `web_fetch` (`/v1/tools/fetch`) tool execution strictly capped at `DEEPSEEK_MAX_SEARCH_CALLS=2`, and `reasoning_content` + `<think>...</think>` capture merged into `audit_reasoning_trace` (capped at `2500` chars). Injects a compact `<recent_closed_trades_memory>` block (`<= 900` chars) built from the last 5 closed trades in SQLite. Transparently falls back to legacy xAI Responses API (`grok-4.7`) only if `DEEPSEEK_API_KEY` is unset while `XAI_API_KEY` is configured.
+  - Step 2B (Primary — Calibrated Probability & Risk Judge): Google AI Studio Free Tier Decisions API (`POST https://generativelanguage.googleapis.com/v1beta/decisions`) using `gemini-decision-1` (`$0` cost, zero output tokens, single prefill pass) computing calibrated probabilities (`is_fresh_and_verifiable`, `is_bull_trap_or_manipulation`, `win_probability`, and `thesis_quality_rubric`), with automatic fallback to `deepseek-flash` (or legacy `grok-4.7` `XAI_JUDGE_EFFORT=medium`) Red-Team Prosecutor if `GEMINI_API_KEY` is unset.
 - **Database:** sqlite3 / aiosqlite configured with PRAGMA journal_mode=WAL; for concurrent read/write without locking
 - **Command & Control:** aiogram (v3) or direct async Telegram Bot HTTP API
 
@@ -100,11 +103,11 @@ bolt/
 ├── data/
 │   └── .gitkeep                     # SQLite WAL database & runtime heartbeat (data/bolt.db)
 ├── docs/
-│   ├── blueprint.md                 # Master architectural & math specification
+│   ├── blueprint.md                 # Master architectural & math specification (v1.1.4)
 │   ├── gemini_decision_api.md       # Google gemini-decision-1 REST Decisions API spec
 │   ├── hyperliquid_api.md           # Hyperliquid Info/Exchange REST & SDK spec
 │   ├── polymarket_api.md            # Polymarket Gamma & CLOB batch API spec
-│   └── xai_grok_api.md              # xAI grok-4.7 Responses API & JSON schema spec
+│   └── xai_grok_api.md              # Legacy xAI grok-4.7 Responses API & JSON schema spec
 ├── logs/
 │   └── .gitkeep                     # Persistent rotating runtime logs (logs/bolt.log, 5MB x 5)
 ├── reports/
@@ -258,7 +261,7 @@ class ApprovedOrderDTO(BaseModel):
 
 ## 6. MATHEMATICAL SPECIFICATIONS (GATE 1 & GATE 3)
 
-### 6.1 Gate 1: Hyperliquid Crypto Anomaly Filter (v1.1.3 Closed-Candle & Zero-Extra-API Microstructure Guards)
+### 6.1 Gate 1: Hyperliquid Crypto Anomaly Filter (v1.1.4 Track A Order-Flow Calibration)
 
 Scan interval: Every 5 minutes on 15-minute candles (`candleSnapshot`, filtering out any unclosed forming bar into `closed_candles` for RVOL, ATR-14, Daily UTC VWAP + StdDev, and 1-hour asset return) and live ticker state (`metaAndAssetCtxs`: `markPx`, `oraclePx`, `funding`, `openInterest`). Zero additional venue API calls are required.
 
@@ -266,11 +269,11 @@ An asset passes Gate 1 for a `LONG` candidate if and only if ALL conditions hold
 
 - **Liquidity Floor & Candle Maturity:** 24-hour USD Volume >= $2,000,000 and >= 21 closed 15m candles.
 - **Relative Volume Spike (RVOL):**
-  $$\text{RVOL} = \frac{\text{Volume}_{current\_15m}}{\text{SMA}(\text{Volume}_{15m}, 20)} \ge 2.2 \quad (\text{configurable via } \texttt{HL\_MIN\_RVOL})$$
+  $$\text{RVOL} = \frac{\text{Volume}_{current\_15m}}{\text{SMA}(\text{Volume}_{15m}, 20)} \ge 1.8 \quad (\text{configurable via } \texttt{HL\_MIN\_RVOL})$$
 - **OI 4-Quadrant Alignment & 15m Liquidation Exhaustion Guard:**
   - `hl_oi_snapshots` stores `open_interest`, `mark_px`, and `funding_rate` so `OISnapshotRepository` returns `oi_delta_1h_pct`, `oi_delta_15m_pct`, and `funding_rate_1h_delta` in one query.
   - **1h Fresh Capital Alignment:**
-    $$\Delta \text{OI}_{1h} = \frac{\text{OI}_{now} - \text{OI}_{1h\_ago}}{\text{OI}_{1h\_ago}} \ge 0.03 \quad (+3\%, \text{ configurable via } \texttt{HL\_MIN\_OI\_DELTA\_1H}) \quad \text{AND} \quad \text{Price}_{1h\_return} > 0$$
+    $$\Delta \text{OI}_{1h} = \frac{\text{OI}_{now} - \text{OI}_{1h\_ago}}{\text{OI}_{1h\_ago}} \ge 0.02 \quad (+2\%, \text{ configurable via } \texttt{HL\_MIN\_OI\_DELTA\_1H}) \quad \text{AND} \quad \text{Price}_{1h\_return} > 0$$
     (Confirms aggressive fresh longs inside the VWAP band before overextension, rather than short-covering squeezes.)
   - **15m Liquidation Exhaustion Guard:** If $\Delta \text{OI}_{15m} \le -0.03$ ($-3.0\%$ OI wipeout over the last 15 minutes), reject entry immediately because the move has already exhausted via forced liquidations.
 - **Directional Close Location Value (CLV) Anti-Wick-Rejection Filter:**
@@ -285,45 +288,55 @@ An asset passes Gate 1 for a `LONG` candidate if and only if ALL conditions hold
   - Require $0 < (\text{price} - \text{VWAP}) \le 2.2 \times \text{effective\_vwap\_std}$ AND distance from Daily VWAP $\le +10.0\%$ (with a hard safety ceiling of $+10.0\%$ if `effective_vwap_std` is still near zero).
   - Hourly Funding Rate must be $\le 0.005\%$ (`0.00005`, preventing entry into overcrowded retail long traps).
 - **SHORT Candidate Filter (Symmetric Breakdown):**
-  - 24h Volume >= $2,000,000, $\text{RVOL} \ge 2.2$, $\Delta \text{OI}_{1h} \ge +3.0\%$ AND $\text{Price}_{1h\_return} < 0$ (rejects long-liquidation traps and upward squeezes), plus $\Delta \text{OI}_{15m} > -3.0\%$.
-  - Trigger 15m candle (`high > low`) satisfies `open > close` AND $\text{CLV}_{short} = \frac{\text{high} - \text{close}}{\text{high} - \text{low}} \ge 0.60$.
+  - 24h Volume >= $2,000,000, $\text{RVOL} \ge 1.8$, $\Delta \text{OI}_{1h} \ge +2.0\%$ AND $\text{Price}_{1h\_return} < 0$ (rejects long-liquidation traps and upward squeezes), plus $\Delta \text{OI}_{15m} > -3.0\%$.
+  - Trigger 15m candle (`high > low`) satisfies `open > close` AND $\text{CLV}_{short} = \frac{\text{high} - \text{close}}{\text{high} - \text{low}} \ge 0.60$ (equivalent to raw CLV $\le 0.40$).
   - `spot_perp_basis_pct >= -0.45` (prevents entering into extreme perp discount / short-squeeze risk).
   - Dynamic VWAP band: $0 < (\text{VWAP} - \text{price}) \le 2.2 \times \text{effective\_vwap\_std}$ (hard safety ceiling $-10.0\%$) and Hourly Funding Rate $\ge -0.005\%$ (`-0.00005`).
 - **BTC Macro Regime Filter (Anti-Knife-Catch Guard):**
   - If BTC 1-hour return is $\le -2.0\%$, block all altcoin `LONG` signals unless the candidate asset's 1-hour return is $> +1.5\%$ (proven relative strength decoupling).
 
-### 6.2 Gate 1: Polymarket Short-Horizon Filter (v1.1.2 Cumulative 1h Volume & Cold-Start Guard)
+### 6.2 Gate 1: Polymarket Short-Horizon Filter (v1.1.4 Track B Non-Sports Liquid Event Filter)
 
 Scan interval: Every 10 minutes on active Gamma markets. Current YES midpoints, 24h rolling volumes, and cumulative total volumes (`volumeNum`) are stored in local SQLite `pm_market_snapshots` with automatic 24h retention pruning; `PolymarketSnapshotRepository` returns `yes_midpoint_1h_ago`, `volume_24h_1h_ago`, and `volume_total_1h_ago`.
 
 A market passes Gate 1 if and only if:
 
+- **Non-Sports Filter:** Exclude sports/esports/match-outcome markets (NBA, NFL, MLB, NHL, soccer, UFC, tennis, esports, spread/total/moneyline fixtures) so Gate 2 focuses exclusively on macro, crypto, political, and corporate events.
 - **Time Horizon:** $6 \le \text{Hours to Resolution} \le 72$.
-- **Orderbook Quality:** Total Market Volume >= $25,000 AND Best Bid-Ask Spread <= $0.03.
+- **Orderbook Quality:** Total Market Volume >= $50,000 AND Best Bid-Ask Spread <= $0.03.
 - **Price Zone:** Current Implied Probability ($P_{market}$) is between $0.15 and $0.85 (avoids low-payoff tail events).
-- **Cold-Start Quota Guard & Fresh 1h Activity Detector (Zero Extra API Calls):**
-  - **Initial 60m Warmup (no 1h snapshot yet):** Require $\frac{\text{volume\_24h}}{\text{liquidity}} \ge 1.5$ so cold-start startup never burns daily AI quota on stagnant markets.
-  - **Post-Warmup (1h snapshot exists):** Require genuine fresh 1-hour activity using monotonic cumulative volume (`volume_total` / `volumeNum`, falling back to `volume_24h` delta only for legacy snapshots without `volume_total`) so 24-hour rolling-window roll-offs never suppress genuine bursts:
-    $$|\text{yes\_midpoint} - \text{yes\_midpoint}_{1h\_ago}| \ge 0.030 \quad \text{OR} \quad (\text{volume\_total} - \text{volume\_total}_{1h\_ago}) \ge 5000.0$$
+- **Cold-Start Warmup Guard & Fresh 1h Price+Volume Confirmation (Zero Extra API Calls):**
+  - **Initial 60m Warmup (no 1h snapshot yet):** Skip emitting candidates during the first 60 minutes after cold start until a real 1-hour baseline snapshot exists (zero wasted AI calls on stagnant boot markets).
+  - **Post-Warmup (1h snapshot exists):** Require genuine fresh 1-hour odds movement backed by monotonic cumulative volume (`volume_total` / `volumeNum`, falling back to `volume_24h` delta only for legacy snapshots without `volume_total`):
+    $$(|\Delta P_{1h}| \ge 0.025 \;\land\; \Delta V_{1h} \ge 5000.0) \quad \text{OR} \quad (|\Delta P_{1h}| \ge 0.050 \;\land\; \Delta V_{1h} \ge 2000.0)$$
 
-### 6.3 Gate 2: Pre-Gate-2 Cost Shield & Adversarial AI Scoring Formula
+### 6.3 Gate 2: Pre-Gate-2 Adaptive Pacing Shield, Dual-Track Audit & Episodic Memory
 
-#### 4-Layer Pre-Gate-2 Cost & Margin Shield (Pure Python, $0 Cost)
-Before any Gate 1 anomaly invokes Gate 2 (`grok-4.7` and `gemini-decision-1`), four deterministic guards execute against SQLite WAL:
-1. **Layer 1 — Pre-Gate-2 Margin & Circuit Breaker Guard:** Query `account_ledger` and open trades count first. If `CIRCUIT_BREAKER_ACTIVE` is True, OR `open_positions_count >= MAX_CONCURRENT_OPEN_POSITIONS` (`3`), OR `available_margin_usd < HL_MIN_ORDER_USD` (`$10.00`), skip Gate 2 completely.
-2. **Layer 2 — Per-Symbol Cooldown (`ANOMALY_COOLDOWN_MINUTES = 180`):** Query `anomalies` and `ai_verifications`. If `symbol_or_market_id` has already been evaluated by Gate 2 within the last `180` minutes, skip Gate 2.
+#### 4-Layer Pre-Gate-2 Cost, Pacing & Margin Shield (Pure Python, $0 Cost)
+Before any Gate 1 anomaly invokes Gate 2 (`deepseek-flash` and `gemini-decision-1`), four deterministic guards execute against SQLite WAL:
+1. **Layer 1 — Pre-Gate-2 Margin, Open-Position & Circuit Breaker Guard:** Query `account_ledger` and open trades first. If `CIRCUIT_BREAKER_ACTIVE` is True, OR `symbol_or_market_id` already has an `OPEN` position, OR `open_positions_count >= MAX_CONCURRENT_OPEN_POSITIONS` (`3`), OR `available_margin_usd < HL_MIN_ORDER_USD` (`$10.00`), skip Gate 2 completely.
+2. **Layer 2 — Per-Symbol Cooldown (`ANOMALY_COOLDOWN_MINUTES = 90`):** Query `anomalies` and `ai_verifications`. If `symbol_or_market_id` was evaluated by Gate 2 within the last `90` minutes, skip Gate 2 — **except** extreme Hyperliquid breakouts (`RVOL >= 3.2` AND `|OI_1h| >= 5.0%`), which bypass the 90-minute cooldown (Layer 1 still blocks already-open symbols).
 3. **Layer 3 — Venue-Fair Top-K Ranking per Scan Cycle (`MAX_GATE2_CALLS_PER_SCAN = 2`):** Sort candidates descending by normalized priority score (`PortfolioManager.compute_candidate_priority_score`) and forward at most `2` candidates per scan cycle:
    - **Hyperliquid:** $\text{score}_{HL} = \text{rvol\_ratio} \times (|\Delta \text{OI}_{1h}| \times 100.0)$ (falls back to $\text{rvol\_ratio}$ if $\Delta \text{OI}_{1h}$ is unavailable/zero).
    - **Polymarket:** $\text{score}_{PM} = \frac{\max(0.005,\; 0.04 - \text{spread})}{0.04} \times \log_{10}(\max(10,\; \text{volume\_usd})) \times \sqrt{\frac{72}{\max(6,\; \text{hours\_to\_resolution})}}$.
-4. **Layer 4 — Hard Daily AI Budget Cap (`MAX_DAILY_AI_CALLS = 12`):** Count paid Gate 2 evaluations recorded in `ai_verifications` over the rolling 24 hours. If `count >= 12`, block further paid AI calls for the remainder of the rolling window. (In batch processing, `process_anomalies_batch()` passes `now_utc=anomalies[0].timestamp_utc` once to `filter_anomalies_pre_gate2()` and skips the duplicate per-item shield query for `idx == 0` while re-checking `idx >= 1` after any state changes.)
+4. **Layer 4 — Adaptive Hourly & Daily AI Budget Cap (`MAX_HOURLY_AI_CALLS = 3`, `MAX_DAILY_AI_CALLS = 30`, `DAILY_AI_BREAKOUT_RESERVE = 6`):**
+   - Count paid Gate 2 evaluations in `ai_verifications` over the rolling 60 minutes (`max 3/hr`) and rolling 24 hours (`max 30/24h`).
+   - Standard anomalies may consume up to `MAX_DAILY_AI_CALLS - DAILY_AI_BREAKOUT_RESERVE = 24` calls/24h; the final `6` slots are strictly reserved for extreme breakouts (Hyperliquid `RVOL >= 3.2` AND `|OI_1h| >= 5.0%`, or Polymarket `|pm_price_delta_1h| >= 0.06`).
+   - In batch processing, `process_anomalies_batch()` passes `now_utc=anomalies[0].timestamp_utc` once to `filter_anomalies_pre_gate2()` and skips the duplicate per-item shield query for `idx == 0` while re-checking `idx >= 1` after any state changes.
 
-#### Adversarial AI Scoring Formula (v1.1.3 Calibrated Penalty)
-For `gemini-decision-1` (with fallback to `grok-4.7` Step 2B):
+#### Episodic Post-Mortem Memory Injection (<= 900 Chars)
+Before each Step 2A call, `Gate2AIVerifier` queries `TradeRepository.get_recent_closed_trades_summary(limit=5)` (joining `trades` with entry `anomalies` for `rvol_ratio`, `oi_delta_1h_pct`, and `funding_rate_hourly`, plus rolling win rate and consecutive loss streak) and injects a compact `<recent_closed_trades_memory>` block strictly capped at `<= 900` chars into the Step 2A user payload so DeepSeek calibrates hazard sensitivity against live recent outcomes without token bloat.
 
-- `source_timestamps_verified = (P(is_fresh_and_verifiable) >= 0.60) and catalyst_found and (0 <= age_in_minutes <= 120) and (not is_recycled_or_old_news) and len(verifiable_source_urls) > 0`.
-- `red_team_veto = True` if `not source_timestamps_verified` OR `P(is_bull_trap_or_manipulation) >= 0.45` OR `is_recycled_or_old_news == True`.
-- `bull_thesis_score = round(thesis_quality_rubric.score)` (0-100 scale), `red_team_penalty = round(P(is_bull_trap_or_manipulation) * 35)`, and `final_confidence_score = max(0, bull_thesis_score - red_team_penalty)`.
-- `estimated_win_probability = round(P(win_probability), 4)` (for Hyperliquid: $P(\text{hits 2R TP before 1R SL})$; for Polymarket: unconditional $P(\text{YES})$).
+#### Dual-Track Step 2A Hard-Veto Short-Circuit & Step 2B Scoring (v1.1.4)
+- **Track A (`HYPERLIQUID` — Order-Flow Breakout + Minefield/Hazard Audit):**
+  - Step 2A (`deepseek-flash`) does **not** require `catalyst_found == True`. It uses at most `2` search/fetch calls to screen for disqualifying hazards (protocol exploits/hacks, exchange delistings, massive same-day token unlocks, Lookonchain/Arkham CEX whale dumps) and audits microstructure/funding alignment.
+  - Deterministic Step 2A hard-veto short-circuit fires **only** if `is_hazard_or_trap == True` OR `is_recycled_or_old_news == True`; clean catalyst-free order-flow breakouts proceed directly to Step 2B (`gemini-decision-1`) with `source_timestamps_verified = True` when `P(is_fresh_and_verifiable) >= 0.60`.
+- **Track B (`POLYMARKET` — Short-Horizon Event Catalyst):**
+  - Retains the strict deterministic Step 2A short-circuit requiring `catalyst_found == True`, `0 <= age_in_minutes <= 180`, `is_recycled_or_old_news == False`, `is_hazard_or_trap == False`, and `len(verifiable_source_urls) >= 1` before calling Step 2B.
+- **Step 2B Scoring Formula (`gemini-decision-1` Free Tier, `$0`, with `deepseek-flash` Fallback):**
+  - `red_team_veto = True` if `not source_timestamps_verified` OR `P(is_bull_trap_or_manipulation) >= 0.45` OR `is_hazard_or_trap == True` OR `is_recycled_or_old_news == True`.
+  - `bull_thesis_score = round(thesis_quality_rubric.score)` (0-100 scale), `red_team_penalty = round(P(is_bull_trap_or_manipulation) * 35)`, and `final_confidence_score = max(0, bull_thesis_score - red_team_penalty)`.
+  - `estimated_win_probability = round(P(win_probability), 4)` (for Hyperliquid: $P(\text{hits 2R TP before 1R SL})$; for Polymarket: unconditional $P(\text{YES})$).
 
 Final Confidence Score:
 $$S_{final} = \max(0, S_{bull} - P_{penalty})$$
@@ -384,40 +397,41 @@ Before any order is emitted by Gate 3, query SQLite for the rolling 24-hour perf
 
 ---
 
-## 7. AI ORCHESTRATION & PROMPT SPECIFICATIONS (GATE 2)
+## 7. AI ORCHESTRATION & PROMPT SPECIFICATIONS (GATE 2 — v1.1.4)
 
-To prevent hallucination and enforce deterministic parsing, all LLM calls must enforce JSON output matching AIVerificationResultDTO.
+To prevent hallucination and enforce deterministic parsing, all LLM calls enforce strict JSON output matching `CatalystExtractionDTO` (Step 2A) and `AIVerificationResultDTO` (Step 2B).
 
-### Step 2A: xAI Grok-4.7 Live Search Prompt (Catalyst Extraction)
+### Step 2A: DeepSeek-V4.1-Flash Dual-Track Audit & Live Search/Fetch
 
-- **Model & Endpoint:** `grok-4.7` via `POST https://api.x.ai/v1/responses` with `reasoning={"effort": "low"}` and `tools=[{"type": "x_search"}, {"type": "web_search"}]` (see `docs/xai_grok_api.md`).
-- **System Instruction:**
+- **Model & Endpoint:** DeepSeek-V4.1-Flash (`DEEPSEEK_MODEL=deepseek-flash`) via `POST https://api.deepseek.com/v1/chat/completions` with stateless fresh 2-message prompts per anomaly, built-in `web_search` (`/v1/tools/search`) and `web_fetch` (`/v1/tools/fetch`) capped at `DEEPSEEK_MAX_SEARCH_CALLS=2`, `120.0s` read timeout, `reasoning_content` + `<think>` capture merged into `audit_reasoning_trace` (<= 2500 chars), and `<recent_closed_trades_memory>` episodic memory injection (<= 900 chars). Legacy fallback to xAI `grok-4.7` activates only when `DEEPSEEK_API_KEY` is unset.
+- **Track A (`HYPERLIQUID` — Order-Flow Breakout + Minefield & Hazard Audit):**
 
 ```plaintext
-You are an institutional market intelligence extractor. Given an asset ticker or prediction market question that just experienced a statistically significant volume anomaly, search live X posts and breaking news from the last 180 minutes.
-Specifically check X and Web reports from on-chain trackers (Lookonchain, Arkham, Spot On Chain, Whale Alert) in the past 180 minutes for large CEX inflows, whale dumps, or token unlocks, and include those warnings in bear_flaws_detected.
-Extract ONLY verifiable factual events, protocol announcements, whale movements, or macro releases with exact timestamps. Ignore generic retail price predictions or spam.
+You are an institutional quantitative microstructure and risk intelligence auditor.
+This Hyperliquid perpetuals signal already passed deterministic Gate 1 order-flow criteria (RVOL, 1h OI expansion, CLV, VWAP band, funding, and spot-perp basis).
+A breaking news catalyst is NOT required for Track A approval. Use at most 2 search/fetch calls to execute a Minefield & Hazard Audit covering:
+- Active protocol exploits/hacks, exchange delistings, massive same-day token unlocks, or Lookonchain/Arkham CEX whale dumps.
+Set is_hazard_or_trap=true ONLY when an active disqualifying hazard or trap is verified; otherwise evaluate microstructure alignment and return strictly valid JSON.
+```
+
+- **Track B (`POLYMARKET` — Short-Horizon Event Catalyst):**
+
+```plaintext
+You are an institutional prediction market event intelligence extractor.
+Search live news and official sources from the last 180 minutes for a concrete, verifiable real-world catalyst explaining the recent odds move.
+Require catalyst_found=true, age_in_minutes <= 180, and verifiable_source_urls for approval; reject recycled news, rumor spam, or sports/noise moves.
 Output strictly valid JSON.
 ```
 
-### Step 2B: Red-Team Prosecutor Prompt (Reasoning Validator)
+### Step 2B: Calibrated Probability Judge & Red-Team Prosecutor
 
-- **Model & Endpoint:** `gemini-decision-1` via Google Decisions API (primary) or `grok-4.7` via `POST https://api.x.ai/v1/responses` with `reasoning={"effort": "high"}` (or `"xhigh"` when `rvol_ratio >= 4.0`) and `tools=[]` disabled (fallback; see `docs/xai_grok_api.md` and `docs/gemini_decision_api.md`).
-- **System Instruction:**
+- **Model & Endpoint:** Google AI Studio Free Tier `gemini-decision-1` (`$0`) via `POST https://generativelanguage.googleapis.com/v1beta/decisions` (primary, zero output tokens; see `docs/gemini_decision_api.md`), with stateless JSON-mode fallback to `deepseek-flash` (or legacy `grok-4.7` `XAI_JUDGE_EFFORT=medium`) with tools disabled when `GEMINI_API_KEY` is unset.
+- **Price-Masking & Anti-Anchoring Contract:**
 
 ```plaintext
-You are a Senior Quantitative Risk Prosecutor. Your job is to DESTROY weak trading theses and protect capital.
-You will receive:
-1. Quantitative microstructure metrics (RVOL, Open Interest delta, Funding Rate, funding_rate_1h_delta, spot_perp_basis_pct, VWAP distance, vwap_zscore, clv_ratio).
-2. Extracted news/social catalysts and on-chain whale/CEX flow warnings from the last 180 minutes.
-
-Note: Current market prices, ATR-14, and bid-ask spreads are intentionally hidden from you during probability estimation to prevent anchoring bias.
-
-Perform the following audit:
-- Verify if the catalyst is genuinely fresh (<120 minutes old) and structural, or if it is recycled news / influencer wash-trading.
-- Check for hidden dilution risks (token unlocks, exploit rumors, regulatory actions, or artificial liquidity spoofing).
-- Assign a bull_thesis_score (0-100), list specific red_team_flaws_detected, decide whether to issue a hard red_team_veto (boolean), and compute final_confidence_score (0-100).
-Output strictly in the requested JSON schema.
+Current market prices, ATR-14, and bid-ask spreads are intentionally hidden from Step 2B during probability estimation to prevent anchoring bias.
+- Track A (HYPERLIQUID): Evaluate microstructure quality, order-flow conviction, absence of active hazards/traps, and P(hits 2R Take-Profit before 1R Stop-Loss).
+- Track B (POLYMARKET): Evaluate catalyst freshness (<= 180m), source verifiability, manipulation/trap risk, and calibrated unconditional P(YES).
 ```
 
 ---
@@ -610,9 +624,9 @@ When generating code for this repository, execute strictly in the following sequ
 
 ### Phase 1: Foundation, Config & SQLite WAL Persistence
 
-- Create `pyproject.toml` and `.env.example` containing keys for `EXECUTION_MODE=PAPER`, `HYPERLIQUID_WALLET_ADDRESS`, `HYPERLIQUID_PRIVATE_KEY`, `POLYMARKET_PRIVATE_KEY`, `POLYMARKET_FUNDER_ADDRESS`, `XAI_API_KEY`, `XAI_MODEL=grok-4.7`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_CHAT_ID`.
+- Create `pyproject.toml` and `.env.example` containing keys for `EXECUTION_MODE=PAPER`, `HYPERLIQUID_WALLET_ADDRESS`, `HYPERLIQUID_PRIVATE_KEY`, `POLYMARKET_PRIVATE_KEY`, `POLYMARKET_FUNDER_ADDRESS`, `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL=deepseek-flash`, `DEEPSEEK_MAX_SEARCH_CALLS=2`, `GEMINI_API_KEY`, `GEMINI_DECISION_MODEL=gemini-decision-1`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_CHAT_ID`.
 - Implement src/config/settings.py, src/domain/enums.py, and src/domain/dtos.py.
-- Implement `src/infrastructure/db/sqlite_client.py` and `repositories.py` with full async CRUD operations for `hl_oi_snapshots`, `anomalies`, `ai_verifications`, `trades`, and `brier_tracking`.
+- Implement `src/infrastructure/db/sqlite_client.py` and `repositories.py` with full async CRUD operations for `hl_oi_snapshots`, `anomalies`, `ai_verifications`, `trades` (including `get_recent_closed_trades_summary(limit=5)`), and `brier_tracking`.
 - Verification: Run pytest tests/unit/test_dtos.py to validate schema serialization and SQLite WAL creation.
 
 ### Phase 2: Gate 1 — Market Ingestion & Deterministic Quant Filters
@@ -622,11 +636,11 @@ When generating code for this repository, execute strictly in the following sequ
 - Implement src/use_cases/gate1_quant_filter.py containing vectorized calculation functions for RVOL, VWAP, ATR-14, and OI Delta.
 - Verification: Run pytest tests/unit/test_gate1_math.py with mock candle/OI arrays and run a live read-only scan printing detected anomalies to console.
 
-### Phase 3: Gate 2 — LLM Router & Adversarial Red-Team Verifier
+### Phase 3: Gate 2 — LLM Router & Dual-Track Adversarial Verifier
 
-- Implement src/infrastructure/llm/router.py using httpx.AsyncClient with exponential backoff, timeout handling, and strict JSON schema validation.
-- Implement src/infrastructure/llm/prompts.py and src/use_cases/gate2_ai_verifier.py chaining Step 2A (Grok live search) into Step 2B (Red-Team Prosecutor).
-- Verification: Feed 3 historical anomalies into gate2_ai_verifier.py and verify that weak/unverified catalysts trigger red_team_veto = True.
+- Implement src/infrastructure/llm/router.py (`DeepSeekRouter` + Google Decisions API + legacy xAI fallback) using httpx.AsyncClient with capped search/fetch tools, timeout handling, CoT trace capture, and strict JSON schema validation.
+- Implement src/infrastructure/llm/prompts.py and src/use_cases/gate2_ai_verifier.py chaining Step 2A (DeepSeek-V4.1-Flash Track A Minefield Audit / Track B Event Catalyst + episodic memory) into Step 2B (`gemini-decision-1` calibrated probability judge / `deepseek-flash` fallback).
+- Verification: Run pytest tests/unit/test_gate2_verifier.py to verify Dual-Track scoring, tool capping, CoT capture, episodic memory <= 900 chars, and hard-veto short-circuiting.
 
 ### Phase 4: Gate 3 — Risk Engine, Paper Trading & Telegram Command Center
 

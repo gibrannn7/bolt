@@ -7,7 +7,7 @@ BOLT is a capital-efficient, production-grade quantitative trading and predictio
 
 ---
 
-## 1. System Architecture (The 3-Gate Funnel)
+## 1. System Architecture (The 3-Gate Funnel — v1.1.4)
 
 ```text
 [Market Data Streams: Hyperliquid Info REST + Polymarket Gamma & CLOB Batch APIs]
@@ -15,28 +15,36 @@ BOLT is a capital-efficient, production-grade quantitative trading and predictio
                                        v
 +-------------------------------------------------------------------------------+
 | GATE 1: DETERMINISTIC QUANT & MICROSTRUCTURE FILTER (Vectorized Python/NumPy) |
-| - Hyperliquid (5m scan): 24h Vol >= $2M, RVOL >= 2.2x, 1h OI Delta >= +3.0%,  |
-|   15m Liq Guard, CLV >= 0.60, Basis +/-0.45%, 2.2-Sigma VWAP, BTC Macro Guard |
-| - Polymarket (10m scan): 6h <= Resolution <= 72h, Vol >= $25k, Spread <= $0.03|
-|   Implied Prob in [$0.15, $0.85], 1h Shift >= 3c or 1h Cumul Vol >= $5k       |
+| - Track A Hyperliquid (5m scan): 24h Vol >= $2M, RVOL >= 1.8x,                |
+|   1h OI Delta >= +2.0%, 15m Liq Guard, CLV >= 0.60, Basis +/-0.45%,           |
+|   2.2-Sigma VWAP (+ Early-UTC Floor), BTC Macro Guard                         |
+| - Track B Polymarket (10m scan): Non-sports, 6h <= Resolution <= 72h,         |
+|   Vol >= $50k, Spread <= $0.03, Prob in [$0.15, $0.85], 1h Warmup Guard,      |
+|   (|1h Shift| >= 2.5c & 1h Vol >= $5k) OR (|1h Shift| >= 5c & 1h Vol >= $2k)  |
 +-------------------------------------------------------------------------------+
                                        | (Top ~2% microstructure anomalies)
                                        v
 +-------------------------------------------------------------------------------+
-| 4-LAYER PRE-GATE-2 COST & MARGIN SHIELD (Pure Python, $0 Cost)                |
-| - Circuit Breaker & Margin/Pending-Reserve Guard (Open < 3, Avail >= $10)     |
-| - 180m Per-Symbol Cooldown, Top-2 per Scan Ranking, Max 12 Paid AI Calls/24h  |
+| 4-LAYER PRE-GATE-2 COST, PACING & MARGIN SHIELD (Pure Python, $0 Cost)        |
+| - Circuit Breaker, Already-Open & Margin/Pending Reserve (Open < 3, >= $10)   |
+| - 90m Per-Symbol Cooldown (bypassed for extreme HL: RVOL >= 3.2 & |OI| >= 5%) |
+| - Top-2 per Scan Ranking, Max 3 AI Calls/Hour, Max 30 AI Calls/24h            |
+|   (6 calls reserved for extreme breakouts)                                    |
 +-------------------------------------------------------------------------------+
                                        |
                                        v
 +-------------------------------------------------------------------------------+
-| GATE 2: HYBRID ADVERSARIAL AI CATALYST & CALIBRATED PROBABILITY ENGINE        |
-| - Step 2A (xAI grok-4.7 via /v1/responses): Live x_search + web_search        |
-|   extracting <180m catalysts, bull arguments, bear flaws, and audit trace     |
-| - Step 2B (Google gemini-decision-1 via /v1beta/decisions): Zero-output-token |
-|   calibrated probabilities (freshness, bull-trap risk, win probability, and   |
-|   thesis rubric score; 35x trap penalty, hard veto >= 0.45) with price masked |
-| - Fallback Hierarchy: gemini-decision-1 -> grok-4.7 Prosecutor -> $0 Quant    |
+| GATE 2: DUAL-TRACK ADVERSARIAL AI + EPISODIC MEMORY + CALIBRATED JUDGE        |
+| - Episodic Post-Mortem Memory: Injects <= 900 chars of last 5 closed trades   |
+|   (PnL, MFE/MAE, entry RVOL/OI/funding, win rate, loss streak) into Step 2A   |
+| - Step 2A (DeepSeek-V4.1-Flash via `deepseek-flash`, max 2 search/fetch):     |
+|   Stateless per-anomaly call, 120s timeout, reasoning_content/<think> trace:  |
+|   * Track A (HL): Minefield & Hazard Audit (exploits, delistings, unlocks,    |
+|     CEX whale dumps); passes clean order-flow breakouts without news catalyst |
+|   * Track B (PM): Strict <= 180m Event Catalyst + verifiable URLs short-cut   |
+| - Step 2B (Google gemini-decision-1 Free Tier, $0 via /v1beta/decisions):     |
+|   Zero-output-token calibrated probabilities (35x trap penalty, veto >= 0.45) |
+| - Fallback Hierarchy: gemini-decision-1 -> deepseek-flash -> legacy grok-4.7  |
 +-------------------------------------------------------------------------------+
                                        | (Passes if Veto == False & Score >= 78)
                                        v
@@ -74,11 +82,11 @@ bolt/
 ├── data/
 │   └── .gitkeep                     # SQLite WAL database & runtime heartbeat (data/bolt.db)
 ├── docs/
-│   ├── blueprint.md                 # Master architectural & math specification (v1.1.3)
+│   ├── blueprint.md                 # Master architectural & math specification (v1.1.4)
 │   ├── gemini_decision_api.md       # Google gemini-decision-1 REST Decisions API spec
 │   ├── hyperliquid_api.md           # Hyperliquid Info/Exchange REST & SDK spec
 │   ├── polymarket_api.md            # Polymarket Gamma & CLOB batch API spec
-│   └── xai_grok_api.md              # xAI grok-4.7 Responses API & JSON schema spec
+│   └── xai_grok_api.md              # Legacy xAI grok-4.7 Responses API & JSON schema spec
 ├── logs/
 │   └── .gitkeep                     # Persistent rotating runtime logs (logs/bolt.log, 5MB x 5)
 ├── reports/
@@ -97,20 +105,20 @@ bolt/
 │   │   └── interfaces.py            # Protocols and Abstract Base Classes
 │   ├── use_cases/
 │   │   ├── gate1_quant_filter.py    # Vectorized RVOL, OI delta, VWAP, ATR-14, Spread filters
-│   │   ├── gate2_ai_verifier.py     # Hybrid Grok-4.7 + Gemini Decision-1 verifier
+│   │   ├── gate2_ai_verifier.py     # Dual-Track DeepSeek-V4.1-Flash + Gemini Decision-1 verifier
 │   │   ├── gate3_risk_engine.py     # ATR sizing, Quarter-Kelly, exchange floors, Circuit Breaker
-│   │   └── portfolio_manager.py     # Dynamic ledger, fee/slippage deduction, MFE/MAE, Brier score
+│   │   └── portfolio_manager.py     # Dynamic ledger, adaptive pacing, fee/slippage, MFE/MAE, Brier
 │   └── infrastructure/
 │       ├── db/
 │       │   ├── sqlite_client.py     # Async SQLite connection manager (PRAGMA journal_mode=WAL)
-│       │   ├── repositories.py      # CRUD for account_ledger, hl_oi_snapshots, anomalies, trades
+│       │   ├── repositories.py      # CRUD for ledger, snapshots, anomalies, trades & post-mortem memory
 │       │   └── audit_exporter.py    # CSV post-mortem exporter with formula-injection hardening
 │       ├── venues/
 │       │   ├── hyperliquid_client.py# Hyperliquid Info/Exchange client with Semaphore(3) throttling
 │       │   └── polymarket_client.py # Polymarket Gamma/CLOB batch client with DoH fallback
 │       ├── llm/
-│       │   ├── router.py            # Hybrid xAI Responses + Google Decisions API router
-│       │   └── prompts.py           # Strict JSON schemas & decision rubric definitions
+│       │   ├── router.py            # DeepSeek-V4.1-Flash + Google Decisions API (+ legacy xAI) router
+│       │   └── prompts.py           # Dual-Track JSON schemas, episodic memory & decision rubrics
 │       └── notifications/
 │           └── telegram_bot.py      # ASCII-prefixed Telegram C2 (/status, /pnl, /export, /halt)
 └── tests/
@@ -160,17 +168,27 @@ Key configuration variables in `.env`:
 | `PAPER_INITIAL_EQUITY_USD` | `100.00` | Starting dynamic ledger equity in USD |
 | `HL_TAKER_FEE_BPS` | `3.5` | Hyperliquid taker fee in basis points (`0.035%`) |
 | `HL_MIN_ORDER_USD` | `10.00` | Hyperliquid minimum exchange order notional (`$10.00`) |
-| `HL_MIN_RVOL` | `2.2` | Gate 1 Hyperliquid minimum 15m Relative Volume multiple |
-| `HL_MIN_OI_DELTA_1H` | `0.03` | Gate 1 Hyperliquid minimum 1h Open Interest expansion (`+3.0%`) |
+| `HL_MIN_RVOL` | `1.8` | Gate 1 Hyperliquid minimum 15m Relative Volume multiple |
+| `HL_MIN_OI_DELTA_1H` | `0.02` | Gate 1 Hyperliquid minimum 1h Open Interest expansion (`+2.0%`) |
 | `TP_SL_RATIO` | `2.0` | Gate 3 Hyperliquid Take-Profit to Stop-Loss ratio (`1:2 R:R`) |
 | `TRAILING_BE_MULTIPLIER` | `1.25` | Trailing breakeven activation threshold (`+1.25x SL + 4 bps slippage`) |
+| `ANOMALY_COOLDOWN_MINUTES` | `90` | Per-symbol Gate 2 cooldown (bypassed on extreme HL breakouts `RVOL >= 3.2` & `\|OI_1h\| >= 5%`) |
+| `MAX_GATE2_CALLS_PER_SCAN` | `2` | Maximum Gate 2 AI evaluations per scan cycle |
+| `MAX_HOURLY_AI_CALLS` | `3` | Rolling 60-minute paid Gate 2 AI call cap |
+| `MAX_DAILY_AI_CALLS` | `30` | Rolling 24-hour paid Gate 2 AI call cap |
+| `DAILY_AI_BREAKOUT_RESERVE` | `6` | Daily AI quota slots reserved for extreme breakouts |
 | `POLYMARKET_MIN_SHARES` | `5.0` | Polymarket minimum order size in outcome shares |
 | `CUSTOM_DNS_DOH_URL` | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS resolver for sinkholed networks |
-| `XAI_API_KEY` | `""` | xAI API key for Step 2A `grok-4.7` live search (`MOCK` for $0 smoke mode) |
-| `XAI_MODEL` | `grok-4.7` | xAI Responses API model identifier |
-| `XAI_SEARCH_EFFORT` | `low` | Reasoning effort for Step 2A search extraction |
-| `GEMINI_API_KEY` | `""` | Google API key for Step 2B `gemini-decision-1` calibrated probability judge |
+| `DEEPSEEK_API_KEY` | `""` | Primary Step 2A DeepSeek API key (`MOCK` for `$0` smoke mode) |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | DeepSeek OpenAI-compatible API base URL |
+| `DEEPSEEK_MODEL` | `deepseek-flash` | DeepSeek-V4.1-Flash API model ID (`deepseek-flash` per `/v1/models`) |
+| `DEEPSEEK_MAX_SEARCH_CALLS` | `2` | Max built-in `web_search` / `web_fetch` calls per Step 2A evaluation |
+| `GEMINI_API_KEY` | `""` | Google AI Studio Free Tier key (`$0`) for Step 2B `gemini-decision-1` |
 | `GEMINI_DECISION_MODEL` | `gemini-decision-1` | Google Decisions API model identifier |
+| `XAI_API_KEY` | `""` | Optional legacy fallback xAI API key (`grok-4.7`, used only if `DEEPSEEK_API_KEY` is empty) |
+| `XAI_MODEL` | `grok-4.7` | Legacy xAI Responses API model identifier |
+| `XAI_SEARCH_EFFORT` | `low` | Legacy xAI Step 2A reasoning effort |
+| `XAI_JUDGE_EFFORT` | `medium` | Legacy xAI Step 2B fallback reasoning effort |
 | `TELEGRAM_BOT_TOKEN` | `""` | Telegram Bot token for Command & Control notifications |
 | `TELEGRAM_CHAT_ID` | `""` | Authorized Telegram chat ID |
 | `TELEGRAM_ALLOWED_USER_ID` | `""` | Authorized Telegram sender user ID (required for live modes and group chats) |

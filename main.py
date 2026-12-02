@@ -38,7 +38,7 @@ from src.infrastructure.db.repositories import (
     TradeRepository,
 )
 from src.infrastructure.db.sqlite_client import SQLiteClient
-from src.infrastructure.llm.router import XAIResponsesRouter
+from src.infrastructure.llm.router import DeepSeekRouter, XAIResponsesRouter
 from src.infrastructure.notifications.telegram_bot import TelegramBotC2
 from src.infrastructure.venues.hyperliquid_client import HyperliquidClient
 from src.infrastructure.venues.polymarket_client import PolymarketClient
@@ -147,7 +147,7 @@ class BoltEngineOrchestrator:
             oi_repository=self.oi_repo,
         )
         self.pm_client = PolymarketClient(settings=self.settings)
-        self.llm_router = XAIResponsesRouter(settings=self.settings)
+        self.llm_router = DeepSeekRouter(settings=self.settings)
 
         self.gate1 = Gate1QuantFilter(
             hyperliquid_client=self.hl_client,
@@ -160,7 +160,9 @@ class BoltEngineOrchestrator:
             llm_router=self.llm_router,
             anomaly_repo=self.anomaly_repo,
             verification_repo=self.verification_repo,
+            trade_repo=self.trade_repo,
             execution_mode=self.settings.execution_mode,
+            deepseek_api_key=self.settings.deepseek_api_key,
             xai_api_key=self.settings.xai_api_key,
             gemini_api_key=self.settings.gemini_api_key,
         )
@@ -326,12 +328,18 @@ class BoltEngineOrchestrator:
         self._touch_heartbeat()
         self._initialized = True
         self._shutdown_done = False
+        ds_key = self.settings.get_deepseek_api_key()
+        active_search_model = (
+            self.settings.deepseek_model
+            if ds_key and ds_key.upper() != "MOCK"
+            else self.settings.xai_model
+        )
         logger.info(
             "[INFO] BOLT Engine initialized (mode=%s, db=%s, equity=$%.2f, search_model=%s, judge_model=%s)",
             self.settings.execution_mode.value,
             self.settings.sqlite_db_path,
             ledger.equity_usd,
-            self.settings.xai_model,
+            active_search_model,
             self.settings.gemini_decision_model,
         )
 

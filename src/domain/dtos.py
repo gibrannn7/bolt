@@ -108,6 +108,7 @@ class CatalystExtractionDTO(BaseModel):
     age_in_minutes: int
     verifiable_source_urls: List[str] = Field(default_factory=list)
     is_recycled_or_old_news: bool
+    is_hazard_or_trap: bool = False
 
 
 class GeminiDecisionOutputDTO(BaseModel):

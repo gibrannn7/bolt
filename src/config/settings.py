@@ -84,25 +84,27 @@ class Settings(BaseSettings):
         alias="MAX_CONCURRENT_OPEN_POSITIONS",
     )
     anomaly_cooldown_minutes: int = Field(
-        default=180,
+        default=90,
+        ge=5,
         alias="ANOMALY_COOLDOWN_MINUTES",
     )
     max_gate2_calls_per_scan: int = Field(
-        default=1,
+        default=2,
         ge=1,
         alias="MAX_GATE2_CALLS_PER_SCAN",
     )
     max_hourly_ai_calls: int = Field(
-        default=2,
+        default=3,
         ge=1,
         alias="MAX_HOURLY_AI_CALLS",
     )
     max_daily_ai_calls: int = Field(
-        default=12,
+        default=30,
+        ge=1,
         alias="MAX_DAILY_AI_CALLS",
     )
     daily_ai_breakout_reserve: int = Field(
-        default=2,
+        default=6,
         ge=0,
         alias="DAILY_AI_BREAKOUT_RESERVE",
     )
@@ -122,14 +124,14 @@ class Settings(BaseSettings):
         default=Decimal("10.00"),
         alias="HL_MIN_ORDER_USD",
     )
-    hl_min_rvol: float = Field(
-        default=2.2,
-        gt=0.0,
+    hl_min_rvol: Decimal = Field(
+        default=Decimal("1.8"),
+        gt=Decimal("0"),
         alias="HL_MIN_RVOL",
     )
-    hl_min_oi_delta_1h: float = Field(
-        default=0.03,
-        ge=0.0,
+    hl_min_oi_delta_1h: Decimal = Field(
+        default=Decimal("0.02"),
+        ge=Decimal("0"),
         alias="HL_MIN_OI_DELTA_1H",
     )
     tp_sl_ratio: Decimal = Field(
@@ -163,6 +165,24 @@ class Settings(BaseSettings):
     custom_dns_doh_url: str = Field(
         default="https://cloudflare-dns.com/dns-query",
         alias="CUSTOM_DNS_DOH_URL",
+    )
+    deepseek_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        alias="DEEPSEEK_API_KEY",
+    )
+    deepseek_base_url: str = Field(
+        default="https://api.deepseek.com",
+        alias="DEEPSEEK_BASE_URL",
+    )
+    deepseek_model: str = Field(
+        default="deepseek-flash",
+        alias="DEEPSEEK_MODEL",
+    )
+    deepseek_max_search_calls: int = Field(
+        default=2,
+        ge=0,
+        le=4,
+        alias="DEEPSEEK_MAX_SEARCH_CALLS",
     )
     xai_api_key: SecretStr = Field(
         default=SecretStr(""),
@@ -253,6 +273,9 @@ class Settings(BaseSettings):
     def db_path(self) -> str:
         return self.sqlite_db_path
 
+    def get_deepseek_api_key(self) -> str:
+        return self.deepseek_api_key.get_secret_value().strip()
+
     def get_xai_api_key(self) -> str:
         return self.xai_api_key.get_secret_value().strip()
 
@@ -272,6 +295,7 @@ class Settings(BaseSettings):
         return [
             self.get_hyperliquid_private_key(),
             self.get_polymarket_private_key(),
+            self.get_deepseek_api_key(),
             self.get_xai_api_key(),
             self.get_gemini_api_key(),
             self.get_telegram_bot_token(),
@@ -316,9 +340,15 @@ class Settings(BaseSettings):
         if self.execution_mode == ExecutionMode.PAPER:
             return
 
-        if not self.get_xai_api_key() or self.get_xai_api_key().upper() == "MOCK":
+        ds_key = self.get_deepseek_api_key()
+        xai_key = self.get_xai_api_key()
+        has_live_search_key = (bool(ds_key) and ds_key.upper() != "MOCK") or (
+            bool(xai_key) and xai_key.upper() != "MOCK"
+        )
+        if not has_live_search_key:
             raise ValueError(
-                "XAI_API_KEY must be configured with a live key for SEMI_AUTO/FULL_AUTO modes"
+                "DEEPSEEK_API_KEY (or legacy XAI_API_KEY) must be configured with a live key "
+                "for SEMI_AUTO/FULL_AUTO modes"
             )
         if (
             not self.get_telegram_bot_token()

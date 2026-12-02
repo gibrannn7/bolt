@@ -1,3 +1,4 @@
+import inspect
 import json
 import logging
 import time
@@ -16,6 +17,11 @@ from src.domain.interfaces import (
     AIVerificationRepositoryProtocol,
     AnomalyRepositoryProtocol,
     LLMRouterAdapter,
+    TradeRepositoryProtocol,
+)
+from src.infrastructure.llm.prompts import (
+    RECENT_CLOSED_TRADES_MEMORY_MAX_CHARS,
+    format_recent_closed_trades_memory,
 )
 
 logger = logging.getLogger(__name__)
@@ -23,15 +29,18 @@ logger = logging.getLogger(__name__)
 
 class Gate2AIVerifier:
     """
-    Gate 2 Hybrid Adversarial AI Catalyst & Calibrated Probability Engine:
-    - Step 2A: xAI Grok-4.7 live X + Web Search catalyst & bull/bear evidence extractor
-    - Step 2B (Primary): Google `gemini-decision-1` calibrated zero-output-token probability judge
-    - Step 2B (Fallback a): xAI `grok-4.7` Red-Team Prosecutor if GEMINI_API_KEY is unset or Gemini fails
+    Gate 2 Dual-Track Hybrid Adversarial AI Engine:
+    - Step 2A (Primary): DeepSeek-V4.1-Flash (API model `deepseek-flash`, legacy xAI fallback)
+      - Track A (HYPERLIQUID): Minefield & Hazard Audit + microstructure alignment
+      - Track B (POLYMARKET): Strict fresh Event Catalyst extraction (<= 180m + verifiable URLs)
+    - Step 2B (Primary): Google `gemini-decision-1` calibrated zero-output-token probability judge ($0)
+    - Step 2B (Fallback a): DeepSeek V4.1 Flash (or legacy Grok-4.7) Red-Team Prosecutor
     - Step 2B (Fallback b): Deterministic `FALLBACK_QUANT_ONLY` mode when keys are empty/MOCK in PAPER mode
     """
 
     MIN_CONFIDENCE_SCORE: int = 78
     MAX_CATALYST_AGE_MINUTES: int = 120
+    MAX_POLYMARKET_CATALYST_AGE_MINUTES: int = 180
     MIN_FRESH_PROBABILITY: float = 0.60
     MAX_BULL_TRAP_PROBABILITY: float = 0.45
 
@@ -40,14 +49,18 @@ class Gate2AIVerifier:
         llm_router: Optional[LLMRouterAdapter] = None,
         anomaly_repo: Optional[AnomalyRepositoryProtocol] = None,
         verification_repo: Optional[AIVerificationRepositoryProtocol] = None,
+        trade_repo: Optional[TradeRepositoryProtocol] = None,
         execution_mode: Optional[ExecutionMode] = None,
+        deepseek_api_key: Optional[str | SecretStr] = None,
         xai_api_key: Optional[str | SecretStr] = None,
         gemini_api_key: Optional[str | SecretStr] = None,
     ) -> None:
         self._router = llm_router
         self._anomaly_repo = anomaly_repo
         self._verification_repo = verification_repo
+        self._trade_repo = trade_repo
         self._explicit_execution_mode = execution_mode
+        self._deepseek_api_key = self._unwrap_secret(deepseek_api_key)
         self._xai_api_key = self._unwrap_secret(xai_api_key)
         self._gemini_api_key = self._unwrap_secret(gemini_api_key)
 
@@ -59,12 +72,15 @@ class Gate2AIVerifier:
             return val.get_secret_value()
         return str(val)
 
-    def _resolve_keys_and_mode(self) -> tuple[ExecutionMode, str, str]:
+    def _resolve_keys_and_mode(self) -> tuple[ExecutionMode, str, str, str]:
         mode = self._explicit_execution_mode
+        ds_key = self._deepseek_api_key
         xai_key = self._xai_api_key
         gem_key = self._gemini_api_key
 
         if self._router is not None:
+            if ds_key is None and hasattr(self._router, "deepseek_api_key"):
+                ds_key = self._unwrap_secret(getattr(self._router, "deepseek_api_key"))
             if xai_key is None and hasattr(self._router, "xai_api_key"):
                 xai_key = self._unwrap_secret(getattr(self._router, "xai_api_key"))
             if gem_key is None and hasattr(self._router, "gemini_api_key"):
@@ -73,9 +89,10 @@ class Gate2AIVerifier:
                 mode = getattr(self._router, "execution_mode")
 
         resolved_mode = mode if mode is not None else ExecutionMode.PAPER
+        ds_norm = (ds_key or "").strip()
         xai_norm = (xai_key or "").strip()
         gem_norm = (gem_key or "").strip()
-        return resolved_mode, xai_norm, gem_norm
+        return resolved_mode, ds_norm, xai_norm, gem_norm
 
     @staticmethod
     def _is_key_active(key: str) -> bool:
@@ -84,17 +101,19 @@ class Gate2AIVerifier:
     def is_fallback_quant_only_mode(self) -> bool:
         """
         Returns True in PAPER mode when no live LLM router is configured,
-        or XAI_API_KEY is explicitly 'MOCK', or both XAI_API_KEY and GEMINI_API_KEY are unset.
-        If XAI_API_KEY is live and GEMINI_API_KEY is empty/MOCK, routes to Grok Step 2B instead.
+        or no active Step 2A search key (`DEEPSEEK_API_KEY` or `XAI_API_KEY`) is set
+        and keys are empty or explicitly `'MOCK'`.
         """
         if self._router is None:
             return True
-        mode, xai_key, gem_key = self._resolve_keys_and_mode()
+        mode, ds_key, xai_key, gem_key = self._resolve_keys_and_mode()
         if mode != ExecutionMode.PAPER:
             return False
-        if xai_key.upper() == "MOCK":
+        if self._is_key_active(ds_key) or self._is_key_active(xai_key):
+            return False
+        if ds_key.upper() == "MOCK" or xai_key.upper() == "MOCK":
             return True
-        return not self._is_key_active(xai_key) and not self._is_key_active(gem_key)
+        return not self._is_key_active(gem_key)
 
     def should_use_gemini_decision(self) -> bool:
         """
@@ -105,7 +124,7 @@ class Gate2AIVerifier:
             self._router, "call_gemini_decision_step2b"
         ):
             return False
-        _, _, gem_key = self._resolve_keys_and_mode()
+        _, _, _, gem_key = self._resolve_keys_and_mode()
         return self._is_key_active(gem_key)
 
     @classmethod
@@ -116,35 +135,73 @@ class Gate2AIVerifier:
         decision: GeminiDecisionOutputDTO,
     ) -> AIVerificationResultDTO:
         """
-        Implements Section 6.3 of @docs/blueprint.md & @docs/gemini_decision_api.md:
-        - source_timestamps_verified = (P(is_fresh_and_verifiable) >= 0.60)
-          and (0 <= age_in_minutes <= 120) and catalyst_found
-          and len(verifiable_source_urls) > 0 and not is_recycled_or_old_news
-        - red_team_veto = True if not source_timestamps_verified OR P(is_bull_trap_or_manipulation) >= 0.45
-          OR is_recycled_or_old_news == True
-        - bull_thesis_score = round(thesis_quality_rubric.score) (0-100 scale)
-        - red_team_penalty = round(P(is_bull_trap_or_manipulation) * 35)
-        - final_confidence_score = max(0, bull_thesis_score - red_team_penalty)
-        - estimated_win_probability = round(P(win_probability), 4)
+        Dual-Track Gate 2 scoring for `gemini-decision-1`:
+        - Track A (HYPERLIQUID): Quantitative Order-Flow Breakout + Minefield & Hazard Audit.
+          Does NOT require `catalyst_found == True`; if a catalyst IS cited, verifies freshness
+          (<= 120m) and verifiable URLs. Hard-vetoes if `is_hazard_or_trap`, `is_recycled_or_old_news`,
+          `P(is_fresh_and_verifiable) < 0.60`, or `P(is_bull_trap_or_manipulation) >= 0.45`.
+        - Track B (POLYMARKET): Strict Event Catalyst verification requiring `catalyst_found == True`,
+          `0 <= age_in_minutes <= 180`, `len(verifiable_source_urls) >= 1`, `not is_recycled_or_old_news`,
+          `not is_hazard_or_trap`, and `P(is_fresh_and_verifiable) >= 0.60`.
+        - `red_team_penalty = round(P(is_bull_trap_or_manipulation) * 35)`
+        - `final_confidence_score = max(0, bull_thesis_score - red_team_penalty)`
         """
         valid_urls = [u.strip() for u in catalyst.verifiable_source_urls if str(u).strip()]
-        timestamps_verified = (
-            decision.is_fresh_and_verifiable_prob >= cls.MIN_FRESH_PROBABILITY
-            and catalyst.catalyst_found
-            and (0 <= catalyst.age_in_minutes <= cls.MAX_CATALYST_AGE_MINUTES)
-            and (not catalyst.is_recycled_or_old_news)
-            and len(valid_urls) > 0
+        is_pm = anomaly.venue == VenueType.POLYMARKET
+        max_age = (
+            cls.MAX_POLYMARKET_CATALYST_AGE_MINUTES
+            if is_pm
+            else cls.MAX_CATALYST_AGE_MINUTES
         )
 
         flaws: List[str] = list(catalyst.bear_flaws_detected)
-        if not catalyst.catalyst_found:
-            flaws.append("No verifiable catalyst found in last 180 minutes")
-        if catalyst.age_in_minutes < 0:
-            flaws.append("Invalid negative catalyst age_in_minutes")
-        if catalyst.age_in_minutes > cls.MAX_CATALYST_AGE_MINUTES:
-            flaws.append("Catalyst age exceeds 120 minutes limit")
-        if not valid_urls:
-            flaws.append("No verifiable source URLs provided")
+        if catalyst.is_hazard_or_trap:
+            flaws.append(
+                "Active hazard, exploit, delisting, unlock, or trap detected in Step 2A audit"
+            )
+        if catalyst.is_recycled_or_old_news:
+            flaws.append("Catalyst flagged as recycled or old news")
+
+        if is_pm:
+            timestamps_verified = (
+                decision.is_fresh_and_verifiable_prob >= cls.MIN_FRESH_PROBABILITY
+                and catalyst.catalyst_found
+                and (0 <= catalyst.age_in_minutes <= max_age)
+                and (not catalyst.is_recycled_or_old_news)
+                and (not catalyst.is_hazard_or_trap)
+                and len(valid_urls) > 0
+            )
+            if not catalyst.catalyst_found:
+                flaws.append("No verifiable catalyst found in last 180 minutes")
+            if catalyst.age_in_minutes < 0:
+                flaws.append("Invalid negative catalyst age_in_minutes")
+            if catalyst.age_in_minutes > max_age:
+                flaws.append(f"Catalyst age exceeds {max_age} minutes limit")
+            if not valid_urls:
+                flaws.append("No verifiable source URLs provided")
+        else:
+            # Track A (HYPERLIQUID): pure order-flow breakouts pass without news if minefield is clear
+            if catalyst.catalyst_found:
+                catalyst_meta_ok = (
+                    (0 <= catalyst.age_in_minutes <= max_age)
+                    and len(valid_urls) > 0
+                )
+                if catalyst.age_in_minutes < 0:
+                    flaws.append("Invalid negative catalyst age_in_minutes")
+                if catalyst.age_in_minutes > max_age:
+                    flaws.append(f"Catalyst age exceeds {max_age} minutes limit")
+                if not valid_urls:
+                    flaws.append("No verifiable source URLs provided")
+            else:
+                catalyst_meta_ok = True
+
+            timestamps_verified = (
+                decision.is_fresh_and_verifiable_prob >= cls.MIN_FRESH_PROBABILITY
+                and catalyst_meta_ok
+                and (not catalyst.is_recycled_or_old_news)
+                and (not catalyst.is_hazard_or_trap)
+            )
+
         if decision.is_fresh_and_verifiable_prob < cls.MIN_FRESH_PROBABILITY:
             flaws.append(
                 f"Gemini Decision freshness probability too low ({decision.is_fresh_and_verifiable_prob:.2f} < 0.60)"
@@ -153,13 +210,12 @@ class Gate2AIVerifier:
             flaws.append(
                 f"Gemini Decision bull-trap/manipulation risk triggered ({decision.is_bull_trap_or_manipulation_prob:.2f} >= 0.45)"
             )
-        if catalyst.is_recycled_or_old_news:
-            flaws.append("Catalyst flagged as recycled or old news")
 
         red_team_veto = (
             (not timestamps_verified)
             or (decision.is_bull_trap_or_manipulation_prob >= cls.MAX_BULL_TRAP_PROBABILITY)
             or catalyst.is_recycled_or_old_news
+            or catalyst.is_hazard_or_trap
         )
 
         bull_score = min(100, max(0, round(decision.thesis_quality_score)))
@@ -227,27 +283,47 @@ class Gate2AIVerifier:
         ai_latency_ms: Optional[int] = None,
     ) -> Optional[AIVerificationResultDTO]:
         """
-        Evaluates deterministic mandatory veto triggers immediately after Step 2A extraction
-        so disqualified candidates short-circuit without wasting a Step 2B API call:
-        - `not catalyst.catalyst_found`
-        - `catalyst.is_recycled_or_old_news`
-        - `catalyst.age_in_minutes < 0` or `catalyst.age_in_minutes > 120`
-        - `len(valid_urls) == 0`
+        Dual-Track deterministic mandatory veto triggers immediately after Step 2A extraction:
+        - Track A (HYPERLIQUID — Quantitative Order-Flow Breakout):
+          Does NOT require `catalyst_found == True`. Short-circuits ONLY when an active
+          hazard/manipulation is detected (`is_hazard_or_trap == True`) or stale/recycled news
+          is actively trapping the breakout (`is_recycled_or_old_news == True`).
+        - Track B (POLYMARKET — Event Catalyst):
+          Strictly requires `catalyst_found == True`, `not is_recycled_or_old_news`,
+          `not is_hazard_or_trap`, `0 <= age_in_minutes <= 180`, and `len(valid_urls) >= 1`.
         """
         valid_urls = [
             u.strip() for u in catalyst.verifiable_source_urls if str(u).strip()
         ]
         veto_reasons: List[str] = []
-        if not catalyst.catalyst_found:
-            veto_reasons.append("No verifiable catalyst found in last 180 minutes")
-        if catalyst.is_recycled_or_old_news:
-            veto_reasons.append("Catalyst flagged as recycled or old news")
-        if catalyst.age_in_minutes < 0:
-            veto_reasons.append("Invalid negative catalyst age_in_minutes")
-        elif catalyst.age_in_minutes > cls.MAX_CATALYST_AGE_MINUTES:
-            veto_reasons.append("Catalyst age exceeds 120 minutes limit")
-        if len(valid_urls) == 0:
-            veto_reasons.append("No verifiable source URLs provided")
+
+        if anomaly.venue == VenueType.POLYMARKET:
+            if not catalyst.catalyst_found:
+                veto_reasons.append("No verifiable catalyst found in last 180 minutes")
+            if catalyst.is_recycled_or_old_news:
+                veto_reasons.append("Catalyst flagged as recycled or old news")
+            if catalyst.is_hazard_or_trap:
+                veto_reasons.append(
+                    "Active hazard or manipulation trap detected in Step 2A audit"
+                )
+            if catalyst.age_in_minutes < 0:
+                veto_reasons.append("Invalid negative catalyst age_in_minutes")
+            elif catalyst.age_in_minutes > cls.MAX_POLYMARKET_CATALYST_AGE_MINUTES:
+                veto_reasons.append(
+                    f"Catalyst age exceeds {cls.MAX_POLYMARKET_CATALYST_AGE_MINUTES} minutes limit"
+                )
+            if len(valid_urls) == 0:
+                veto_reasons.append("No verifiable source URLs provided")
+        else:
+            # Track A (HYPERLIQUID): Minefield & Hazard Audit — allow catalyst-free breakouts!
+            if catalyst.is_hazard_or_trap:
+                veto_reasons.append(
+                    "Active hazard, exploit, delisting, unlock, or manipulation trap detected in Step 2A minefield audit"
+                )
+            if catalyst.is_recycled_or_old_news:
+                veto_reasons.append("Catalyst flagged as recycled or old news")
+            if catalyst.catalyst_found and catalyst.age_in_minutes < 0:
+                veto_reasons.append("Invalid negative catalyst age_in_minutes")
 
         if not veto_reasons:
             return None
@@ -300,16 +376,18 @@ class Gate2AIVerifier:
         raw_result: AIVerificationResultDTO,
     ) -> AIVerificationResultDTO:
         """
-        Enforces Section 6.3 of @docs/blueprint.md and Section 3 of @docs/xai_grok_api.md
-        when using Grok-4.7 Step 2B Red-Team Prosecutor fallback.
+        Enforces Dual-Track Gate 2 rules when using Step 2B Prosecutor fallback
+        (DeepSeek V4.1 Flash or legacy Grok-4.7):
+        - Track A (HYPERLIQUID): Clean order-flow breakouts with no active hazard/trap do not
+          require `catalyst_found == True`.
+        - Track B (POLYMARKET): Strictly requires fresh verifiable catalyst (<= 180m + URLs).
         """
         valid_urls = [u.strip() for u in catalyst.verifiable_source_urls if str(u).strip()]
-        timestamps_verified = (
-            raw_result.source_timestamps_verified
-            and catalyst.catalyst_found
-            and (0 <= catalyst.age_in_minutes <= Gate2AIVerifier.MAX_CATALYST_AGE_MINUTES)
-            and (not catalyst.is_recycled_or_old_news)
-            and len(valid_urls) > 0
+        is_pm = anomaly.venue == VenueType.POLYMARKET
+        max_age = (
+            Gate2AIVerifier.MAX_POLYMARKET_CATALYST_AGE_MINUTES
+            if is_pm
+            else Gate2AIVerifier.MAX_CATALYST_AGE_MINUTES
         )
 
         flaws = list(raw_result.red_team_flaws_detected)
@@ -318,30 +396,71 @@ class Gate2AIVerifier:
                 flaws.append(bear_flaw)
         veto = raw_result.red_team_veto
 
-        if not catalyst.catalyst_found:
+        if catalyst.is_hazard_or_trap:
             veto = True
-            if "No verifiable catalyst found in last 180 minutes" not in flaws:
-                flaws.append("No verifiable catalyst found in last 180 minutes")
-
-        if catalyst.age_in_minutes < 0:
-            veto = True
-            if "Invalid negative catalyst age_in_minutes" not in flaws:
-                flaws.append("Invalid negative catalyst age_in_minutes")
-
-        if catalyst.age_in_minutes > Gate2AIVerifier.MAX_CATALYST_AGE_MINUTES:
-            veto = True
-            if "Catalyst age exceeds 120 minutes limit" not in flaws:
-                flaws.append("Catalyst age exceeds 120 minutes limit")
-
-        if not valid_urls:
-            veto = True
-            if "No verifiable source URLs provided" not in flaws:
-                flaws.append("No verifiable source URLs provided")
+            msg = "Active hazard, exploit, delisting, unlock, or trap detected in Step 2A audit"
+            if msg not in flaws:
+                flaws.append(msg)
 
         if catalyst.is_recycled_or_old_news:
             veto = True
             if "Catalyst flagged as recycled or old news" not in flaws:
                 flaws.append("Catalyst flagged as recycled or old news")
+
+        if is_pm:
+            timestamps_verified = (
+                raw_result.source_timestamps_verified
+                and catalyst.catalyst_found
+                and (0 <= catalyst.age_in_minutes <= max_age)
+                and (not catalyst.is_recycled_or_old_news)
+                and (not catalyst.is_hazard_or_trap)
+                and len(valid_urls) > 0
+            )
+            if not catalyst.catalyst_found:
+                veto = True
+                if "No verifiable catalyst found in last 180 minutes" not in flaws:
+                    flaws.append("No verifiable catalyst found in last 180 minutes")
+            if catalyst.age_in_minutes < 0:
+                veto = True
+                if "Invalid negative catalyst age_in_minutes" not in flaws:
+                    flaws.append("Invalid negative catalyst age_in_minutes")
+            if catalyst.age_in_minutes > max_age:
+                veto = True
+                msg = f"Catalyst age exceeds {max_age} minutes limit"
+                if msg not in flaws:
+                    flaws.append(msg)
+            if not valid_urls:
+                veto = True
+                if "No verifiable source URLs provided" not in flaws:
+                    flaws.append("No verifiable source URLs provided")
+        else:
+            if catalyst.catalyst_found:
+                catalyst_meta_ok = (
+                    (0 <= catalyst.age_in_minutes <= max_age)
+                    and len(valid_urls) > 0
+                )
+                if catalyst.age_in_minutes < 0:
+                    veto = True
+                    if "Invalid negative catalyst age_in_minutes" not in flaws:
+                        flaws.append("Invalid negative catalyst age_in_minutes")
+                if catalyst.age_in_minutes > max_age:
+                    veto = True
+                    msg = f"Catalyst age exceeds {max_age} minutes limit"
+                    if msg not in flaws:
+                        flaws.append(msg)
+                if not valid_urls:
+                    veto = True
+                    if "No verifiable source URLs provided" not in flaws:
+                        flaws.append("No verifiable source URLs provided")
+            else:
+                catalyst_meta_ok = True
+
+            timestamps_verified = (
+                raw_result.source_timestamps_verified
+                and catalyst_meta_ok
+                and (not catalyst.is_recycled_or_old_news)
+                and (not catalyst.is_hazard_or_trap)
+            )
 
         if not timestamps_verified:
             veto = True
@@ -466,12 +585,13 @@ class Gate2AIVerifier:
             return validated, passed
 
         assert self._router is not None
-        _, xai_key, _ = self._resolve_keys_and_mode()
+        _, ds_key, xai_key, _ = self._resolve_keys_and_mode()
 
-        # Never fabricate a synthetic catalyst when XAI_API_KEY is missing outside PAPER fallback
-        if not self._is_key_active(xai_key):
+        # Never fabricate a synthetic catalyst when neither DEEPSEEK_API_KEY nor XAI_API_KEY is active
+        if not (self._is_key_active(ds_key) or self._is_key_active(xai_key)):
             reason = (
-                "XAI_API_KEY missing or inactive; refusing synthetic catalyst fabrication"
+                "DEEPSEEK_API_KEY and XAI_API_KEY missing or inactive; "
+                "refusing synthetic catalyst fabrication"
             )
             vetoed = self.build_fail_closed_veto(anomaly, reason).model_copy(
                 update={"ai_latency_ms": 0}
@@ -507,13 +627,45 @@ class Gate2AIVerifier:
                 evaluated_at_utc=eval_now,
             )
 
+        recent_trades_memory: Optional[str] = None
+        if self._trade_repo is not None and hasattr(
+            self._trade_repo, "get_recent_closed_trades_summary"
+        ):
+            try:
+                summary = await self._trade_repo.get_recent_closed_trades_summary(limit=5)
+                formatted_mem = format_recent_closed_trades_memory(
+                    summary, max_chars=RECENT_CLOSED_TRADES_MEMORY_MAX_CHARS
+                )
+                if formatted_mem:
+                    recent_trades_memory = formatted_mem
+            except Exception as mem_exc:
+                logger.warning(
+                    "[WARN] Failed to load episodic closed-trades memory (continuing): %s",
+                    mem_exc,
+                )
+
         t_total_start = time.perf_counter()
         t_2a_start = time.perf_counter()
         step2a_latency_ms: int = 0
         step2b_latency_ms: int = 0
 
         try:
-            catalyst = await self._router.extract_catalyst_step2a(anomaly)
+            extract_fn = self._router.extract_catalyst_step2a
+            try:
+                sig = inspect.signature(extract_fn)
+                accepts_memory = "recent_trades_memory" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_memory = False
+
+            if accepts_memory:
+                catalyst = await extract_fn(
+                    anomaly, recent_trades_memory=recent_trades_memory
+                )
+            else:
+                catalyst = await extract_fn(anomaly)
             router_2a_ms = getattr(self._router, "last_step2a_latency_ms", None)
             step2a_latency_ms = (
                 int(router_2a_ms)
@@ -524,12 +676,13 @@ class Gate2AIVerifier:
             total_latency_ms = max(
                 0, int(round((time.perf_counter() - t_total_start) * 1000.0))
             )
-            err_msg = f"Step 2A xAI extraction failed: {type(exc).__name__}: {exc}"
+            step2a_label = getattr(self._router, "active_step2a_model", "step2a")
+            err_msg = f"Step 2A ({step2a_label}) extraction failed: {type(exc).__name__}: {exc}"
             vetoed = self.build_fail_closed_veto(anomaly, err_msg).model_copy(
                 update={"ai_latency_ms": total_latency_ms}
             )
             raw_json = self._build_audit_envelope_json(
-                provider="grok-4.7-step2a-error",
+                provider=f"{step2a_label}-step2a-error",
                 verification=vetoed,
                 error_detail=err_msg,
                 ai_latency_ms=total_latency_ms,
@@ -628,11 +781,15 @@ class Gate2AIVerifier:
                     step2b_latency_ms=step2b_latency_ms,
                 )
             except Exception as gem_exc:
+                fb_provider = getattr(
+                    self._router, "active_step2b_fallback_provider", "deepseek-flash"
+                )
                 logger.warning(
                     "[WARN] Gate 2 Step 2B gemini-decision-1 failed for %s (%s); "
-                    "falling back to grok-4.7 Prosecutor: %s",
+                    "falling back to %s Prosecutor: %s",
                     anomaly.symbol_or_market_id,
                     anomaly.anomaly_id,
+                    fb_provider,
                     gem_exc,
                 )
 
@@ -657,8 +814,11 @@ class Gate2AIVerifier:
                     catalyst=catalyst,
                     raw_result=raw_verification,
                 ).model_copy(update={"ai_latency_ms": total_latency_ms})
+                fb_provider = getattr(
+                    self._router, "active_step2b_fallback_provider", "deepseek-flash"
+                )
                 raw_json = self._build_audit_envelope_json(
-                    provider="grok-4.7",
+                    provider=fb_provider,
                     verification=validated,
                     catalyst=catalyst,
                     ai_latency_ms=total_latency_ms,

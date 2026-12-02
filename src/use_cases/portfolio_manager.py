@@ -167,17 +167,17 @@ class PortfolioManager:
                 trade.model_copy(update={"filled_units": remaining_units})
             )
 
-    EXTREME_BREAKOUT_MIN_RVOL: Decimal = Decimal("3.5")
-    EXTREME_BREAKOUT_MIN_ABS_OI_DELTA_1H: Decimal = Decimal("0.06")
+    EXTREME_BREAKOUT_MIN_RVOL: Decimal = Decimal("3.2")
+    EXTREME_BREAKOUT_MIN_ABS_OI_DELTA_1H: Decimal = Decimal("0.05")
 
     @classmethod
     def is_extreme_hyperliquid_breakout(cls, anomaly: MarketAnomalyDTO) -> bool:
         """
         Identifies high-conviction Hyperliquid breakouts eligible to bypass the routine
-        hourly pacing cap and access reserved daily AI slots:
+        per-symbol cooldown, hourly pacing cap, and access reserved daily AI slots:
         - venue == VenueType.HYPERLIQUID
-        - rvol_ratio >= 3.5
-        - abs(oi_delta_1h_pct) >= 0.06
+        - rvol_ratio >= 3.2
+        - abs(oi_delta_1h_pct) >= 0.05
         """
         if anomaly.venue != VenueType.HYPERLIQUID:
             return False
@@ -323,7 +323,7 @@ class PortfolioManager:
             )
             return []
 
-        # Layer 2: Per-Symbol Cooldown (180 minutes, venue-scoped)
+        # Layer 2: Per-Symbol Cooldown (default 90m, bypassed for extreme HL breakouts RVOL>=3.2 & |OI_1h|>=5%)
         cooldown_cutoff_iso = (
             ref_now - timedelta(minutes=self._settings.anomaly_cooldown_minutes)
         ).isoformat()
@@ -343,12 +343,21 @@ class PortfolioManager:
                     venue=anom.venue,
                 )
                 if recently_evaluated:
-                    logger.info(
-                        "[INFO] Pre-Gate-2 Shield: Skipping %s (within %dm cooldown window).",
-                        anom.symbol_or_market_id,
-                        self._settings.anomaly_cooldown_minutes,
-                    )
-                    continue
+                    if self.is_extreme_hyperliquid_breakout(anom):
+                        logger.info(
+                            "[INFO] Pre-Gate-2 Shield: Extreme HL breakout %s (RVOL=%.2fx, |OI_1h|=%.2f%%) bypassing %dm cooldown window.",
+                            anom.symbol_or_market_id,
+                            anom.rvol_ratio,
+                            abs(anom.oi_delta_1h_pct or 0.0) * 100.0,
+                            self._settings.anomaly_cooldown_minutes,
+                        )
+                    else:
+                        logger.info(
+                            "[INFO] Pre-Gate-2 Shield: Skipping %s (within %dm cooldown window).",
+                            anom.symbol_or_market_id,
+                            self._settings.anomaly_cooldown_minutes,
+                        )
+                        continue
             seen_keys.add(key)
             cooldown_passed.append(anom)
 

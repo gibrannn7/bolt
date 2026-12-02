@@ -451,8 +451,8 @@ class Gate1QuantFilter:
     """
 
     MIN_HL_24H_VOLUME_USD: Decimal = Decimal("2000000")
-    MIN_RVOL_RATIO: float = 2.2
-    MIN_OI_DELTA_1H_PCT: float = 0.03
+    MIN_RVOL_RATIO: float = 1.8
+    MIN_OI_DELTA_1H_PCT: float = 0.02
     MIN_OI_DELTA_15M_EXHAUSTION_PCT: float = -0.03
     MIN_CLOSED_CANDLES: int = 21
     EARLY_UTC_SESSION_MIN_BARS: int = 8
@@ -478,6 +478,7 @@ class Gate1QuantFilter:
     MIN_PM_PRICE_SHIFT_1H: Decimal = Decimal("0.025")
     MIN_PM_MAJOR_PRICE_SHIFT_1H: Decimal = Decimal("0.050")
     MIN_PM_VOLUME_DELTA_1H_USD: Decimal = Decimal("5000")
+    MIN_PM_MAJOR_SHIFT_VOLUME_DELTA_1H_USD: Decimal = Decimal("2000")
     MIN_PM_TURNOVER_RATIO: Decimal = Decimal("1.5")
 
     @staticmethod
@@ -493,8 +494,8 @@ class Gate1QuantFilter:
         polymarket_client: Optional[PolymarketVenueAdapter] = None,
         pm_snapshot_repo: Optional[PolymarketSnapshotRepositoryProtocol] = None,
         max_concurrent_candles: int = 3,
-        hl_min_rvol: Optional[float] = None,
-        hl_min_oi_delta_1h: Optional[float] = None,
+        hl_min_rvol: Optional[float | Decimal] = None,
+        hl_min_oi_delta_1h: Optional[float | Decimal] = None,
     ) -> None:
         self._hl_client = hyperliquid_client
         self._pm_client = polymarket_client
@@ -905,7 +906,11 @@ class Gate1QuantFilter:
                     str(round(volume_24h_1h_ago, 6))
                 )
 
-        has_major_odds_shift = abs_price_delta >= self.MIN_PM_MAJOR_PRICE_SHIFT_1H
+        has_major_odds_shift = (
+            abs_price_delta >= self.MIN_PM_MAJOR_PRICE_SHIFT_1H
+            and resolved_vol_1h_delta is not None
+            and resolved_vol_1h_delta >= self.MIN_PM_MAJOR_SHIFT_VOLUME_DELTA_1H_USD
+        )
         has_confirmed_odds_and_volume = (
             abs_price_delta >= self.MIN_PM_PRICE_SHIFT_1H
             and resolved_vol_1h_delta is not None

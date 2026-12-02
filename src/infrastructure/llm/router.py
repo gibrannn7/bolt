@@ -2,8 +2,10 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence
+from urllib.parse import urlparse
 import httpx
 
 from src.config.settings import Settings, redact_secrets
@@ -21,6 +23,7 @@ from src.infrastructure.llm.prompts import (
     STEP2B_JSON_SCHEMA,
     THESIS_QUALITY_RUBRIC_ANCHORS,
     build_gemini_decision_questions,
+    build_step2a_system_prompt,
     build_step2a_user_prompt,
     build_step2b_masked_user_payload,
     build_step2b_system_prompt,
@@ -30,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _MAX_RETRY_AFTER_SEC = 30.0
+_THINK_BLOCK_RE = re.compile(r"(?is)<think>(.*?)</think>")
 
 
 class XAIResponsesRouter(LLMRouterAdapter):
@@ -59,6 +63,10 @@ class XAIResponsesRouter(LLMRouterAdapter):
         self.last_step2b_latency_ms: Optional[int] = None
 
     @property
+    def deepseek_api_key(self) -> str:
+        return self._settings.get_deepseek_api_key()
+
+    @property
     def xai_api_key(self) -> str:
         return self._settings.get_xai_api_key()
 
@@ -69,6 +77,10 @@ class XAIResponsesRouter(LLMRouterAdapter):
     @property
     def execution_mode(self) -> ExecutionMode:
         return self._settings.execution_mode
+
+    @property
+    def active_step2b_fallback_provider(self) -> str:
+        return self._settings.xai_model
 
     async def close(self) -> None:
         if not self._external_client:
@@ -259,6 +271,7 @@ class XAIResponsesRouter(LLMRouterAdapter):
         anomaly: MarketAnomalyDTO,
         model: str = "grok-4.7",
         effort: str = "low",
+        recent_trades_memory: Optional[str] = None,
     ) -> Dict[str, Any]:
         return {
             "model": model,
@@ -269,7 +282,12 @@ class XAIResponsesRouter(LLMRouterAdapter):
             ],
             "input": [
                 {"role": "system", "content": STEP2A_SYSTEM_PROMPT},
-                {"role": "user", "content": build_step2a_user_prompt(anomaly)},
+                {
+                    "role": "user",
+                    "content": build_step2a_user_prompt(
+                        anomaly, recent_trades_memory=recent_trades_memory
+                    ),
+                },
             ],
             "text": {
                 "format": {
@@ -511,11 +529,13 @@ class XAIResponsesRouter(LLMRouterAdapter):
     async def extract_catalyst_step2a(
         self,
         anomaly: MarketAnomalyDTO,
+        recent_trades_memory: Optional[str] = None,
     ) -> CatalystExtractionDTO:
         payload = self.build_step2a_request_payload(
             anomaly=anomaly,
             model=self._settings.xai_model,
             effort=self._settings.xai_search_effort,
+            recent_trades_memory=recent_trades_memory,
         )
         t0 = time.perf_counter()
         try:
@@ -608,4 +628,523 @@ class XAIResponsesRouter(LLMRouterAdapter):
             )
 
 
-LLMRouter = XAIResponsesRouter
+DEEPSEEK_STEP2A_TOOLS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": (
+                "Search live web and crypto/news sources via DeepSeek Search API for "
+                "breaking events, exploits, delistings, unlocks, whale dumps, or event news."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Concise search query (1 to 128 characters).",
+                    },
+                    "count": {
+                        "type": "integer",
+                        "description": "Maximum search results to return (1 to 5).",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": (
+                "Fetch a specific HTTP/HTTPS URL and return clean Markdown text via DeepSeek Fetch API."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "HTTP or HTTPS URL to fetch.",
+                    },
+                },
+                "required": ["url"],
+            },
+        },
+    },
+]
+
+
+class DeepSeekRouter(XAIResponsesRouter):
+    """
+    Primary BOLT Gate 2 LLM Router using DeepSeek-V4.1-Flash (API model ID `deepseek-flash`):
+    - Step 2A (Primary): Stateless `POST {deepseek_base_url}/v1/chat/completions` with capped
+      `web_search` / `web_fetch` tool execution loop (`deepseek_max_search_calls` max, read
+      timeout 120.0s, no retries on timeout/4xx) and `reasoning_content` / `<think>` capture.
+    - Step 2B (Primary): Google AI Studio Free Tier `gemini-decision-1` (`POST /v1beta/decisions`).
+    - Step 2B (Fallback): Stateless `deepseek-flash` Red-Team Prosecutor (JSON mode).
+    - Legacy Compatibility: Falls back transparently to `XAIResponsesRouter` if `DEEPSEEK_API_KEY`
+      is unset while `XAI_API_KEY` is configured.
+    """
+
+    MAX_AUDIT_REASONING_TRACE_CHARS: int = 2500
+    MAX_TOOL_RESULT_CHARS: int = 3500
+
+    def __init__(
+        self,
+        settings: Settings,
+        http_client: Optional[httpx.AsyncClient] = None,
+        max_retries: int = 3,
+        base_backoff_sec: float = 0.5,
+    ) -> None:
+        client = http_client or httpx.AsyncClient(
+            timeout=httpx.Timeout(120.0, connect=10.0),
+        )
+        super().__init__(
+            settings=settings,
+            http_client=client,
+            max_retries=max_retries,
+            base_backoff_sec=base_backoff_sec,
+        )
+        self._external_client = http_client is not None
+        self.last_tool_calls_used: int = 0
+
+    def _is_deepseek_active(self) -> bool:
+        key = self._settings.get_deepseek_api_key()
+        return bool(key) and key.upper() != "MOCK"
+
+    @property
+    def active_step2a_model(self) -> str:
+        return (
+            self._settings.deepseek_model
+            if self._is_deepseek_active()
+            else self._settings.xai_model
+        )
+
+    @property
+    def active_step2b_fallback_provider(self) -> str:
+        return (
+            self._settings.deepseek_model
+            if self._is_deepseek_active()
+            else self._settings.xai_model
+        )
+
+    def _deepseek_headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._settings.get_deepseek_api_key()}",
+            "Content-Type": "application/json",
+        }
+
+    def _deepseek_chat_url(self) -> str:
+        base = self._settings.deepseek_base_url.rstrip("/")
+        if base.endswith("/v1"):
+            return f"{base}/chat/completions"
+        return f"{base}/v1/chat/completions"
+
+    def _deepseek_tool_url(self, tool_path: str) -> str:
+        base = self._settings.deepseek_base_url.rstrip("/")
+        cleaned = tool_path.lstrip("/")
+        if base.endswith("/v1"):
+            return f"{base}/{cleaned}"
+        return f"{base}/v1/{cleaned}"
+
+    @classmethod
+    def _extract_content_and_reasoning(
+        cls,
+        message: Dict[str, Any],
+    ) -> tuple[str, str]:
+        """
+        Extracts both OpenAI-compatible `reasoning_content` and inline `<think>...</think>`
+        blocks from an assistant message, returning `(clean_content, merged_reasoning)`.
+        """
+        reasoning_parts: List[str] = []
+        raw_rc = message.get("reasoning_content")
+        if isinstance(raw_rc, str) and raw_rc.strip():
+            reasoning_parts.append(raw_rc.strip())
+
+        raw_content = message.get("content")
+        content_str = raw_content if isinstance(raw_content, str) else ""
+        if content_str:
+            think_matches = _THINK_BLOCK_RE.findall(content_str)
+            for blk in think_matches:
+                cleaned_blk = blk.strip()
+                if cleaned_blk:
+                    reasoning_parts.append(cleaned_blk)
+            content_str = _THINK_BLOCK_RE.sub("", content_str).strip()
+
+        clean_content = cls._strip_markdown_fences(content_str)
+        merged_reasoning = "\n".join(reasoning_parts).strip()
+        return clean_content, merged_reasoning
+
+    @classmethod
+    def _extract_json_object(cls, raw_text: str) -> str:
+        cleaned = cls._strip_markdown_fences(raw_text)
+        if not cleaned:
+            raise ValueError("[ERROR] Empty content returned by DeepSeek chat completion")
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                return cleaned
+        except ValueError:
+            pass
+
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            candidate = cleaned[start : end + 1]
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return candidate
+        raise ValueError("[ERROR] Could not extract valid JSON object from DeepSeek response")
+
+    @classmethod
+    def _merge_reasoning_trace(
+        cls,
+        existing_trace: str,
+        reasoning_chunks: Sequence[str],
+        max_chars: int = MAX_AUDIT_REASONING_TRACE_CHARS,
+    ) -> str:
+        parts: List[str] = []
+        base = (existing_trace or "").strip()
+        if base:
+            parts.append(base)
+        for chunk in reasoning_chunks:
+            c_clean = (chunk or "").strip()
+            if c_clean and c_clean not in parts:
+                parts.append(c_clean)
+        merged = "\n---\n".join(parts)
+        if len(merged) > max_chars:
+            return merged[:max_chars]
+        return merged
+
+    @staticmethod
+    def build_deepseek_step2a_messages(
+        anomaly: MarketAnomalyDTO,
+        max_search_calls: int = 2,
+        recent_trades_memory: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Creates a fresh, stateless 2-message prompt array (zero history compounding)."""
+        return [
+            {
+                "role": "system",
+                "content": build_step2a_system_prompt(
+                    venue=anomaly.venue,
+                    max_search_calls=max_search_calls,
+                ),
+            },
+            {
+                "role": "user",
+                "content": build_step2a_user_prompt(
+                    anomaly,
+                    recent_trades_memory=recent_trades_memory,
+                ),
+            },
+        ]
+
+    @staticmethod
+    def build_deepseek_step2a_payload(
+        messages: List[Dict[str, Any]],
+        model: str = "deepseek-flash",
+        include_tools: bool = True,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.1,
+        }
+        if include_tools:
+            payload["tools"] = DEEPSEEK_STEP2A_TOOLS
+            payload["tool_choice"] = "auto"
+        else:
+            payload["response_format"] = {"type": "json_object"}
+        return payload
+
+    @staticmethod
+    def build_deepseek_step2b_payload(
+        anomaly: MarketAnomalyDTO,
+        catalyst: CatalystExtractionDTO,
+        model: str = "deepseek-flash",
+    ) -> Dict[str, Any]:
+        """Creates a fresh, stateless Step 2B Red-Team Prosecutor fallback payload (no tools)."""
+        return {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": build_step2b_system_prompt(anomaly.venue)},
+                {
+                    "role": "user",
+                    "content": build_step2b_masked_user_payload(anomaly, catalyst),
+                },
+            ],
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+        }
+
+    async def _execute_deepseek_tool(
+        self,
+        fn_name: str,
+        raw_arguments: Any,
+    ) -> str:
+        """Executes a single DeepSeek `web_search` or `web_fetch` tool call safely."""
+        args: Dict[str, Any] = {}
+        if isinstance(raw_arguments, dict):
+            args = raw_arguments
+        elif isinstance(raw_arguments, str) and raw_arguments.strip():
+            try:
+                parsed = json.loads(raw_arguments)
+                if isinstance(parsed, dict):
+                    args = parsed
+            except ValueError:
+                return json.dumps({"error": "Invalid JSON tool arguments"})
+
+        normalized_name = fn_name.strip().lower()
+        try:
+            if normalized_name in ("web_search", "deepseek_web_search"):
+                query = str(args.get("query") or "").strip()[:128]
+                if not query:
+                    return json.dumps({"error": "Missing required search query"})
+                raw_count = args.get("count", 5)
+                try:
+                    count = min(5, max(1, int(raw_count)))
+                except (TypeError, ValueError):
+                    count = 5
+                data = await self._post_json(
+                    url=self._deepseek_tool_url("tools/search"),
+                    headers=self._deepseek_headers(),
+                    payload={"query": query, "count": count, "need_content": False},
+                    provider_label="DeepSeek Search Tool",
+                )
+                raw_results = data.get("results")
+                compact_results: List[Dict[str, Any]] = []
+                if isinstance(raw_results, list):
+                    for item in raw_results[:5]:
+                        if not isinstance(item, dict):
+                            continue
+                        compact_results.append(
+                            {
+                                "title": str(item.get("title") or "")[:160],
+                                "url": str(item.get("url") or "")[:300],
+                                "date": item.get("date"),
+                                "snippet": str(
+                                    item.get("summary") or item.get("snippet") or ""
+                                )[:360],
+                            }
+                        )
+                out = json.dumps({"results": compact_results}, ensure_ascii=True)
+                return out[: self.MAX_TOOL_RESULT_CHARS]
+
+            if normalized_name in ("web_fetch", "deepseek_read_url"):
+                url = str(args.get("url") or "").strip()[:8192]
+                parsed_url = urlparse(url)
+                if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+                    return json.dumps({"error": "Invalid HTTP/HTTPS URL"})
+                if parsed_url.username or parsed_url.password or "@" in parsed_url.netloc:
+                    return json.dumps({"error": "URL credentials are not allowed"})
+                data = await self._post_json(
+                    url=self._deepseek_tool_url("tools/fetch"),
+                    headers=self._deepseek_headers(),
+                    payload={"url": url},
+                    provider_label="DeepSeek Fetch Tool",
+                )
+                out = json.dumps(
+                    {
+                        "title": str(data.get("title") or "")[:200],
+                        "content": str(data.get("content") or "")[:3000],
+                    },
+                    ensure_ascii=True,
+                )
+                return out[: self.MAX_TOOL_RESULT_CHARS]
+
+            return json.dumps({"error": f"Unsupported tool: {fn_name}"})
+        except Exception as exc:
+            redacted = redact_secrets(
+                f"{type(exc).__name__}: {exc}",
+                extra_secrets=self._settings.iter_secret_values(),
+            )
+            logger.warning("[WARN] DeepSeek tool '%s' execution failed: %s", fn_name, redacted)
+            return json.dumps({"error": redacted[:400]})
+
+    @classmethod
+    def _extract_choice_message(cls, response_json: Dict[str, Any]) -> Dict[str, Any]:
+        choices = response_json.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ValueError("[ERROR] DeepSeek chat completion response missing choices")
+        first = choices[0]
+        if not isinstance(first, dict) or not isinstance(first.get("message"), dict):
+            raise ValueError("[ERROR] DeepSeek chat completion choice missing message object")
+        return dict(first["message"])
+
+    async def extract_catalyst_step2a(
+        self,
+        anomaly: MarketAnomalyDTO,
+        recent_trades_memory: Optional[str] = None,
+    ) -> CatalystExtractionDTO:
+        if not self._is_deepseek_active():
+            return await super().extract_catalyst_step2a(
+                anomaly,
+                recent_trades_memory=recent_trades_memory,
+            )
+
+        max_tools = max(0, int(self._settings.deepseek_max_search_calls))
+        messages = self.build_deepseek_step2a_messages(
+            anomaly=anomaly,
+            max_search_calls=max_tools,
+            recent_trades_memory=recent_trades_memory,
+        )
+        tool_calls_used = 0
+        reasoning_chunks: List[str] = []
+        self.last_tool_calls_used = 0
+        t0 = time.perf_counter()
+
+        try:
+            max_turns = max_tools + 2
+            for _ in range(max_turns):
+                include_tools = tool_calls_used < max_tools
+                payload = self.build_deepseek_step2a_payload(
+                    messages=messages,
+                    model=self._settings.deepseek_model,
+                    include_tools=include_tools,
+                )
+                response_json = await self._post_json(
+                    url=self._deepseek_chat_url(),
+                    headers=self._deepseek_headers(),
+                    payload=payload,
+                    provider_label="DeepSeek Chat Step 2A",
+                )
+                msg = self._extract_choice_message(response_json)
+                clean_content, turn_reasoning = self._extract_content_and_reasoning(msg)
+                if turn_reasoning:
+                    reasoning_chunks.append(turn_reasoning)
+
+                tool_calls = msg.get("tool_calls")
+                if isinstance(tool_calls, list) and tool_calls:
+                    assistant_msg: Dict[str, Any] = {
+                        "role": "assistant",
+                        "content": msg.get("content") or "",
+                        "tool_calls": tool_calls,
+                    }
+                    if isinstance(msg.get("reasoning_content"), str):
+                        assistant_msg["reasoning_content"] = msg["reasoning_content"]
+                    messages.append(assistant_msg)
+
+                    for idx, tc in enumerate(tool_calls):
+                        tc_dict = tc if isinstance(tc, dict) else {}
+                        tc_id = str(tc_dict.get("id") or f"call_{tool_calls_used}_{idx}")
+                        fn_obj = tc_dict.get("function")
+                        fn_name = (
+                            str(fn_obj.get("name") or "")
+                            if isinstance(fn_obj, dict)
+                            else ""
+                        )
+                        fn_args = (
+                            fn_obj.get("arguments")
+                            if isinstance(fn_obj, dict)
+                            else "{}"
+                        )
+                        if tool_calls_used < max_tools:
+                            tool_calls_used += 1
+                            tool_output = await self._execute_deepseek_tool(fn_name, fn_args)
+                        else:
+                            tool_output = json.dumps(
+                                {
+                                    "error": (
+                                        f"Tool search budget exhausted ({max_tools} calls max). "
+                                        "Return the final JSON object immediately."
+                                    )
+                                }
+                            )
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "content": tool_output,
+                            }
+                        )
+                    continue
+
+                raw_json_str = self._extract_json_object(clean_content)
+                parsed_obj = json.loads(raw_json_str)
+                if not isinstance(parsed_obj, dict):
+                    raise ValueError("[ERROR] Step 2A DeepSeek output must be a JSON object")
+                parsed_obj.setdefault("bull_arguments", [])
+                parsed_obj.setdefault("bear_flaws_detected", [])
+                parsed_obj.setdefault("audit_reasoning_trace", "")
+                parsed_obj.setdefault("earliest_post_timestamp_utc", "")
+                parsed_obj.setdefault("age_in_minutes", 0)
+                parsed_obj.setdefault("verifiable_source_urls", [])
+                parsed_obj.setdefault("is_recycled_or_old_news", False)
+                parsed_obj.setdefault("is_hazard_or_trap", False)
+
+                merged_trace = self._merge_reasoning_trace(
+                    existing_trace=str(parsed_obj.get("audit_reasoning_trace") or ""),
+                    reasoning_chunks=reasoning_chunks,
+                    max_chars=self.MAX_AUDIT_REASONING_TRACE_CHARS,
+                )
+                parsed_obj["audit_reasoning_trace"] = merged_trace
+                self.last_tool_calls_used = tool_calls_used
+                return CatalystExtractionDTO.model_validate(parsed_obj)
+
+            raise ValueError(
+                "[ERROR] DeepSeek Step 2A exhausted maximum completion turns without final JSON"
+            )
+        finally:
+            self.last_tool_calls_used = tool_calls_used
+            self.last_step2a_latency_ms = max(
+                0, int(round((time.perf_counter() - t0) * 1000.0))
+            )
+            logger.info(
+                "[INFO] AI Step 2A (%s) latency_ms=%d tool_calls=%d symbol=%s",
+                self._settings.deepseek_model,
+                self.last_step2a_latency_ms,
+                tool_calls_used,
+                anomaly.symbol_or_market_id,
+            )
+
+    async def run_red_team_step2b(
+        self,
+        anomaly: MarketAnomalyDTO,
+        catalyst: CatalystExtractionDTO,
+    ) -> tuple[AIVerificationResultDTO, str]:
+        if not self._is_deepseek_active():
+            return await super().run_red_team_step2b(anomaly, catalyst)
+
+        payload = self.build_deepseek_step2b_payload(
+            anomaly=anomaly,
+            catalyst=catalyst,
+            model=self._settings.deepseek_model,
+        )
+        t0 = time.perf_counter()
+        try:
+            response_json = await self._post_json(
+                url=self._deepseek_chat_url(),
+                headers=self._deepseek_headers(),
+                payload=payload,
+                provider_label="DeepSeek Chat Step 2B",
+            )
+            msg = self._extract_choice_message(response_json)
+            clean_content, turn_reasoning = self._extract_content_and_reasoning(msg)
+            raw_json_str = self._extract_json_object(clean_content)
+            parsed_obj = json.loads(raw_json_str)
+            if not isinstance(parsed_obj, dict):
+                raise ValueError("[ERROR] Step 2B DeepSeek output must be a JSON object")
+            parsed_obj.setdefault("anomaly_id", anomaly.anomaly_id)
+            dto = AIVerificationResultDTO.model_validate(parsed_obj)
+            if turn_reasoning:
+                audit_obj = dict(parsed_obj)
+                audit_obj["reasoning_content"] = turn_reasoning[
+                    : self.MAX_AUDIT_REASONING_TRACE_CHARS
+                ]
+                return dto, json.dumps(audit_obj, sort_keys=True)
+            return dto, raw_json_str
+        finally:
+            self.last_step2b_latency_ms = max(
+                0, int(round((time.perf_counter() - t0) * 1000.0))
+            )
+            logger.info(
+                "[INFO] AI Step 2B (%s fallback) latency_ms=%d symbol=%s",
+                self._settings.deepseek_model,
+                self.last_step2b_latency_ms,
+                anomaly.symbol_or_market_id,
+            )
+
+
+LLMRouter = DeepSeekRouter
