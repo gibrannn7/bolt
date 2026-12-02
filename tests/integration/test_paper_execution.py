@@ -112,7 +112,10 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
             assert approved_order.symbol_or_market_id == "HYPE"
             assert approved_order.stop_loss_price == Decimal("23.2")
             assert approved_order.take_profit_price == Decimal("28.6")
-            assert approved_order.position_size_usd == Decimal("27.75")
+            # BOLT v2.0 TIER_3_HIGH (1.25x risk = $2.50 / $1.80 = 1.38 units -> $34.50 notional)
+            assert approved_order.conviction_tier == "TIER_3_HIGH"
+            assert approved_order.risk_multiplier == Decimal("1.25")
+            assert approved_order.position_size_usd == Decimal("34.50")
 
             open_trades = await orchestrator.trade_repo.list_open_trades()
             assert len(open_trades) == 1

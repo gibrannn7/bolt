@@ -2,7 +2,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field
-from src.domain.enums import ExecutionMode, OrderStatus, SignalDirection, VenueType
+from src.domain.enums import (
+    ExecutionMode,
+    OrderStatus,
+    SignalDirection,
+    StrategyType,
+    VenueType,
+)
 
 
 class MarketAnomalyDTO(BaseModel):
@@ -88,11 +94,43 @@ class MarketAnomalyDTO(BaseModel):
     )
     clv_ratio: Optional[float] = Field(
         None,
-        description="Directional Close Location Value ratio on trigger 15m candle",
+        description="Directional Close Location Value ratio on trigger 15m candle (raw for LONG, 1 - raw for SHORT)",
+    )
+    raw_clv_ratio: Optional[Decimal] = Field(
+        None,
+        description="Uninverted Close Location Value (close - low) / (high - low) in [0, 1]",
     )
     pm_price_delta_1h: Optional[float] = Field(
         None,
         description="Polymarket 1h YES midpoint price shift",
+    )
+    strategy_type: StrategyType = Field(
+        StrategyType.MOMENTUM_BREAKOUT,
+        description="Quant strategy regime (MOMENTUM_BREAKOUT, MEAN_REVERSION_SQUEEZE, POLY_EVENT_SNIPER, POLY_STRUCTURAL_ARB)",
+    )
+    quant_composite_score: Decimal = Field(
+        Decimal("0"),
+        description="Deterministic Gate 1 composite score on [0, 100] scale",
+    )
+    trigger_candle_close_ts_ms: Optional[int] = Field(
+        None,
+        description="Trigger 15m candle close timestamp (epoch ms) for same-candle anti-duplicate locking",
+    )
+    daily_vwap_price: Optional[Decimal] = Field(
+        None,
+        description="Daily UTC VWAP price at Gate 1 detection (used for mean-reversion TP targeting)",
+    )
+    best_ask_yes: Optional[Decimal] = Field(
+        None,
+        description="Polymarket CLOB top-of-book YES ask price for structural arbitrage",
+    )
+    best_ask_no: Optional[Decimal] = Field(
+        None,
+        description="Polymarket CLOB top-of-book NO ask price for structural arbitrage",
+    )
+    arb_top_book_depth_usd: Optional[Decimal] = Field(
+        None,
+        description="Minimum top-of-book USD liquidity across Polymarket YES and NO asks",
     )
 
 
@@ -138,6 +176,23 @@ class AIVerificationResultDTO(BaseModel):
         ge=0,
         description="Total Gate 2 AI wall-clock latency in milliseconds",
     )
+    ev_r: Optional[float] = Field(
+        None,
+        description="Expected Value in R-multiples net of fee/slippage friction",
+    )
+    conviction_tier: str = Field(
+        "TIER_2_FULL",
+        description="EV-driven conviction tier: NONE | TIER_1_HALF | TIER_2_FULL | TIER_3_HIGH",
+    )
+    risk_multiplier: Decimal = Field(
+        Decimal("1.00"),
+        ge=Decimal("0"),
+        le=Decimal("2.0"),
+        description="Dynamic Gate 3 risk multiplier: 0.00, 0.50, 1.00, or 1.25",
+    )
+
+
+Gate2VerdictDTO = AIVerificationResultDTO
 
 
 class ApprovedOrderDTO(BaseModel):
@@ -184,6 +239,22 @@ class ApprovedOrderDTO(BaseModel):
     bid_ask_spread: Decimal = Field(
         Decimal("0.0"),
         description="Observed bid-ask spread at approval time for slippage accounting",
+    )
+    strategy_type: StrategyType = Field(
+        StrategyType.MOMENTUM_BREAKOUT,
+        description="Strategy engine that generated this approved order",
+    )
+    trailing_be_multiplier: Optional[Decimal] = Field(
+        None,
+        description="Optional per-strategy trailing breakeven trigger multiple of 1R stop distance",
+    )
+    conviction_tier: str = Field(
+        "TIER_2_FULL",
+        description="Gate 2 EV conviction tier used for sizing",
+    )
+    risk_multiplier: Decimal = Field(
+        Decimal("1.00"),
+        description="Dynamic risk multiplier applied to base equity risk",
     )
 
 
@@ -283,6 +354,7 @@ class TradeRecordDTO(BaseModel):
     tp_order_id: Optional[str] = None
     cloid: Optional[str] = None
     filled_units: Optional[Decimal] = None
+    strategy_type: StrategyType = StrategyType.MOMENTUM_BREAKOUT
 
 
 class PendingApprovalDTO(BaseModel):
@@ -360,6 +432,10 @@ class PolymarketCandidateDTO(BaseModel):
     hours_to_resolution: float
     minimum_tick_size: Decimal = Decimal("0.01")
     neg_risk: bool = False
+    best_ask_yes: Optional[Decimal] = None
+    best_ask_no: Optional[Decimal] = None
+    ask_depth_yes_usd: Optional[Decimal] = None
+    ask_depth_no_usd: Optional[Decimal] = None
 
 
 class CircuitBreakerStateDTO(BaseModel):

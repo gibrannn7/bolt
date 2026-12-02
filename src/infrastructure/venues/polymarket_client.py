@@ -54,7 +54,7 @@ class PolymarketClient(PolymarketVenueAdapter):
 
     BATCH_LIMIT: int = 500
     DEFAULT_MAX_PAGES: int = 5
-    MIN_NET_EDGE: Decimal = Decimal("0.12")
+    MIN_NET_EDGE: Decimal = Decimal("0.06")
     SELL_PROTECTIVE_FLOOR_PCT: Decimal = Decimal("0.95")
 
     def __init__(
@@ -503,6 +503,99 @@ class PolymarketClient(PolymarketVenueAdapter):
         resp = await self._request_json("GET", url, params={"token_id": token_id})
         return dict(resp) if isinstance(resp, dict) else {}
 
+    async def fetch_order_books_batch(
+        self,
+        token_ids: List[str],
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Batch-fetches Polymarket CLOB order books (`POST /books`) for YES/NO token IDs
+        used by Mode 1 (`POLY_STRUCTURAL_ARB`) detection. Returns `{token_id: book_dict}`.
+        """
+        if not token_ids:
+            return {}
+        url = f"{self._settings.polymarket_clob_url.rstrip('/')}/books"
+        books: Dict[str, Dict[str, Any]] = {}
+        for i in range(0, len(token_ids), self.BATCH_LIMIT):
+            chunk = token_ids[i : i + self.BATCH_LIMIT]
+            payload = [{"token_id": tid} for tid in chunk]
+            resp = await self._request_json("POST", url, json_body=payload)
+            if isinstance(resp, list):
+                for idx, item in enumerate(resp):
+                    if not isinstance(item, dict):
+                        continue
+                    tid = str(
+                        item.get("asset_id")
+                        or item.get("token_id")
+                        or (chunk[idx] if idx < len(chunk) else "")
+                    ).strip()
+                    if tid:
+                        books[tid] = item
+            elif isinstance(resp, dict):
+                for tid, item in resp.items():
+                    if isinstance(item, dict):
+                        books[str(tid)] = item
+        return books
+
+    async def enrich_candidates_with_arb_books(
+        self,
+        candidates: List[PolymarketCandidateDTO],
+    ) -> List[PolymarketCandidateDTO]:
+        """
+        Populates `best_ask_yes`, `best_ask_no`, `ask_depth_yes_usd`, and `ask_depth_no_usd`
+        from CLOB orderbooks for candidates that do not already carry top-of-book ask data.
+        Fails softly if `/books` is unavailable so Event Sniper scanning is never disrupted.
+        """
+        to_fetch: List[PolymarketCandidateDTO] = [
+            c
+            for c in candidates
+            if (c.best_ask_yes is None or c.best_ask_no is None)
+            and c.yes_token_id
+            and c.no_token_id
+            and (c.yes_price + c.no_price) <= Decimal("1.02")
+        ]
+        if not to_fetch:
+            return list(candidates)
+
+        token_ids: List[str] = []
+        seen: set[str] = set()
+        for c in to_fetch:
+            for tid in (c.yes_token_id, c.no_token_id):
+                if tid not in seen:
+                    seen.add(tid)
+                    token_ids.append(tid)
+
+        try:
+            books = await self.fetch_order_books_batch(token_ids)
+        except Exception as exc:
+            logger.debug(
+                "[INFO] Polymarket /books structural-arb enrichment skipped: %s", exc
+            )
+            return list(candidates)
+
+        enriched: List[PolymarketCandidateDTO] = []
+        for c in candidates:
+            if c.best_ask_yes is not None and c.best_ask_no is not None:
+                enriched.append(c)
+                continue
+            yes_book = books.get(c.yes_token_id)
+            no_book = books.get(c.no_token_id)
+            if yes_book is None or no_book is None:
+                enriched.append(c)
+                continue
+            ask_yes, _, depth_yes = self._extract_best_ask_bid_with_depth(yes_book)
+            ask_no, _, depth_no = self._extract_best_ask_bid_with_depth(no_book)
+            enriched.append(
+                c.model_copy(
+                    update={
+                        "best_ask_yes": ask_yes,
+                        "best_ask_no": ask_no,
+                        "ask_depth_yes_usd": depth_yes,
+                        "ask_depth_no_usd": depth_no,
+                    }
+                )
+            )
+        return enriched
+
     async def fetch_positions(
         self,
         user_address: Optional[str] = None,
@@ -720,31 +813,60 @@ class PolymarketClient(PolymarketVenueAdapter):
         return exchange_order_id, status
 
     @staticmethod
-    def _extract_best_ask_bid(
+    def _extract_best_ask_bid_with_depth(
         book: Dict[str, Any],
-    ) -> tuple[Optional[Decimal], Optional[Decimal]]:
-        """Extracts best (lowest) ask and best (highest) bid from a Polymarket CLOB `/book` payload."""
+    ) -> tuple[Optional[Decimal], Optional[Decimal], Decimal]:
+        """
+        Extracts `(best_ask, best_bid, best_ask_depth_usd)` from a Polymarket CLOB `/book`
+        payload, summing USD depth (`price * size`) across orders at the top ask price.
+        """
         asks_raw = book.get("asks") if isinstance(book, dict) else None
         bids_raw = book.get("bids") if isinstance(book, dict) else None
 
-        ask_prices: List[Decimal] = []
+        parsed_asks: List[tuple[Decimal, Decimal]] = []
         if isinstance(asks_raw, list):
             for level in asks_raw:
-                px_val = level.get("price") if isinstance(level, dict) else (level[0] if isinstance(level, (list, tuple)) and level else None)
-                dec = safe_decimal(px_val, Decimal("-1"))
-                if Decimal("0") < dec < Decimal("1"):
-                    ask_prices.append(dec)
+                if isinstance(level, dict):
+                    px_val = level.get("price")
+                    sz_val = level.get("size")
+                elif isinstance(level, (list, tuple)) and len(level) >= 2:
+                    px_val, sz_val = level[0], level[1]
+                elif isinstance(level, (list, tuple)) and level:
+                    px_val, sz_val = level[0], "0"
+                else:
+                    continue
+                px_dec = safe_decimal(px_val, Decimal("-1"))
+                sz_dec = max(Decimal("0"), safe_decimal(sz_val, Decimal("0")))
+                if Decimal("0") < px_dec < Decimal("1"):
+                    parsed_asks.append((px_dec, sz_dec))
 
         bid_prices: List[Decimal] = []
         if isinstance(bids_raw, list):
             for level in bids_raw:
-                px_val = level.get("price") if isinstance(level, dict) else (level[0] if isinstance(level, (list, tuple)) and level else None)
+                px_val = (
+                    level.get("price")
+                    if isinstance(level, dict)
+                    else (level[0] if isinstance(level, (list, tuple)) and level else None)
+                )
                 dec = safe_decimal(px_val, Decimal("-1"))
                 if Decimal("0") < dec < Decimal("1"):
                     bid_prices.append(dec)
 
-        best_ask = min(ask_prices) if ask_prices else None
+        best_ask = min((px for px, _ in parsed_asks), default=None)
         best_bid = max(bid_prices) if bid_prices else None
+        best_ask_depth_usd = Decimal("0")
+        if best_ask is not None:
+            for px, sz in parsed_asks:
+                if px <= best_ask + Decimal("0.0001") and sz > Decimal("0"):
+                    best_ask_depth_usd += px * sz
+        return best_ask, best_bid, best_ask_depth_usd
+
+    @staticmethod
+    def _extract_best_ask_bid(
+        book: Dict[str, Any],
+    ) -> tuple[Optional[Decimal], Optional[Decimal]]:
+        """Extracts best (lowest) ask and best (highest) bid from a Polymarket CLOB `/book` payload."""
+        best_ask, best_bid, _ = PolymarketClient._extract_best_ask_bid_with_depth(book)
         return best_ask, best_bid
 
     async def _poll_and_finalize_clob_order(
@@ -879,8 +1001,11 @@ class PolymarketClient(PolymarketVenueAdapter):
                         Decimal(str(max(0.0, float(order.expected_value_ratio))))
                         * order.entry_price_limit
                     )
+                    min_net_edge = getattr(
+                        self._settings, "polymarket_min_edge", self.MIN_NET_EDGE
+                    )
                     max_cross_px = order.entry_price_limit + max(
-                        Decimal("0"), orig_edge - self.MIN_NET_EDGE
+                        Decimal("0"), orig_edge - min_net_edge
                     )
                     capped_ask = min(best_ask, max_cross_px)
                     if capped_ask > price_dec:

@@ -1252,8 +1252,8 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
 
 def test_v111_early_utc_vwap_std_floor_and_calibrated_hl_thresholds() -> None:
     gate1 = Gate1QuantFilter()
-    assert gate1.MIN_RVOL_RATIO == pytest.approx(1.8)
-    assert gate1.MIN_OI_DELTA_1H_PCT == pytest.approx(0.02)
+    assert gate1.MIN_RVOL_RATIO == pytest.approx(1.6)
+    assert gate1.MIN_OI_DELTA_1H_PCT == pytest.approx(0.018)
 
     # Build 21 closed 15m bars spanning 20:00 UTC (prev day) -> 01:15 UTC (active day):
     # Bars 0..15 are previous UTC day (high ATR ~ 3.0); bars 16..20 are ONLY 5 bars in active UTC session (< 8).
@@ -1367,9 +1367,9 @@ def test_v111_early_utc_vwap_std_floor_and_calibrated_hl_thresholds() -> None:
         is None
     )
 
-    # Rejects when RVOL < 1.8
+    # Rejects when RVOL < 1.6 (Engine A v2.0 floor)
     low_rvol_candles = list(candles)
-    low_rvol_candles[-1] = candles[-1].model_copy(update={"volume": Decimal("1750.0")})
+    low_rvol_candles[-1] = candles[-1].model_copy(update={"volume": Decimal("1550.0")})
     assert (
         gate1.evaluate_hyperliquid_asset(
             asset=asset_breakout,

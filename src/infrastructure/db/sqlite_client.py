@@ -62,7 +62,15 @@ CREATE TABLE IF NOT EXISTS anomalies (
     funding_rate_1h_delta REAL,
     vwap_zscore REAL,
     clv_ratio REAL,
+    raw_clv_ratio REAL,
     pm_price_delta_1h REAL,
+    strategy_type TEXT DEFAULT 'MOMENTUM_BREAKOUT',
+    quant_composite_score REAL DEFAULT 0.0,
+    trigger_candle_close_ts_ms INTEGER,
+    daily_vwap_price TEXT,
+    best_ask_yes TEXT,
+    best_ask_no TEXT,
+    arb_top_book_depth_usd TEXT,
     passed_gate2 INTEGER DEFAULT 0
 );
 
@@ -84,6 +92,9 @@ CREATE TABLE IF NOT EXISTS ai_verifications (
     status TEXT NOT NULL DEFAULT 'COMPLETED',
     evaluated_at_utc TEXT,
     ai_latency_ms INTEGER,
+    ev_r REAL,
+    conviction_tier TEXT DEFAULT 'NONE',
+    risk_multiplier TEXT DEFAULT '0.00',
     FOREIGN KEY(anomaly_id) REFERENCES anomalies(anomaly_id)
 );
 
@@ -143,6 +154,7 @@ CREATE TABLE IF NOT EXISTS trades (
     tp_order_id TEXT,
     cloid TEXT,
     filled_units TEXT,
+    strategy_type TEXT DEFAULT 'MOMENTUM_BREAKOUT',
     FOREIGN KEY(anomaly_id) REFERENCES anomalies(anomaly_id)
 );
 
@@ -243,7 +255,15 @@ class SQLiteClient:
                     ("funding_rate_1h_delta", "REAL"),
                     ("vwap_zscore", "REAL"),
                     ("clv_ratio", "REAL"),
+                    ("raw_clv_ratio", "REAL"),
                     ("pm_price_delta_1h", "REAL"),
+                    ("strategy_type", "TEXT DEFAULT 'MOMENTUM_BREAKOUT'"),
+                    ("quant_composite_score", "REAL DEFAULT 0.0"),
+                    ("trigger_candle_close_ts_ms", "INTEGER"),
+                    ("daily_vwap_price", "TEXT"),
+                    ("best_ask_yes", "TEXT"),
+                    ("best_ask_no", "TEXT"),
+                    ("arb_top_book_depth_usd", "TEXT"),
                 ],
             )
             await self._ensure_table_columns(
@@ -254,6 +274,9 @@ class SQLiteClient:
                     ("status", "TEXT NOT NULL DEFAULT 'COMPLETED'"),
                     ("evaluated_at_utc", "TEXT"),
                     ("ai_latency_ms", "INTEGER"),
+                    ("ev_r", "REAL"),
+                    ("conviction_tier", "TEXT"),
+                    ("risk_multiplier", "TEXT"),
                 ],
             )
             await self._ensure_table_columns(
@@ -285,6 +308,7 @@ class SQLiteClient:
                     ("tp_order_id", "TEXT"),
                     ("cloid", "TEXT"),
                     ("filled_units", "TEXT"),
+                    ("strategy_type", "TEXT DEFAULT 'MOMENTUM_BREAKOUT'"),
                 ],
             )
             await self._conn.execute(

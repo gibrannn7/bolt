@@ -16,7 +16,7 @@ from src.domain.dtos import (
     PolymarketCandidateDTO,
     PolymarketSnapshotDTO,
 )
-from src.domain.enums import SignalDirection, VenueType
+from src.domain.enums import SignalDirection, StrategyType, VenueType
 from src.domain.interfaces import (
     HyperliquidVenueAdapter,
     PolymarketSnapshotRepositoryProtocol,
@@ -46,6 +46,20 @@ _PM_SPORTS_NOISE_RE = re.compile(
     r"|\bchampions\s+league\b"
     r"|\bufc\b"
     r"|\btennis\b"
+    r"|\btweets?\b"
+    r"|\belon\s+musk\b"
+    r"|\bpost\s+\d+\b"
+    r"|\bfollowers\b"
+    r"|\byoutube\b"
+    r"|\btiktok\b"
+    r"|\bviews\b"
+    r"|\bsubscribers\b"
+    r"|\bbox\s+office\b"
+    r"|\brotten\s+tomatoes\b"
+    r"|\boscars?\b"
+    r"|\bgrammys?\b"
+    r"|\bemmys?\b"
+    r"|\bmrbeast\b"
     r")"
 )
 
@@ -283,15 +297,12 @@ def calculate_daily_vwap(candles: Sequence[CandleDTO]) -> Decimal:
     return vwap_dec
 
 
-def calculate_directional_clv(
-    candle: CandleDTO,
-    direction: SignalDirection,
-) -> Optional[float]:
+def calculate_raw_clv(candle: CandleDTO) -> Optional[float]:
     """
-    Computes Directional Close Location Value (CLV) on a 15m candle (`high > low`):
-    - LONG:  (close - low) / (high - low)
-    - SHORT: (high - close) / (high - low)
-    Returns None if high <= low, non-finite OHLC, or unsupported direction.
+    Computes uninverted Raw Close Location Value (CLV) on a 15m candle (`high > low`):
+    `(close - low) / (high - low)` in `[0.0, 1.0]`.
+    - Near 1.0: bar closed near its high (bullish close).
+    - Near 0.0: bar closed near its low (bearish close).
     """
     if not (
         candle.open.is_finite()
@@ -303,14 +314,30 @@ def calculate_directional_clv(
     rng = candle.high - candle.low
     if rng <= Decimal("0"):
         return None
+    raw = float((candle.close - candle.low) / rng)
+    return max(0.0, min(1.0, raw)) if math.isfinite(raw) else None
 
+
+def calculate_directional_clv(
+    candle: CandleDTO,
+    direction: SignalDirection,
+) -> Optional[float]:
+    """
+    Computes Directional Close Location Value (CLV) on a 15m candle (`high > low`):
+    - LONG:  (close - low) / (high - low)
+    - SHORT: (high - close) / (high - low) = 1.0 - raw_clv
+    Returns None if high <= low, non-finite OHLC, or unsupported direction.
+    """
+    raw = calculate_raw_clv(candle)
+    if raw is None:
+        return None
     if direction == SignalDirection.LONG:
-        clv = float((candle.close - candle.low) / rng)
+        clv = raw
     elif direction == SignalDirection.SHORT:
-        clv = float((candle.high - candle.close) / rng)
+        clv = 1.0 - raw
     else:
         return None
-    return clv if math.isfinite(clv) else None
+    return max(0.0, min(1.0, clv)) if math.isfinite(clv) else None
 
 
 def passes_directional_clv_filter(
@@ -446,28 +473,46 @@ def evaluate_btc_macro_regime(
 
 class Gate1QuantFilter:
     """
-    Gate 1 Deterministic Quant & Microstructure Filter (v1.1.1).
-    Filters out 95%+ of noise using pure vectorized NumPy math before any LLM call.
+    Gate 1 Deterministic Multi-Regime Quant & Microstructure Filter (BOLT v2.0):
+    - Hyperliquid Engine A (`MOMENTUM_BREAKOUT`): Composite Quant Score (0-100, pass >= 65)
+      over RVOL >= 1.6x, OI_1h >= +1.8%, directional CLV >= 0.58, basis <= 0.45%, |VWAP_z| <= 2.4,
+      BTC macro regime, and opposing squeeze funding bonus.
+    - Hyperliquid Engine B (`MEAN_REVERSION_SQUEEZE`): Exhaustion blow-off reversal on
+      Vol >= $3M, RVOL >= 2.0x, |VWAP_z| >= 2.2, opposing reversal wick CLV >= 0.68, and
+      crowded funding or stalling/declining OI (<= +1.0%).
+    - Polymarket Mode 1 (`POLY_STRUCTURAL_ARB`): Zero-AI CLOB ask arbitrage
+      (`best_ask_yes + best_ask_no < 0.985`, top-of-book depth >= $50).
+    - Polymarket Mode 2 (`POLY_EVENT_SNIPER`): Non-sports/non-vanity liquid short-horizon
+      markets with confirmed 1h odds movement + cumulative volume.
     """
 
     MIN_HL_24H_VOLUME_USD: Decimal = Decimal("2000000")
-    MIN_RVOL_RATIO: float = 1.8
-    MIN_OI_DELTA_1H_PCT: float = 0.02
+    MIN_RVOL_RATIO: float = 1.6
+    MIN_OI_DELTA_1H_PCT: float = 0.018
     MIN_OI_DELTA_15M_EXHAUSTION_PCT: float = -0.03
     MIN_CLOSED_CANDLES: int = 21
     EARLY_UTC_SESSION_MIN_BARS: int = 8
 
-    MIN_CLV_RATIO: float = 0.60
+    MIN_CLV_RATIO: float = 0.58
     MAX_ABS_SPOT_PERP_BASIS_PCT: float = 0.45
-    MAX_VWAP_ZSCORE: float = 2.2
+    MAX_VWAP_ZSCORE: float = 2.4
     MAX_VWAP_HARD_CEILING_PCT: float = 0.10
     MIN_VWAP_STD_REL_EPS: float = 1e-4
+    MIN_MOMENTUM_COMPOSITE_SCORE: Decimal = Decimal("65")
 
     MAX_LONG_VWAP_DIST_PCT: float = 0.10
     MAX_LONG_FUNDING_HOURLY: float = 0.00005
 
     MIN_SHORT_VWAP_DIST_PCT: float = -0.10
     MIN_SHORT_FUNDING_HOURLY: float = -0.00005
+
+    # Engine B: Mean Reversion / Exhaustion Squeeze constants
+    MIN_MEAN_REV_24H_VOLUME_USD: Decimal = Decimal("3000000")
+    MIN_MEAN_REV_RVOL_RATIO: float = 2.0
+    MIN_MEAN_REV_ABS_VWAP_ZSCORE: float = 2.2
+    MIN_MEAN_REV_CLV_RATIO: float = 0.68
+    MIN_MEAN_REV_CROWDED_FUNDING_HOURLY: float = 0.00003
+    MAX_MEAN_REV_OI_DELTA_1H_PCT: float = 0.01
 
     MIN_PM_HOURS: float = 6.0
     MAX_PM_HOURS: float = 72.0
@@ -480,13 +525,95 @@ class Gate1QuantFilter:
     MIN_PM_VOLUME_DELTA_1H_USD: Decimal = Decimal("5000")
     MIN_PM_MAJOR_SHIFT_VOLUME_DELTA_1H_USD: Decimal = Decimal("2000")
     MIN_PM_TURNOVER_RATIO: Decimal = Decimal("1.5")
+    MAX_PM_ARB_COMBINED_ASK: Decimal = Decimal("0.985")
+    MIN_PM_ARB_DEPTH_USD: Decimal = Decimal("50")
 
     @staticmethod
     def is_polymarket_sports_noise(question: str) -> bool:
-        """Returns True when a Polymarket question matches filtered sports/esports match markets."""
+        """
+        Returns True when a Polymarket question matches filtered sports/esports fixtures
+        or social-media vanity/pop-culture noise (tweets, Elon Musk, YouTube/TikTok, awards).
+        """
         if not question:
             return False
         return bool(_PM_SPORTS_NOISE_RE.search(question))
+
+    is_polymarket_noise = is_polymarket_sports_noise
+
+    @classmethod
+    def compute_momentum_composite_score(
+        cls,
+        rvol_ratio: float,
+        oi_delta_1h_pct: Optional[float],
+        directional_clv: float,
+        vwap_zscore: Optional[float],
+        funding_hourly: float,
+        direction: SignalDirection,
+    ) -> Decimal:
+        """
+        Engine A (`MOMENTUM_BREAKOUT`) deterministic 0-100 composite quant score:
+        - RVOL strength (0-35 pts): 1.6x -> 18 pts, 4.0x+ -> 35 pts
+        - 1h OI expansion (0-30 pts): +1.8% -> 14 pts, +8.0%+ -> 30 pts (cold-start None -> 17 pts)
+        - Directional close strength (0-25 pts): 0.58 -> 14 pts, 0.95+ -> 25 pts
+        - VWAP positioning (0-10 pts): rewards early breakouts closer to VWAP within |z| <= 2.4
+        - Squeeze funding bonus (0-15 pts): rewards opposing funding (negative funding on LONG,
+          positive funding on SHORT) signaling trapped counter-trend positioning.
+        """
+        rvol_pts = min(35.0, max(0.0, 18.0 + ((rvol_ratio - 1.6) / 2.4) * 17.0))
+        if oi_delta_1h_pct is None or not math.isfinite(oi_delta_1h_pct):
+            oi_pts = 17.0
+        else:
+            oi_pts = min(30.0, max(0.0, 14.0 + ((oi_delta_1h_pct - 0.018) / 0.062) * 16.0))
+        clv_pts = min(25.0, max(0.0, 14.0 + ((directional_clv - 0.58) / 0.37) * 11.0))
+
+        if vwap_zscore is not None and math.isfinite(vwap_zscore):
+            vwap_pts = 10.0 * max(0.0, 1.0 - (abs(vwap_zscore) / cls.MAX_VWAP_ZSCORE))
+        else:
+            vwap_pts = 6.0
+
+        opposing_funding = (
+            -funding_hourly if direction == SignalDirection.LONG else funding_hourly
+        )
+        if opposing_funding > 0.0:
+            squeeze_pts = min(15.0, 6.0 + (opposing_funding / 0.00005) * 9.0)
+        else:
+            squeeze_pts = max(0.0, 5.0 * (1.0 - (abs(funding_hourly) / 0.00005)))
+
+        total = min(100.0, max(0.0, rvol_pts + oi_pts + clv_pts + vwap_pts + squeeze_pts))
+        return Decimal(f"{total:.2f}")
+
+    @classmethod
+    def compute_mean_reversion_composite_score(
+        cls,
+        rvol_ratio: float,
+        abs_vwap_zscore: float,
+        directional_clv: float,
+        funding_hourly: float,
+        oi_delta_1h_pct: Optional[float],
+        reversal_direction: SignalDirection,
+    ) -> Decimal:
+        """
+        Engine B (`MEAN_REVERSION_SQUEEZE`) deterministic 0-100 composite quant score
+        weighting VWAP blow-off stretch, exhaustion volume, opposing wick rejection,
+        and crowded funding / stalling OI confirmation.
+        """
+        z_pts = min(35.0, max(0.0, 22.0 + ((abs_vwap_zscore - 2.2) / 1.3) * 13.0))
+        rvol_pts = min(25.0, max(0.0, 16.0 + ((rvol_ratio - 2.0) / 2.0) * 9.0))
+        clv_pts = min(25.0, max(0.0, 16.0 + ((directional_clv - 0.68) / 0.27) * 9.0))
+
+        crowded_val = (
+            funding_hourly
+            if reversal_direction == SignalDirection.SHORT
+            else -funding_hourly
+        )
+        exhaust_pts = 0.0
+        if crowded_val >= cls.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY:
+            exhaust_pts += min(10.0, 6.0 + ((crowded_val - 0.00003) / 0.00005) * 4.0)
+        if oi_delta_1h_pct is not None and math.isfinite(oi_delta_1h_pct) and oi_delta_1h_pct <= cls.MAX_MEAN_REV_OI_DELTA_1H_PCT:
+            exhaust_pts += min(10.0, 6.0 + max(0.0, (0.01 - oi_delta_1h_pct) / 0.03) * 4.0)
+
+        total = min(100.0, max(0.0, z_pts + rvol_pts + clv_pts + exhaust_pts))
+        return Decimal(f"{total:.2f}")
 
     def __init__(
         self,
@@ -565,6 +692,9 @@ class Gate1QuantFilter:
                     vwap_zscore = round(z_val, 4)
 
         clv_dir = SignalDirection.LONG if vwap_dist >= 0.0 else SignalDirection.SHORT
+        raw_clv = (
+            calculate_raw_clv(trigger_candle) if trigger_candle is not None else None
+        )
         clv_ratio = (
             calculate_directional_clv(trigger_candle, clv_dir)
             if trigger_candle is not None
@@ -582,6 +712,7 @@ class Gate1QuantFilter:
             "vwap_zscore": vwap_zscore,
             "spot_perp_basis_pct": round(basis_pct, 4) if basis_pct is not None else None,
             "clv_ratio": round(clv_ratio, 4) if clv_ratio is not None else None,
+            "raw_clv_ratio": round(raw_clv, 4) if raw_clv is not None else None,
             "atr_14": atr_14,
             "asset_1h_return_pct": round(asset_1h_ret, 6),
             "btc_1h_return_pct": round(btc_1h_return_pct, 6),
@@ -616,14 +747,14 @@ class Gate1QuantFilter:
         funding_rate_1h_delta: Optional[float] = None,
     ) -> Optional[MarketAnomalyDTO]:
         """
-        Evaluates a single Hyperliquid asset against all Gate 1 v1.1 LONG and SHORT rules:
-        - Liquidity floor (>= $2M 24h), >= 21 closed 15m candles, RVOL >= 2.5
-        - OI 4-Quadrant alignment (LONG: price_1h > 0 & OI_1h >= +5%; SHORT: price_1h < 0 & OI_1h >= +5%)
-        - 15m Liquidation Exhaustion Guard (reject if oi_delta_15m_pct <= -3.0%)
-        - Spot-Perp Basis Guard (LONG <= +0.45%, SHORT >= -0.45%)
-        - Dynamic VWAP StdDev Band (<= 2.2 * vwap_std, hard safety ceiling +/-10.0%)
-        - Directional CLV Anti-Wick-Rejection Filter (>= 0.60 and color-aligned trigger 15m candle)
-        - Funding Rate Anti-Crowding & BTC Macro Regime Filter
+        Evaluates a single Hyperliquid asset across BOLT v2.0 Multi-Regime Gate 1 engines:
+        - Engine A (`MOMENTUM_BREAKOUT`): Vol >= $2M, RVOL >= 1.6x, OI_1h >= +1.8%,
+          15m liquidation guard > -3%, directional CLV >= 0.58 (color-aligned),
+          |spot-perp basis| <= 0.45%, |VWAP_z| <= 2.4, BTC macro alignment, and
+          composite quant score >= 65 (including squeeze funding bonus).
+        - Engine B (`MEAN_REVERSION_SQUEEZE`): Sideways/exhaustion blow-off reversal
+          with Vol >= $3M, RVOL >= 2.0x, |VWAP_z| >= 2.2, opposing reversal wick CLV >= 0.68,
+          and crowded funding in the exhausted direction OR stalling/declining OI (<= +1.0%).
         """
         if not asset.day_ntl_vlm.is_finite() or asset.day_ntl_vlm < self.MIN_HL_24H_VOLUME_USD:
             return None
@@ -633,26 +764,6 @@ class Gate1QuantFilter:
         current_px = asset.mid_px if asset.mid_px > Decimal("0") else asset.mark_px
         if not current_px.is_finite() or current_px <= Decimal("0"):
             return None
-
-        if oi_delta_1h_pct is None:
-            if not allow_cold_start_oi:
-                return None
-            effective_oi_delta = 0.0
-        else:
-            if (
-                not math.isfinite(oi_delta_1h_pct)
-                or oi_delta_1h_pct < self._min_oi_delta_1h_pct
-            ):
-                return None
-            effective_oi_delta = oi_delta_1h_pct
-
-        # 15m Liquidation Exhaustion Guard
-        if oi_delta_15m_pct is not None:
-            if (
-                not math.isfinite(oi_delta_15m_pct)
-                or oi_delta_15m_pct <= self.MIN_OI_DELTA_15M_EXHAUSTION_PCT
-            ):
-                return None
 
         ref_now_ms = (
             now_ms
@@ -664,7 +775,7 @@ class Gate1QuantFilter:
         )
         if closed_count < self.MIN_CLOSED_CANDLES or trigger_candle is None:
             return None
-        if not math.isfinite(rvol) or rvol < self._min_rvol_ratio:
+        if not math.isfinite(rvol) or rvol < min(self._min_rvol_ratio, self.MIN_MEAN_REV_RVOL_RATIO):
             return None
 
         closed_candles = (
@@ -692,6 +803,7 @@ class Gate1QuantFilter:
         vwap_dist = calculate_vwap_distance_pct(current_px, daily_vwap)
         asset_1h_ret = calculate_1h_return_pct(closed_candles)
         spot_perp_basis_pct = calculate_spot_perp_basis_pct(asset.mark_px, asset.oracle_px)
+        raw_clv_val = calculate_raw_clv(trigger_candle)
 
         vwap_f = float(daily_vwap)
         vwap_std_f = float(vwap_std)
@@ -711,63 +823,154 @@ class Gate1QuantFilter:
 
         direction: Optional[SignalDirection] = None
         clv_ratio: Optional[float] = None
+        strategy_type: StrategyType = StrategyType.MOMENTUM_BREAKOUT
+        composite_score: Decimal = Decimal("0")
 
-        # Check LONG criteria
-        long_diff_dec = current_px - daily_vwap
-        long_vwap_ok = (
-            long_diff_dec > Decimal("0")
-            and long_diff_dec <= hard_ceiling_dec
-            and (vwap_std_near_zero or long_diff_dec <= max_band_dec)
+        # ------------------------------------------------------------------
+        # ENGINE A: MOMENTUM_BREAKOUT (Composite Quant Score >= 65)
+        # ------------------------------------------------------------------
+        oi_1h_finite = oi_delta_1h_pct is not None and math.isfinite(oi_delta_1h_pct)
+        engine_a_oi_ok = (
+            (oi_1h_finite and float(oi_delta_1h_pct) >= self._min_oi_delta_1h_pct)  # type: ignore[arg-type]
+            or (oi_delta_1h_pct is None and allow_cold_start_oi)
         )
-        long_basis_ok = (
-            spot_perp_basis_pct is None
-            or spot_perp_basis_pct <= self.MAX_ABS_SPOT_PERP_BASIS_PCT
-        )
-        if (
-            long_vwap_ok
-            and long_basis_ok
-            and asset_1h_ret > 0.0
-            and asset.funding_hourly <= self.MAX_LONG_FUNDING_HOURLY
-        ):
-            clv_ok, clv_val = passes_directional_clv_filter(
-                trigger_candle,
-                SignalDirection.LONG,
-                min_clv=self.MIN_CLV_RATIO,
+        engine_a_liq_ok = (
+            oi_delta_15m_pct is None
+            or (
+                math.isfinite(oi_delta_15m_pct)
+                and oi_delta_15m_pct > self.MIN_OI_DELTA_15M_EXHAUSTION_PCT
             )
-            if clv_ok and evaluate_btc_macro_regime(
-                btc_1h_return_pct=btc_1h_return_pct,
-                asset_1h_return_pct=asset_1h_ret,
-                proposed_direction=SignalDirection.LONG,
-            ):
-                direction = SignalDirection.LONG
-                clv_ratio = clv_val
+        )
 
-        # Check SHORT criteria if not LONG
-        if direction is None:
-            short_diff_dec = daily_vwap - current_px
-            short_vwap_ok = (
-                short_diff_dec > Decimal("0")
-                and short_diff_dec <= hard_ceiling_dec
-                and (vwap_std_near_zero or short_diff_dec <= max_band_dec)
+        if rvol >= self._min_rvol_ratio and engine_a_oi_ok and engine_a_liq_ok:
+            # Check LONG Momentum Breakout
+            long_diff_dec = current_px - daily_vwap
+            long_vwap_ok = (
+                long_diff_dec > Decimal("0")
+                and long_diff_dec <= hard_ceiling_dec
+                and (vwap_std_near_zero or long_diff_dec <= max_band_dec)
             )
-            short_basis_ok = (
+            long_basis_ok = (
                 spot_perp_basis_pct is None
-                or spot_perp_basis_pct >= -self.MAX_ABS_SPOT_PERP_BASIS_PCT
+                or spot_perp_basis_pct <= self.MAX_ABS_SPOT_PERP_BASIS_PCT
             )
             if (
-                short_vwap_ok
-                and short_basis_ok
-                and asset_1h_ret < 0.0
-                and asset.funding_hourly >= self.MIN_SHORT_FUNDING_HOURLY
+                long_vwap_ok
+                and long_basis_ok
+                and asset_1h_ret > 0.0
+                and asset.funding_hourly <= self.MAX_LONG_FUNDING_HOURLY
             ):
                 clv_ok, clv_val = passes_directional_clv_filter(
                     trigger_candle,
-                    SignalDirection.SHORT,
+                    SignalDirection.LONG,
                     min_clv=self.MIN_CLV_RATIO,
                 )
-                if clv_ok:
-                    direction = SignalDirection.SHORT
-                    clv_ratio = clv_val
+                if (
+                    clv_ok
+                    and clv_val is not None
+                    and evaluate_btc_macro_regime(
+                        btc_1h_return_pct=btc_1h_return_pct,
+                        asset_1h_return_pct=asset_1h_ret,
+                        proposed_direction=SignalDirection.LONG,
+                    )
+                ):
+                    score_a = self.compute_momentum_composite_score(
+                        rvol_ratio=rvol,
+                        oi_delta_1h_pct=oi_delta_1h_pct,
+                        directional_clv=clv_val,
+                        vwap_zscore=vwap_zscore,
+                        funding_hourly=asset.funding_hourly,
+                        direction=SignalDirection.LONG,
+                    )
+                    if score_a >= self.MIN_MOMENTUM_COMPOSITE_SCORE:
+                        direction = SignalDirection.LONG
+                        clv_ratio = clv_val
+                        strategy_type = StrategyType.MOMENTUM_BREAKOUT
+                        composite_score = score_a
+
+            # Check SHORT Momentum Breakout if not LONG
+            if direction is None:
+                short_diff_dec = daily_vwap - current_px
+                short_vwap_ok = (
+                    short_diff_dec > Decimal("0")
+                    and short_diff_dec <= hard_ceiling_dec
+                    and (vwap_std_near_zero or short_diff_dec <= max_band_dec)
+                )
+                short_basis_ok = (
+                    spot_perp_basis_pct is None
+                    or spot_perp_basis_pct >= -self.MAX_ABS_SPOT_PERP_BASIS_PCT
+                )
+                if (
+                    short_vwap_ok
+                    and short_basis_ok
+                    and asset_1h_ret < 0.0
+                    and asset.funding_hourly >= self.MIN_SHORT_FUNDING_HOURLY
+                ):
+                    clv_ok, clv_val = passes_directional_clv_filter(
+                        trigger_candle,
+                        SignalDirection.SHORT,
+                        min_clv=self.MIN_CLV_RATIO,
+                    )
+                    if clv_ok and clv_val is not None:
+                        score_a = self.compute_momentum_composite_score(
+                            rvol_ratio=rvol,
+                            oi_delta_1h_pct=oi_delta_1h_pct,
+                            directional_clv=clv_val,
+                            vwap_zscore=vwap_zscore,
+                            funding_hourly=asset.funding_hourly,
+                            direction=SignalDirection.SHORT,
+                        )
+                        if score_a >= self.MIN_MOMENTUM_COMPOSITE_SCORE:
+                            direction = SignalDirection.SHORT
+                            clv_ratio = clv_val
+                            strategy_type = StrategyType.MOMENTUM_BREAKOUT
+                            composite_score = score_a
+
+        # ------------------------------------------------------------------
+        # ENGINE B: MEAN_REVERSION_SQUEEZE (Exhaustion / Sideways Reversal)
+        # ------------------------------------------------------------------
+        if (
+            direction is None
+            and asset.day_ntl_vlm >= self.MIN_MEAN_REV_24H_VOLUME_USD
+            and rvol >= self.MIN_MEAN_REV_RVOL_RATIO
+            and vwap_zscore is not None
+            and abs(vwap_zscore) >= self.MIN_MEAN_REV_ABS_VWAP_ZSCORE
+        ):
+            reversal_dir = (
+                SignalDirection.SHORT if vwap_zscore >= self.MIN_MEAN_REV_ABS_VWAP_ZSCORE else SignalDirection.LONG
+            )
+            rev_clv = calculate_directional_clv(trigger_candle, reversal_dir)
+            crowded_funding = (
+                asset.funding_hourly >= self.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY
+                if reversal_dir == SignalDirection.SHORT
+                else asset.funding_hourly <= -self.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY
+            )
+            stalling_or_declining_oi = (
+                oi_1h_finite
+                and float(oi_delta_1h_pct) <= self.MAX_MEAN_REV_OI_DELTA_1H_PCT  # type: ignore[arg-type]
+            )
+            btc_ok = evaluate_btc_macro_regime(
+                btc_1h_return_pct=btc_1h_return_pct,
+                asset_1h_return_pct=asset_1h_ret,
+                proposed_direction=reversal_dir,
+            )
+            if (
+                rev_clv is not None
+                and rev_clv >= self.MIN_MEAN_REV_CLV_RATIO
+                and (crowded_funding or stalling_or_declining_oi)
+                and btc_ok
+            ):
+                direction = reversal_dir
+                clv_ratio = rev_clv
+                strategy_type = StrategyType.MEAN_REVERSION_SQUEEZE
+                composite_score = self.compute_mean_reversion_composite_score(
+                    rvol_ratio=rvol,
+                    abs_vwap_zscore=abs(vwap_zscore),
+                    directional_clv=rev_clv,
+                    funding_hourly=asset.funding_hourly,
+                    oi_delta_1h_pct=oi_delta_1h_pct,
+                    reversal_direction=reversal_dir,
+                )
 
         if direction is None:
             return None
@@ -783,6 +986,9 @@ class Gate1QuantFilter:
             spread = Decimal("0.0")
 
         sz_step = hyperliquid_size_quantum(sz_decimals=asset.sz_decimals)
+        effective_oi_delta = (
+            float(oi_delta_1h_pct) if oi_1h_finite else 0.0  # type: ignore[arg-type]
+        )
 
         anomaly = MarketAnomalyDTO(
             anomaly_id=f"hl-{asset.coin.lower()}-{uuid.uuid4().hex[:10]}",
@@ -797,7 +1003,7 @@ class Gate1QuantFilter:
             sz_decimals_or_tick=sz_step,
             current_price=current_px,
             rvol_ratio=round(rvol, 4),
-            oi_delta_1h_pct=round(effective_oi_delta, 6) if oi_delta_1h_pct is not None else None,
+            oi_delta_1h_pct=round(effective_oi_delta, 6) if oi_1h_finite else None,
             funding_rate_hourly=asset.funding_hourly,
             vwap_distance_pct=round(vwap_dist, 6),
             btc_1h_return_pct=round(btc_1h_return_pct, 6),
@@ -817,19 +1023,111 @@ class Gate1QuantFilter:
             ),
             vwap_zscore=round(vwap_zscore, 4) if vwap_zscore is not None else None,
             clv_ratio=round(clv_ratio, 4) if clv_ratio is not None else None,
+            raw_clv_ratio=(
+                Decimal(f"{raw_clv_val:.4f}") if raw_clv_val is not None else None
+            ),
             pm_price_delta_1h=None,
+            strategy_type=strategy_type,
+            quant_composite_score=composite_score,
+            trigger_candle_close_ts_ms=(
+                trigger_candle.timestamp_close_ms
+                if trigger_candle.timestamp_close_ms > 0
+                else None
+            ),
+            daily_vwap_price=daily_vwap,
         )
         logger.info(
-            "[ANOMALY] Gate 1 HYPERLIQUID match: %s dir=%s RVOL=%.2f OI_1h=%.2f%% "
-            "VWAP_dist=%.2f%% VWAP_z=%s basis=%s%% CLV=%s",
+            "[ANOMALY] Gate 1 HYPERLIQUID match: %s strategy=%s dir=%s score=%s RVOL=%.2f OI_1h=%.2f%% "
+            "VWAP_dist=%.2f%% VWAP_z=%s basis=%s%% raw_CLV=%s dir_CLV=%s",
             asset.coin,
+            strategy_type.value,
             direction.value,
+            composite_score,
             rvol,
             effective_oi_delta * 100.0,
             vwap_dist * 100.0,
             f"{anomaly.vwap_zscore:.2f}" if anomaly.vwap_zscore is not None else "NA",
             f"{anomaly.spot_perp_basis_pct:+.3f}" if anomaly.spot_perp_basis_pct is not None else "NA",
+            f"{anomaly.raw_clv_ratio:.2f}" if anomaly.raw_clv_ratio is not None else "NA",
             f"{anomaly.clv_ratio:.2f}" if anomaly.clv_ratio is not None else "NA",
+        )
+        return anomaly
+
+    def evaluate_polymarket_structural_arb(
+        self,
+        candidate: PolymarketCandidateDTO,
+        now_utc: Optional[datetime] = None,
+    ) -> Optional[MarketAnomalyDTO]:
+        """
+        Mode 1 (`POLY_STRUCTURAL_ARB` — $0 AI Cost):
+        Detects deterministic CLOB ask arbitrage on binary Polymarket markets where
+        `best_ask_yes + best_ask_no < 0.985` with top-of-book depth >= $50 on both legs.
+        Bypasses Gate 2 AI completely for zero AI spend.
+        """
+        if self.is_polymarket_noise(candidate.question):
+            return None
+        if not candidate.yes_token_id or not candidate.no_token_id:
+            return None
+        if not math.isfinite(candidate.hours_to_resolution) or candidate.hours_to_resolution <= 0.0:
+            return None
+        if candidate.best_ask_yes is None or candidate.best_ask_no is None:
+            return None
+        if not (candidate.best_ask_yes.is_finite() and candidate.best_ask_no.is_finite()):
+            return None
+        if candidate.best_ask_yes <= Decimal("0") or candidate.best_ask_no <= Decimal("0"):
+            return None
+
+        combined_ask = candidate.best_ask_yes + candidate.best_ask_no
+        if combined_ask >= self.MAX_PM_ARB_COMBINED_ASK:
+            return None
+
+        depth_yes = candidate.ask_depth_yes_usd or Decimal("0")
+        depth_no = candidate.ask_depth_no_usd or Decimal("0")
+        if not (depth_yes.is_finite() and depth_no.is_finite()):
+            return None
+        min_depth = min(depth_yes, depth_no)
+        if min_depth < self.MIN_PM_ARB_DEPTH_USD:
+            return None
+
+        arb_edge_pct = float((Decimal("1.0") - combined_ask) * Decimal("100"))
+        anomaly = MarketAnomalyDTO(
+            anomaly_id=f"pm-arb-{candidate.market_id}-{uuid.uuid4().hex[:8]}",
+            timestamp_utc=now_utc or datetime.now(timezone.utc),
+            venue=VenueType.POLYMARKET,
+            symbol_or_market_id=candidate.market_id,
+            asset_name_or_question=candidate.question,
+            target_token_id=candidate.yes_token_id,
+            no_token_id=candidate.no_token_id,
+            sz_decimals=None,
+            tick_size=candidate.minimum_tick_size,
+            sz_decimals_or_tick=candidate.minimum_tick_size,
+            current_price=candidate.best_ask_yes,
+            rvol_ratio=3.0,
+            oi_delta_1h_pct=None,
+            funding_rate_hourly=None,
+            vwap_distance_pct=None,
+            btc_1h_return_pct=None,
+            atr_14=None,
+            hours_to_resolution=round(candidate.hours_to_resolution, 2),
+            market_volume_usd=candidate.volume_usd,
+            neg_risk=candidate.neg_risk,
+            bid_ask_spread=candidate.spread_yes,
+            proposed_direction=SignalDirection.BUY_YES,
+            pm_price_delta_1h=None,
+            strategy_type=StrategyType.POLY_STRUCTURAL_ARB,
+            quant_composite_score=Decimal("99.00"),
+            best_ask_yes=candidate.best_ask_yes,
+            best_ask_no=candidate.best_ask_no,
+            arb_top_book_depth_usd=min_depth.quantize(Decimal("0.01")),
+        )
+        logger.info(
+            "[ANOMALY] Gate 1 POLY_STRUCTURAL_ARB match: id=%s ask_yes=%s ask_no=%s sum=%s edge=%.2f%% min_depth=$%s",
+            candidate.market_id,
+            candidate.best_ask_yes,
+            candidate.best_ask_no,
+            combined_ask,
+            arb_edge_pct,
+            anomaly.arb_top_book_depth_usd,
         )
         return anomaly
 
@@ -919,6 +1217,12 @@ class Gate1QuantFilter:
         if not (has_major_odds_shift or has_confirmed_odds_and_volume):
             return None
 
+        pm_score = min(
+            100.0,
+            55.0
+            + float(abs_price_delta) * 400.0
+            + min(25.0, float(resolved_vol_1h_delta or Decimal("0")) / 1000.0),
+        )
         anomaly = MarketAnomalyDTO(
             anomaly_id=f"pm-{candidate.market_id}-{uuid.uuid4().hex[:10]}",
             timestamp_utc=now_utc or datetime.now(timezone.utc),
@@ -943,6 +1247,8 @@ class Gate1QuantFilter:
             bid_ask_spread=candidate.spread_yes,
             proposed_direction=SignalDirection.BUY_YES,
             pm_price_delta_1h=round(effective_price_delta_1h, 4),
+            strategy_type=StrategyType.POLY_EVENT_SNIPER,
+            quant_composite_score=Decimal(f"{pm_score:.2f}"),
         )
         logger.info(
             "[ANOMALY] Gate 1 POLYMARKET match: id=%s mid=%s spread=%s hrs=%.1f delta_1h=%+.4f vol_1h=%s",
@@ -1060,17 +1366,32 @@ class Gate1QuantFilter:
             oi_delta = coin_metrics.get("oi_delta_1h_pct")
             oi_delta_15m = coin_metrics.get("oi_delta_15m_pct")
             funding_1h_delta = coin_metrics.get("funding_rate_1h_delta")
-            if oi_delta is None and not allow_cold_start_oi:
-                continue
-            if oi_delta is not None and oi_delta < self._min_oi_delta_1h_pct:
-                continue
-            if (
+            engine_a_pre = (
+                (oi_delta is not None and oi_delta >= self._min_oi_delta_1h_pct)
+                or (oi_delta is None and allow_cold_start_oi)
+            ) and not (
                 oi_delta_15m is not None
                 and (
                     not math.isfinite(oi_delta_15m)
                     or oi_delta_15m <= self.MIN_OI_DELTA_15M_EXHAUSTION_PCT
                 )
-            ):
+            )
+            px_now = asset.mid_px if asset.mid_px > Decimal("0") else asset.mark_px
+            day_move = (
+                abs(float((px_now - asset.prev_day_px) / asset.prev_day_px))
+                if asset.prev_day_px > Decimal("0") and px_now > Decimal("0")
+                else 0.0
+            )
+            engine_b_pre = asset.day_ntl_vlm >= self.MIN_MEAN_REV_24H_VOLUME_USD and (
+                abs(asset.funding_hourly) >= self.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY
+                or (
+                    oi_delta is not None
+                    and math.isfinite(oi_delta)
+                    and oi_delta <= self.MAX_MEAN_REV_OI_DELTA_1H_PCT
+                    and day_move >= 0.02
+                )
+            )
+            if not (engine_a_pre or engine_b_pre):
                 continue
             candidates_to_fetch.append((asset, oi_delta, oi_delta_15m, funding_1h_delta))
 
@@ -1131,6 +1452,33 @@ class Gate1QuantFilter:
         self.last_pm_scanned_count = len(candidates)
         if not candidates:
             return []
+
+        # Mode 1: Enrich promising non-noise candidates with CLOB top-of-book YES/NO asks for $0-AI structural arb
+        if hasattr(self._pm_client, "enrich_candidates_with_arb_books"):
+            try:
+                non_noise_cands = [
+                    c for c in candidates if not self.is_polymarket_noise(c.question)
+                ]
+                enriched_non_noise = await self._pm_client.enrich_candidates_with_arb_books(  # type: ignore[attr-defined]
+                    non_noise_cands
+                )
+                enriched_by_id = {c.market_id: c for c in enriched_non_noise}
+                candidates = [
+                    enriched_by_id.get(c.market_id, c) for c in candidates
+                ]
+            except Exception as arb_exc:
+                logger.debug(
+                    "[INFO] Polymarket structural arb book enrichment skipped: %s",
+                    arb_exc,
+                )
+
+        arb_anomalies: List[MarketAnomalyDTO] = []
+        arb_market_ids: set[str] = set()
+        for cand in candidates:
+            arb = self.evaluate_polymarket_structural_arb(cand)
+            if arb is not None:
+                arb_anomalies.append(arb)
+                arb_market_ids.add(cand.market_id)
 
         ref_now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         activity_by_mkt: Dict[str, Dict[str, Optional[float]]] = {}
@@ -1206,13 +1554,16 @@ class Gate1QuantFilter:
         )
         if not has_1h_history:
             logger.info(
-                "[INFO] Gate 1 Polymarket cold-start warmup: stored %d market snapshots; waiting for 1h history.",
+                "[INFO] Gate 1 Polymarket cold-start warmup: stored %d market snapshots; waiting for 1h history (structural arbs=%d).",
                 len(candidates),
+                len(arb_anomalies),
             )
-            return []
+            return arb_anomalies
 
-        return self.evaluate_polymarket_markets(
-            candidates=candidates,
+        event_candidates = [c for c in candidates if c.market_id not in arb_market_ids]
+        event_anomalies = self.evaluate_polymarket_markets(
+            candidates=event_candidates,
             activity_by_mkt=activity_by_mkt,
             is_warmup=False,
         )
+        return arb_anomalies + event_anomalies

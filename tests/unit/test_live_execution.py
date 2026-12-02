@@ -622,7 +622,7 @@ async def test_v112_polymarket_book_crossing_post_cancel_partial_fill_and_sell_r
         assert buy_res["price"] == pytest.approx(0.44)
         assert clob_buy.create_order_calls[0][0].price == pytest.approx(0.44)
 
-        # 1b. BUY caps ask at 0.48 when book best_ask=0.55 would violate edge >= 0.12
+        # 1b. BUY caps ask at 0.54 when book best_ask=0.55 would violate POLYMARKET_MIN_EDGE >= 0.06
         book_ctl["asks"] = [{"price": "0.55", "size": "50"}]
         clob_cap = _MockPolymarketClobClient(
             post_resp={"success": True, "orderID": "pm-buy-cap", "status": "matched", "size_matched": "10.00"},
@@ -635,7 +635,7 @@ async def test_v112_polymarket_book_crossing_post_cancel_partial_fill_and_sell_r
             fill_poll_interval_sec=0.0,
         )
         cap_res = await pm_cap.place_order(_sample_pm_order(), execution_mode=ExecutionMode.FULL_AUTO)
-        assert cap_res["price"] == pytest.approx(0.48)
+        assert cap_res["price"] == pytest.approx(0.54)
 
         # 2. In-flight partial fill captured by post-cancel get_order() re-read!
         # Poll 1 & 2 see 0 matched -> cancel() called -> post-cancel get_order() sees 6.00 filled!

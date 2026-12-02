@@ -3,6 +3,7 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Dict, List, Optional
 from pydantic import SecretStr
 
@@ -12,7 +13,7 @@ from src.domain.dtos import (
     GeminiDecisionOutputDTO,
     MarketAnomalyDTO,
 )
-from src.domain.enums import ExecutionMode, VenueType
+from src.domain.enums import ExecutionMode, StrategyType, VenueType
 from src.domain.interfaces import (
     AIVerificationRepositoryProtocol,
     AnomalyRepositoryProtocol,
@@ -38,11 +39,18 @@ class Gate2AIVerifier:
     - Step 2B (Fallback b): Deterministic `FALLBACK_QUANT_ONLY` mode when keys are empty/MOCK in PAPER mode
     """
 
-    MIN_CONFIDENCE_SCORE: int = 78
+    MIN_CONFIDENCE_SCORE: int = 55
+    TIER_1_MIN_SCORE: int = 55
+    TIER_2_MIN_SCORE: int = 62
+    TIER_3_MIN_SCORE: int = 68
     MAX_CATALYST_AGE_MINUTES: int = 120
     MAX_POLYMARKET_CATALYST_AGE_MINUTES: int = 180
     MIN_FRESH_PROBABILITY: float = 0.60
-    MAX_BULL_TRAP_PROBABILITY: float = 0.45
+    MAX_BULL_TRAP_PROBABILITY: float = 0.40
+    DEFAULT_TP_SL_RATIO: float = 2.0
+    DEFAULT_TP_SL_RATIO_MEAN_REV: float = 1.6
+    EV_FRICTION_R: float = 0.07
+    DEFAULT_MIN_POLYMARKET_EDGE: float = 0.06
 
     def __init__(
         self,
@@ -54,6 +62,9 @@ class Gate2AIVerifier:
         deepseek_api_key: Optional[str | SecretStr] = None,
         xai_api_key: Optional[str | SecretStr] = None,
         gemini_api_key: Optional[str | SecretStr] = None,
+        tp_sl_ratio: float | Decimal = Decimal("2.0"),
+        tp_sl_ratio_mean_rev: float | Decimal = Decimal("1.6"),
+        polymarket_min_edge: float | Decimal = Decimal("0.06"),
     ) -> None:
         self._router = llm_router
         self._anomaly_repo = anomaly_repo
@@ -63,6 +74,9 @@ class Gate2AIVerifier:
         self._deepseek_api_key = self._unwrap_secret(deepseek_api_key)
         self._xai_api_key = self._unwrap_secret(xai_api_key)
         self._gemini_api_key = self._unwrap_secret(gemini_api_key)
+        self._tp_sl_ratio = float(tp_sl_ratio)
+        self._tp_sl_ratio_mean_rev = float(tp_sl_ratio_mean_rev)
+        self._polymarket_min_edge = float(polymarket_min_edge)
 
     @staticmethod
     def _unwrap_secret(val: Optional[str | SecretStr]) -> Optional[str]:
@@ -128,23 +142,114 @@ class Gate2AIVerifier:
         return self._is_key_active(gem_key)
 
     @classmethod
+    def compute_ev_r(
+        cls,
+        win_probability: float,
+        tp_sl_ratio: float = 2.0,
+        friction_r: float = EV_FRICTION_R,
+    ) -> float:
+        """
+        Mathematical Expected Value in R-multiples net of entry/exit fee & slippage friction:
+        `ev_r = (p * (tp_sl_ratio - 0.07)) - ((1 - p) * (1.0 + 0.07))`
+        At 1:2 R:R (`tp_sl_ratio=2.0`), breakeven win rate is 35.67%.
+        """
+        p = min(1.0, max(0.0, float(win_probability)))
+        return round((p * (float(tp_sl_ratio) - friction_r)) - ((1.0 - p) * (1.0 + friction_r)), 4)
+
+    @classmethod
+    def classify_conviction_tier(
+        cls,
+        anomaly: MarketAnomalyDTO,
+        win_probability: float,
+        trap_prob: float,
+        final_confidence_score: int,
+        hard_veto: bool,
+        tp_sl_ratio: float = DEFAULT_TP_SL_RATIO,
+        tp_sl_ratio_mean_rev: float = DEFAULT_TP_SL_RATIO_MEAN_REV,
+        min_pm_edge: float = DEFAULT_MIN_POLYMARKET_EDGE,
+    ) -> tuple[float, str, Decimal]:
+        """
+        BOLT v2.0 EV-driven dynamic conviction tier classifier:
+        - Hard Veto (`NONE`, 0.00x): `hard_veto` OR `trap_prob >= 0.40`
+        - Tier 3 (`TIER_3_HIGH`, 1.25x): `ev_r >= 0.65`, `trap_prob < 0.15`, `score >= 68`
+        - Tier 2 (`TIER_2_FULL`, 1.00x): `ev_r >= 0.45`, `trap_prob < 0.25`, `score >= 62`
+        - Tier 1 (`TIER_1_HALF`, 0.50x): `ev_r >= 0.20`, `trap_prob < 0.35`, `score >= 55`
+        - Below Tier 1 (`NONE`, 0.00x): Rejected.
+        For Polymarket Event Sniper (`POLY_EVENT_SNIPER`), evaluates directional binary edge
+        against `min_pm_edge` (default 0.06) so both BUY_YES and BUY_NO mispricings clear cleanly.
+        """
+        if anomaly.venue == VenueType.POLYMARKET:
+            p_yes_mkt = float(anomaly.current_price)
+            if not (0.0 < p_yes_mkt < 1.0):
+                p_yes_mkt = 0.50
+            edge_yes = win_probability - p_yes_mkt
+            edge_no = (1.0 - win_probability) - (1.0 - p_yes_mkt)
+            if edge_yes >= edge_no:
+                best_edge = edge_yes
+                side_cost = p_yes_mkt
+            else:
+                best_edge = edge_no
+                side_cost = 1.0 - p_yes_mkt
+            ev_r = round(best_edge / max(0.05, side_cost), 4)
+            if hard_veto or trap_prob >= cls.MAX_BULL_TRAP_PROBABILITY:
+                return ev_r, "NONE", Decimal("0.00")
+            if (
+                (best_edge >= 0.18 or ev_r >= 0.65)
+                and trap_prob < 0.15
+                and final_confidence_score >= cls.TIER_3_MIN_SCORE
+            ):
+                return ev_r, "TIER_3_HIGH", Decimal("1.25")
+            if (
+                (best_edge >= 0.10 or ev_r >= 0.45)
+                and trap_prob < 0.25
+                and final_confidence_score >= cls.TIER_2_MIN_SCORE
+            ):
+                return ev_r, "TIER_2_FULL", Decimal("1.00")
+            if (
+                best_edge >= min_pm_edge
+                and trap_prob < 0.35
+                and final_confidence_score >= cls.TIER_1_MIN_SCORE
+            ):
+                return ev_r, "TIER_1_HALF", Decimal("0.50")
+            return ev_r, "NONE", Decimal("0.00")
+
+        eff_ratio = (
+            tp_sl_ratio_mean_rev
+            if anomaly.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+            else tp_sl_ratio
+        )
+        ev_r = cls.compute_ev_r(win_probability, tp_sl_ratio=eff_ratio)
+        if hard_veto or trap_prob >= cls.MAX_BULL_TRAP_PROBABILITY:
+            return ev_r, "NONE", Decimal("0.00")
+        if ev_r >= 0.65 and trap_prob < 0.15 and final_confidence_score >= cls.TIER_3_MIN_SCORE:
+            return ev_r, "TIER_3_HIGH", Decimal("1.25")
+        if ev_r >= 0.45 and trap_prob < 0.25 and final_confidence_score >= cls.TIER_2_MIN_SCORE:
+            return ev_r, "TIER_2_FULL", Decimal("1.00")
+        if ev_r >= 0.20 and trap_prob < 0.35 and final_confidence_score >= cls.TIER_1_MIN_SCORE:
+            return ev_r, "TIER_1_HALF", Decimal("0.50")
+        return ev_r, "NONE", Decimal("0.00")
+
+    @classmethod
     def score_gemini_decision(
         cls,
         anomaly: MarketAnomalyDTO,
         catalyst: CatalystExtractionDTO,
         decision: GeminiDecisionOutputDTO,
+        tp_sl_ratio: float = DEFAULT_TP_SL_RATIO,
+        tp_sl_ratio_mean_rev: float = DEFAULT_TP_SL_RATIO_MEAN_REV,
+        min_pm_edge: float = DEFAULT_MIN_POLYMARKET_EDGE,
     ) -> AIVerificationResultDTO:
         """
-        Dual-Track Gate 2 scoring for `gemini-decision-1`:
-        - Track A (HYPERLIQUID): Quantitative Order-Flow Breakout + Minefield & Hazard Audit.
-          Does NOT require `catalyst_found == True`; if a catalyst IS cited, verifies freshness
-          (<= 120m) and verifiable URLs. Hard-vetoes if `is_hazard_or_trap`, `is_recycled_or_old_news`,
-          `P(is_fresh_and_verifiable) < 0.60`, or `P(is_bull_trap_or_manipulation) >= 0.45`.
+        BOLT v2.0 Dual-Track + EV-Driven Gate 2 scoring for `gemini-decision-1`:
+        - Track A (HYPERLIQUID): Quantitative Order-Flow Breakout / Mean-Reversion Squeeze.
+          NEVER applies a breaking-news freshness veto when `catalyst_found == False`;
+          vetoes ONLY on `is_hazard_or_trap`, `is_recycled_or_old_news`, `trap_prob >= 0.40`,
+          or invalid/stale metadata on a cited catalyst.
         - Track B (POLYMARKET): Strict Event Catalyst verification requiring `catalyst_found == True`,
           `0 <= age_in_minutes <= 180`, `len(verifiable_source_urls) >= 1`, `not is_recycled_or_old_news`,
           `not is_hazard_or_trap`, and `P(is_fresh_and_verifiable) >= 0.60`.
-        - `red_team_penalty = round(P(is_bull_trap_or_manipulation) * 35)`
-        - `final_confidence_score = max(0, bull_thesis_score - red_team_penalty)`
+        - Dynamic Conviction Tiering replaces the arbitrary >= 78 wall with EV-driven tiers
+          (`TIER_1_HALF` 0.50x, `TIER_2_FULL` 1.00x, `TIER_3_HIGH` 1.25x).
         """
         valid_urls = [u.strip() for u in catalyst.verifiable_source_urls if str(u).strip()]
         is_pm = anomaly.venue == VenueType.POLYMARKET
@@ -179,8 +284,12 @@ class Gate2AIVerifier:
                 flaws.append(f"Catalyst age exceeds {max_age} minutes limit")
             if not valid_urls:
                 flaws.append("No verifiable source URLs provided")
+            if decision.is_fresh_and_verifiable_prob < cls.MIN_FRESH_PROBABILITY:
+                flaws.append(
+                    f"Gemini Decision freshness probability too low ({decision.is_fresh_and_verifiable_prob:.2f} < 0.60)"
+                )
         else:
-            # Track A (HYPERLIQUID): pure order-flow breakouts pass without news if minefield is clear
+            # Track A (HYPERLIQUID): NEVER apply news-freshness veto when catalyst_found == False!
             if catalyst.catalyst_found:
                 catalyst_meta_ok = (
                     (0 <= catalyst.age_in_minutes <= max_age)
@@ -196,19 +305,14 @@ class Gate2AIVerifier:
                 catalyst_meta_ok = True
 
             timestamps_verified = (
-                decision.is_fresh_and_verifiable_prob >= cls.MIN_FRESH_PROBABILITY
-                and catalyst_meta_ok
+                catalyst_meta_ok
                 and (not catalyst.is_recycled_or_old_news)
                 and (not catalyst.is_hazard_or_trap)
             )
 
-        if decision.is_fresh_and_verifiable_prob < cls.MIN_FRESH_PROBABILITY:
-            flaws.append(
-                f"Gemini Decision freshness probability too low ({decision.is_fresh_and_verifiable_prob:.2f} < 0.60)"
-            )
         if decision.is_bull_trap_or_manipulation_prob >= cls.MAX_BULL_TRAP_PROBABILITY:
             flaws.append(
-                f"Gemini Decision bull-trap/manipulation risk triggered ({decision.is_bull_trap_or_manipulation_prob:.2f} >= 0.45)"
+                f"Gemini Decision bull-trap/manipulation risk triggered ({decision.is_bull_trap_or_manipulation_prob:.2f} >= {cls.MAX_BULL_TRAP_PROBABILITY:.2f})"
             )
 
         red_team_veto = (
@@ -225,6 +329,17 @@ class Gate2AIVerifier:
         final_score = max(0, bull_score - penalty)
         win_prob = min(1.0, max(0.0, round(decision.win_probability, 4)))
 
+        ev_r, tier, risk_mult = cls.classify_conviction_tier(
+            anomaly=anomaly,
+            win_probability=win_prob,
+            trap_prob=decision.is_bull_trap_or_manipulation_prob,
+            final_confidence_score=final_score,
+            hard_veto=red_team_veto,
+            tp_sl_ratio=tp_sl_ratio,
+            tp_sl_ratio_mean_rev=tp_sl_ratio_mean_rev,
+            min_pm_edge=min_pm_edge,
+        )
+
         return AIVerificationResultDTO(
             anomaly_id=anomaly.anomaly_id,
             primary_catalyst_summary=catalyst.primary_catalyst_summary,
@@ -235,10 +350,51 @@ class Gate2AIVerifier:
             red_team_penalty=penalty,
             estimated_win_probability=win_prob,
             final_confidence_score=final_score,
+            ev_r=ev_r,
+            conviction_tier=tier,
+            risk_multiplier=risk_mult,
         )
 
-    @staticmethod
+    @classmethod
+    def build_structural_arb_verification(
+        cls,
+        anomaly: MarketAnomalyDTO,
+    ) -> AIVerificationResultDTO:
+        """
+        Deterministic $0-AI auto-approval for Mode 1 Polymarket Structural Arbitrage
+        (`best_ask_yes + best_ask_no < 0.985`, depth >= $50).
+        """
+        ask_yes = anomaly.best_ask_yes or anomaly.current_price
+        ask_no = anomaly.best_ask_no or (Decimal("1.0") - ask_yes)
+        combined = ask_yes + ask_no
+        edge_pct = float((Decimal("1.0") - combined) * Decimal("100"))
+        ev_r = (
+            round(float((Decimal("1.0") - combined) / combined), 4)
+            if combined > Decimal("0")
+            else 0.0
+        )
+        return AIVerificationResultDTO(
+            anomaly_id=anomaly.anomaly_id,
+            primary_catalyst_summary=(
+                f"[STRUCTURAL_ARB] Deterministic CLOB YES+NO ask sum={combined:.4f} "
+                f"(locked edge={edge_pct:.2f}%, depth>=${anomaly.arb_top_book_depth_usd or Decimal('50')}, $0 AI spend)"
+            ),
+            source_timestamps_verified=True,
+            bull_thesis_score=99,
+            red_team_flaws_detected=[],
+            red_team_veto=False,
+            red_team_penalty=0,
+            estimated_win_probability=0.99,
+            final_confidence_score=99,
+            ai_latency_ms=0,
+            ev_r=ev_r,
+            conviction_tier="TIER_3_HIGH",
+            risk_multiplier=Decimal("1.00"),
+        )
+
+    @classmethod
     def build_fallback_quant_only_verification(
+        cls,
         anomaly: MarketAnomalyDTO,
     ) -> AIVerificationResultDTO:
         """
@@ -258,6 +414,14 @@ class Gate2AIVerifier:
         else:
             win_prob = 0.68
 
+        ev_r, _, _ = cls.classify_conviction_tier(
+            anomaly=anomaly,
+            win_probability=win_prob,
+            trap_prob=0.05,
+            final_confidence_score=final_score,
+            hard_veto=False,
+        )
+
         return AIVerificationResultDTO(
             anomaly_id=anomaly.anomaly_id,
             primary_catalyst_summary=(
@@ -273,6 +437,9 @@ class Gate2AIVerifier:
             red_team_penalty=penalty,
             estimated_win_probability=win_prob,
             final_confidence_score=final_score,
+            ev_r=ev_r,
+            conviction_tier="TIER_2_FULL",
+            risk_multiplier=Decimal("1.00"),
         )
 
     @classmethod
@@ -350,6 +517,9 @@ class Gate2AIVerifier:
             estimated_win_probability=0.0,
             final_confidence_score=0,
             ai_latency_ms=ai_latency_ms,
+            ev_r=0.0,
+            conviction_tier="NONE",
+            risk_multiplier=Decimal("0.00"),
         )
 
     @staticmethod
@@ -367,27 +537,34 @@ class Gate2AIVerifier:
             red_team_penalty=100,
             estimated_win_probability=0.0,
             final_confidence_score=0,
+            ev_r=0.0,
+            conviction_tier="NONE",
+            risk_multiplier=Decimal("0.00"),
         )
 
-    @staticmethod
+    @classmethod
     def enforce_adversarial_scoring_rules(
+        cls,
         anomaly: MarketAnomalyDTO,
         catalyst: CatalystExtractionDTO,
         raw_result: AIVerificationResultDTO,
+        tp_sl_ratio: float = DEFAULT_TP_SL_RATIO,
+        tp_sl_ratio_mean_rev: float = DEFAULT_TP_SL_RATIO_MEAN_REV,
+        min_pm_edge: float = DEFAULT_MIN_POLYMARKET_EDGE,
     ) -> AIVerificationResultDTO:
         """
-        Enforces Dual-Track Gate 2 rules when using Step 2B Prosecutor fallback
-        (DeepSeek V4.1 Flash or legacy Grok-4.7):
-        - Track A (HYPERLIQUID): Clean order-flow breakouts with no active hazard/trap do not
-          require `catalyst_found == True`.
+        Enforces BOLT v2.0 Dual-Track + EV-Driven Gate 2 rules when using Step 2B Prosecutor
+        fallback (DeepSeek-V4.1-Flash or legacy Grok-4.7):
+        - Track A (HYPERLIQUID): Clean order-flow setups with no active hazard/trap do not
+          require `catalyst_found == True` and never get news-freshness vetoed.
         - Track B (POLYMARKET): Strictly requires fresh verifiable catalyst (<= 180m + URLs).
         """
         valid_urls = [u.strip() for u in catalyst.verifiable_source_urls if str(u).strip()]
         is_pm = anomaly.venue == VenueType.POLYMARKET
         max_age = (
-            Gate2AIVerifier.MAX_POLYMARKET_CATALYST_AGE_MINUTES
+            cls.MAX_POLYMARKET_CATALYST_AGE_MINUTES
             if is_pm
-            else Gate2AIVerifier.MAX_CATALYST_AGE_MINUTES
+            else cls.MAX_CATALYST_AGE_MINUTES
         )
 
         flaws = list(raw_result.red_team_flaws_detected)
@@ -452,21 +629,38 @@ class Gate2AIVerifier:
                     veto = True
                     if "No verifiable source URLs provided" not in flaws:
                         flaws.append("No verifiable source URLs provided")
+                timestamps_verified = (
+                    raw_result.source_timestamps_verified
+                    and catalyst_meta_ok
+                    and (not catalyst.is_recycled_or_old_news)
+                    and (not catalyst.is_hazard_or_trap)
+                )
             else:
-                catalyst_meta_ok = True
-
-            timestamps_verified = (
-                raw_result.source_timestamps_verified
-                and catalyst_meta_ok
-                and (not catalyst.is_recycled_or_old_news)
-                and (not catalyst.is_hazard_or_trap)
-            )
+                # Pure order-flow Track A HL: never fail on news timestamp verification
+                timestamps_verified = (
+                    (not catalyst.is_recycled_or_old_news)
+                    and (not catalyst.is_hazard_or_trap)
+                )
 
         if not timestamps_verified:
             veto = True
 
         computed_final_score = max(
             0, raw_result.bull_thesis_score - raw_result.red_team_penalty
+        )
+        inferred_trap_prob = min(1.0, max(0.0, raw_result.red_team_penalty / 35.0))
+        if inferred_trap_prob >= cls.MAX_BULL_TRAP_PROBABILITY:
+            veto = True
+
+        ev_r, tier, risk_mult = cls.classify_conviction_tier(
+            anomaly=anomaly,
+            win_probability=raw_result.estimated_win_probability,
+            trap_prob=inferred_trap_prob,
+            final_confidence_score=computed_final_score,
+            hard_veto=veto,
+            tp_sl_ratio=tp_sl_ratio,
+            tp_sl_ratio_mean_rev=tp_sl_ratio_mean_rev,
+            min_pm_edge=min_pm_edge,
         )
 
         return AIVerificationResultDTO(
@@ -480,18 +674,27 @@ class Gate2AIVerifier:
             red_team_penalty=raw_result.red_team_penalty,
             estimated_win_probability=raw_result.estimated_win_probability,
             final_confidence_score=computed_final_score,
+            ev_r=ev_r,
+            conviction_tier=tier,
+            risk_multiplier=risk_mult,
         )
 
     @classmethod
     def passes_gate2(cls, verification: AIVerificationResultDTO) -> bool:
         """
-        Pass Criteria (Section 6.3):
-        red_team_veto == False AND S_final >= 78.
+        BOLT v2.0 EV-Driven Pass Criteria:
+        - `red_team_veto == False`
+        - `conviction_tier != "NONE"` AND `risk_multiplier > 0`
+        - If `ev_r` was computed by Gate 2 tier classification, approval follows the tier directly;
+          otherwise requires `final_confidence_score >= MIN_CONFIDENCE_SCORE` (55).
         """
-        return (
-            not verification.red_team_veto
-            and verification.final_confidence_score >= cls.MIN_CONFIDENCE_SCORE
-        )
+        if verification.red_team_veto:
+            return False
+        if verification.conviction_tier == "NONE" or verification.risk_multiplier <= Decimal("0"):
+            return False
+        if verification.ev_r is not None:
+            return True
+        return verification.final_confidence_score >= cls.MIN_CONFIDENCE_SCORE
 
     @staticmethod
     def _build_audit_envelope_json(
@@ -535,6 +738,35 @@ class Gate2AIVerifier:
         eval_now = anomaly.timestamp_utc or datetime.now(timezone.utc)
         if self._anomaly_repo is not None:
             await self._anomaly_repo.save_anomaly(anomaly, passed_gate2=False)
+
+        # Mode 1 Polymarket Structural Arbitrage: bypass Gate 2 AI completely ($0 AI cost)
+        if anomaly.strategy_type == StrategyType.POLY_STRUCTURAL_ARB:
+            arb_verdict = self.build_structural_arb_verification(anomaly)
+            raw_json = self._build_audit_envelope_json(
+                provider="POLY_STRUCTURAL_ARB_BYPASS",
+                verification=arb_verdict,
+                ai_latency_ms=0,
+            )
+            if self._verification_repo is not None:
+                await self._verification_repo.save_verification(
+                    verification=arb_verdict,
+                    raw_json_response=raw_json,
+                    is_paid_call=False,
+                    status="COMPLETED",
+                    evaluated_at_utc=eval_now,
+                    ai_latency_ms=0,
+                )
+            if self._anomaly_repo is not None:
+                await self._anomaly_repo.mark_passed_gate2(
+                    anomaly.anomaly_id, passed=True
+                )
+            logger.info(
+                "[INFO] Gate 2 POLY_STRUCTURAL_ARB $0-AI bypass approved for %s (%s): ev_r=%s",
+                anomaly.symbol_or_market_id,
+                anomaly.anomaly_id,
+                arb_verdict.ev_r,
+            )
+            return arb_verdict, True
 
         if self.is_fallback_quant_only_mode():
             validated = self.build_fallback_quant_only_verification(anomaly).model_copy(
@@ -770,6 +1002,9 @@ class Gate2AIVerifier:
                     anomaly=anomaly,
                     catalyst=catalyst,
                     decision=gemini_decision,
+                    tp_sl_ratio=self._tp_sl_ratio,
+                    tp_sl_ratio_mean_rev=self._tp_sl_ratio_mean_rev,
+                    min_pm_edge=self._polymarket_min_edge,
                 ).model_copy(update={"ai_latency_ms": total_latency_ms})
                 raw_json = self._build_audit_envelope_json(
                     provider="gemini-decision-1",
@@ -813,6 +1048,9 @@ class Gate2AIVerifier:
                     anomaly=anomaly,
                     catalyst=catalyst,
                     raw_result=raw_verification,
+                    tp_sl_ratio=self._tp_sl_ratio,
+                    tp_sl_ratio_mean_rev=self._tp_sl_ratio_mean_rev,
+                    min_pm_edge=self._polymarket_min_edge,
                 ).model_copy(update={"ai_latency_ms": total_latency_ms})
                 fb_provider = getattr(
                     self._router, "active_step2b_fallback_provider", "deepseek-flash"
@@ -876,19 +1114,24 @@ class Gate2AIVerifier:
 
         if passed:
             logger.info(
-                "[INFO] Gate 2 PASSED for %s (%s): score=%d prob=%.2f latency_ms=%s",
+                "[INFO] Gate 2 PASSED for %s (%s): tier=%s mult=%sx ev_r=%s score=%d prob=%.2f latency_ms=%s",
                 anomaly.symbol_or_market_id,
                 anomaly.anomaly_id,
+                validated.conviction_tier,
+                validated.risk_multiplier,
+                validated.ev_r,
                 validated.final_confidence_score,
                 validated.estimated_win_probability,
                 validated.ai_latency_ms,
             )
         else:
             logger.info(
-                "[VETO] Gate 2 REJECTED %s (%s): veto=%s score=%d latency_ms=%s flaws=%s",
+                "[VETO] Gate 2 REJECTED %s (%s): veto=%s tier=%s ev_r=%s score=%d latency_ms=%s flaws=%s",
                 anomaly.symbol_or_market_id,
                 anomaly.anomaly_id,
                 validated.red_team_veto,
+                validated.conviction_tier,
+                validated.ev_r,
                 validated.final_confidence_score,
                 validated.ai_latency_ms,
                 validated.red_team_flaws_detected,

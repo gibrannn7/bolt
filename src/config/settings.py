@@ -88,6 +88,11 @@ class Settings(BaseSettings):
         ge=5,
         alias="ANOMALY_COOLDOWN_MINUTES",
     )
+    extreme_breakout_min_cooldown_minutes: int = Field(
+        default=30,
+        ge=5,
+        alias="EXTREME_BREAKOUT_MIN_COOLDOWN_MINUTES",
+    )
     max_gate2_calls_per_scan: int = Field(
         default=2,
         ge=1,
@@ -125,12 +130,12 @@ class Settings(BaseSettings):
         alias="HL_MIN_ORDER_USD",
     )
     hl_min_rvol: Decimal = Field(
-        default=Decimal("1.8"),
+        default=Decimal("1.6"),
         gt=Decimal("0"),
         alias="HL_MIN_RVOL",
     )
     hl_min_oi_delta_1h: Decimal = Field(
-        default=Decimal("0.02"),
+        default=Decimal("0.018"),
         ge=Decimal("0"),
         alias="HL_MIN_OI_DELTA_1H",
     )
@@ -139,10 +144,25 @@ class Settings(BaseSettings):
         gt=Decimal("0"),
         alias="TP_SL_RATIO",
     )
+    tp_sl_ratio_mean_rev: Decimal = Field(
+        default=Decimal("1.6"),
+        gt=Decimal("0"),
+        alias="TP_SL_RATIO_MEAN_REV",
+    )
     trailing_be_multiplier: Decimal = Field(
         default=Decimal("1.25"),
         gt=Decimal("0"),
         alias="TRAILING_BE_MULTIPLIER",
+    )
+    trailing_be_multiplier_mean_rev: Decimal = Field(
+        default=Decimal("1.0"),
+        gt=Decimal("0"),
+        alias="TRAILING_BE_MULTIPLIER_MEAN_REV",
+    )
+    hl_max_hold_hours_stagnant: int = Field(
+        default=18,
+        ge=1,
+        alias="HL_MAX_HOLD_HOURS_STAGNANT",
     )
     polymarket_private_key: SecretStr = Field(
         default=SecretStr(""),
@@ -161,6 +181,12 @@ class Settings(BaseSettings):
     polymarket_min_shares: Decimal = Field(
         default=Decimal("5.0"),
         alias="POLYMARKET_MIN_SHARES",
+    )
+    polymarket_min_edge: Decimal = Field(
+        default=Decimal("0.06"),
+        gt=Decimal("0"),
+        lt=Decimal("1"),
+        alias="POLYMARKET_MIN_EDGE",
     )
     custom_dns_doh_url: str = Field(
         default="https://cloudflare-dns.com/dns-query",

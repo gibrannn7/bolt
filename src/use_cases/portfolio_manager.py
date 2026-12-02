@@ -13,7 +13,13 @@ from src.domain.dtos import (
     MarketAnomalyDTO,
     TradeRecordDTO,
 )
-from src.domain.enums import ExecutionMode, OrderStatus, SignalDirection, VenueType
+from src.domain.enums import (
+    ExecutionMode,
+    OrderStatus,
+    SignalDirection,
+    StrategyType,
+    VenueType,
+)
 from src.domain.interfaces import (
     AIVerificationRepositoryProtocol,
     AccountLedgerRepositoryProtocol,
@@ -323,7 +329,9 @@ class PortfolioManager:
             )
             return []
 
-        # Layer 2: Per-Symbol Cooldown (default 90m, bypassed for extreme HL breakouts RVOL>=3.2 & |OI_1h|>=5%)
+        # Layer 2: Per-Symbol Cooldown (90m routine; hard 30m + same-candle lock even on extreme breakouts!)
+        routine_cooldown_min = float(self._settings.anomaly_cooldown_minutes)
+        extreme_min_cooldown_min = float(self._settings.extreme_breakout_min_cooldown_minutes)
         cooldown_cutoff_iso = (
             ref_now - timedelta(minutes=self._settings.anomaly_cooldown_minutes)
         ).isoformat()
@@ -334,39 +342,98 @@ class PortfolioManager:
             key = (anom.venue, anom.symbol_or_market_id)
             if key in seen_keys:
                 continue
-            if self._anomaly_repo is not None and hasattr(
-                self._anomaly_repo, "has_recent_gate2_evaluation"
-            ):
-                recently_evaluated = await self._anomaly_repo.has_recent_gate2_evaluation(
-                    symbol_or_market_id=anom.symbol_or_market_id,
-                    since_utc_iso=cooldown_cutoff_iso,
-                    venue=anom.venue,
-                )
-                if recently_evaluated:
-                    if self.is_extreme_hyperliquid_breakout(anom):
-                        logger.info(
-                            "[INFO] Pre-Gate-2 Shield: Extreme HL breakout %s (RVOL=%.2fx, |OI_1h|=%.2f%%) bypassing %dm cooldown window.",
-                            anom.symbol_or_market_id,
-                            anom.rvol_ratio,
-                            abs(anom.oi_delta_1h_pct or 0.0) * 100.0,
-                            self._settings.anomaly_cooldown_minutes,
+            if self._anomaly_repo is not None:
+                if hasattr(self._anomaly_repo, "get_last_gate2_evaluation_meta"):
+                    last_meta = await self._anomaly_repo.get_last_gate2_evaluation_meta(
+                        symbol_or_market_id=anom.symbol_or_market_id,
+                        venue=anom.venue,
+                    )
+                    if last_meta is not None:
+                        last_eval_dt = last_meta["evaluated_at_utc"]
+                        last_candle_ts = last_meta.get("trigger_candle_close_ts_ms")
+                        age_min = (ref_now - last_eval_dt).total_seconds() / 60.0
+                        same_candle = (
+                            anom.trigger_candle_close_ts_ms is not None
+                            and last_candle_ts is not None
+                            and anom.trigger_candle_close_ts_ms == last_candle_ts
                         )
-                    else:
-                        logger.info(
-                            "[INFO] Pre-Gate-2 Shield: Skipping %s (within %dm cooldown window).",
-                            anom.symbol_or_market_id,
-                            self._settings.anomaly_cooldown_minutes,
-                        )
-                        continue
+                        if same_candle or age_min < extreme_min_cooldown_min:
+                            logger.info(
+                                "[INFO] Pre-Gate-2 Shield: Skipping %s (hard %dm anti-spam / same-candle lock: age=%.1fm same_candle=%s).",
+                                anom.symbol_or_market_id,
+                                int(extreme_min_cooldown_min),
+                                age_min,
+                                same_candle,
+                            )
+                            continue
+                        if age_min < routine_cooldown_min:
+                            if self.is_extreme_hyperliquid_breakout(anom):
+                                logger.info(
+                                    "[INFO] Pre-Gate-2 Shield: Extreme HL breakout %s (RVOL=%.2fx, |OI_1h|=%.2f%%, age=%.1fm >= %dm) bypassing %dm cooldown window.",
+                                    anom.symbol_or_market_id,
+                                    anom.rvol_ratio,
+                                    abs(anom.oi_delta_1h_pct or 0.0) * 100.0,
+                                    age_min,
+                                    int(extreme_min_cooldown_min),
+                                    int(routine_cooldown_min),
+                                )
+                            else:
+                                logger.info(
+                                    "[INFO] Pre-Gate-2 Shield: Skipping %s (within %dm cooldown window: age=%.1fm).",
+                                    anom.symbol_or_market_id,
+                                    int(routine_cooldown_min),
+                                    age_min,
+                                )
+                                continue
+                elif hasattr(self._anomaly_repo, "has_recent_gate2_evaluation"):
+                    recently_evaluated = await self._anomaly_repo.has_recent_gate2_evaluation(
+                        symbol_or_market_id=anom.symbol_or_market_id,
+                        since_utc_iso=cooldown_cutoff_iso,
+                        venue=anom.venue,
+                    )
+                    if recently_evaluated:
+                        if self.is_extreme_hyperliquid_breakout(anom):
+                            extreme_cutoff_iso = (
+                                ref_now - timedelta(minutes=int(extreme_min_cooldown_min))
+                            ).isoformat()
+                            within_hard_lock = await self._anomaly_repo.has_recent_gate2_evaluation(
+                                symbol_or_market_id=anom.symbol_or_market_id,
+                                since_utc_iso=extreme_cutoff_iso,
+                                venue=anom.venue,
+                            )
+                            if within_hard_lock:
+                                logger.info(
+                                    "[INFO] Pre-Gate-2 Shield: Skipping extreme HL breakout %s (within hard %dm anti-spam lock).",
+                                    anom.symbol_or_market_id,
+                                    int(extreme_min_cooldown_min),
+                                )
+                                continue
+                        else:
+                            logger.info(
+                                "[INFO] Pre-Gate-2 Shield: Skipping %s (within %dm cooldown window).",
+                                anom.symbol_or_market_id,
+                                self._settings.anomaly_cooldown_minutes,
+                            )
+                            continue
             seen_keys.add(key)
             cooldown_passed.append(anom)
 
         if not cooldown_passed:
             return []
 
+        # Mode 1 POLY_STRUCTURAL_ARB costs $0 AI and bypasses paid-AI Layer 4 pacing caps
+        zero_ai_arbs = [
+            a for a in cooldown_passed if a.strategy_type == StrategyType.POLY_STRUCTURAL_ARB
+        ]
+        ai_candidates = [
+            a for a in cooldown_passed if a.strategy_type != StrategyType.POLY_STRUCTURAL_ARB
+        ]
+        if not ai_candidates:
+            return zero_ai_arbs
+
         # Layer 3 & Layer 4: Top-K Ranking, Hourly Pacing Cap, Breakout Quota Reserve & Hard 24h Ceiling
         ranked = sorted(
-            cooldown_passed,
+            ai_candidates,
             key=self.compute_candidate_priority_score,
             reverse=True,
         )
@@ -375,7 +442,7 @@ class PortfolioManager:
         if self._verification_repo is None or not hasattr(
             self._verification_repo, "count_rolling_24h_ai_calls"
         ):
-            return ranked[:max_per_scan]
+            return zero_ai_arbs + ranked[:max_per_scan]
 
         since_24h_iso = (ref_now - timedelta(hours=24)).isoformat()
         calls_last_24h = await self._verification_repo.count_rolling_24h_ai_calls(
@@ -388,7 +455,7 @@ class PortfolioManager:
                 "[WARN] Pre-Gate-2 Shield: Daily AI call cap (%d/24h) reached.",
                 max_daily,
             )
-            return []
+            return zero_ai_arbs
 
         since_1h_iso = (ref_now - timedelta(hours=1)).isoformat()
         if hasattr(self._verification_repo, "count_rolling_1h_ai_calls"):
@@ -451,7 +518,7 @@ class PortfolioManager:
             projected_24h += 1
             projected_1h += 1
 
-        return selected
+        return zero_ai_arbs + selected
 
     async def validate_semi_auto_approval(
         self,
@@ -672,6 +739,7 @@ class PortfolioManager:
             tp_order_id=tp_order_id,
             cloid=cloid,
             filled_units=filled_units,
+            strategy_type=order.strategy_type,
         )
 
         brier_dto: Optional[BrierTrackingDTO] = None
@@ -1510,9 +1578,45 @@ class PortfolioManager:
                         hit_status = OrderStatus.CLOSED_TP
                         exit_px = trade.take_profit_price
 
+            # 4b. Hyperliquid Stagnation Time-Stop (default >= 18h with unrealized PnL in [-0.30R, +0.40R])
+            if (
+                hit_status is None
+                and trade.venue == VenueType.HYPERLIQUID
+                and current_px is not None
+            ):
+                hold_hours = (ref_now - trade.opened_at_utc).total_seconds() / 3600.0
+                if hold_hours >= float(self._settings.hl_max_hold_hours_stagnant):
+                    r_dist = (
+                        Gate3RiskEngine.ATR_STOP_MULTIPLIER * trade.initial_atr_14
+                        if (
+                            trade.initial_atr_14 is not None
+                            and trade.initial_atr_14 > Decimal("0")
+                        )
+                        else abs(trade.entry_price - trade.stop_loss_price)
+                    )
+                    if r_dist > Decimal("0"):
+                        signed_move = (
+                            (current_px - trade.entry_price)
+                            if trade.direction == SignalDirection.LONG
+                            else (trade.entry_price - current_px)
+                        )
+                        pnl_r = float(signed_move / r_dist)
+                        if -0.30 <= pnl_r <= 0.40:
+                            hit_status = OrderStatus.CLOSED_MANUAL
+                            exit_px = current_px
+                            close_reason_override = "TIME_STOP_STAGNANT"
+                            logger.info(
+                                "[ORDER] Triggering TIME_STOP_STAGNANT for %s (%s): held=%.1fh pnl_r=%+.2fR",
+                                trade.order_id,
+                                trade.symbol_or_market_id,
+                                hold_hours,
+                                pnl_r,
+                            )
+
             if hit_status is not None and exit_px is not None:
                 # For LIVE exits not already settled by market resolution/external flat, execute live exit FIRST
-                if is_live_trade and close_reason_override is None:
+                needs_live_exit = close_reason_override is None or close_reason_override == "TIME_STOP_STAGNANT"
+                if is_live_trade and needs_live_exit:
                     units = (
                         trade.filled_units
                         if trade.filled_units is not None and trade.filled_units > Decimal("0")
@@ -1593,7 +1697,10 @@ class PortfolioManager:
                     exit_px=exit_px,
                     close_reason=close_reason,
                     ref_now=ref_now,
-                    zero_slippage=(close_reason_override is not None),
+                    zero_slippage=(
+                        close_reason_override is not None
+                        and close_reason_override != "TIME_STOP_STAGNANT"
+                    ),
                 )
                 if updated_trade is not None:
                     closed_or_updated.append(updated_trade)
@@ -1628,6 +1735,11 @@ class PortfolioManager:
                     roundtrip_fee_rate = (
                         self._settings.hl_taker_fee_bps * Decimal("2")
                     ) / Decimal("10000")
+                    be_mult = (
+                        self._settings.trailing_be_multiplier_mean_rev
+                        if trade.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+                        else self._settings.trailing_be_multiplier
+                    )
                     new_sl = Gate3RiskEngine.compute_trailing_stop_breakeven(
                         entry_price=trade.entry_price,
                         current_price=current_px,
@@ -1636,7 +1748,7 @@ class PortfolioManager:
                         direction=trade.direction,
                         fee_rate=roundtrip_fee_rate,
                         sz_decimals=trade.sz_decimals,
-                        trailing_be_multiplier=self._settings.trailing_be_multiplier,
+                        trailing_be_multiplier=be_mult,
                         slippage_buffer=Gate3RiskEngine.TRAILING_BE_SLIPPAGE_BUFFER,
                     )
                     if new_sl is not None:

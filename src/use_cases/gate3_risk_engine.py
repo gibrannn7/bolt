@@ -13,7 +13,7 @@ from src.domain.dtos import (
     RiskStateDTO,
     TradeRecordDTO,
 )
-from src.domain.enums import SignalDirection, VenueType
+from src.domain.enums import SignalDirection, StrategyType, VenueType
 from src.domain.interfaces import (
     AccountLedgerRepositoryProtocol,
     RiskStateRepositoryProtocol,
@@ -51,13 +51,16 @@ class Gate3RiskEngine:
     MAX_CONCURRENT_OPEN_POSITIONS: int = 3
     ATR_STOP_MULTIPLIER: Decimal = Decimal("1.8")
     TP_SL_RATIO: Decimal = Decimal("2.0")
+    TP_SL_RATIO_MEAN_REV: Decimal = Decimal("1.6")
     TP_R_MULTIPLIER: Decimal = Decimal("2.0")
     TRAILING_BE_MULTIPLIER: Decimal = Decimal("1.25")
+    TRAILING_BE_MULTIPLIER_MEAN_REV: Decimal = Decimal("1.0")
     TRAILING_BE_SLIPPAGE_BUFFER: Decimal = Decimal("0.0004")
     BREAKEVEN_SCRATCH_TOLERANCE_PCT: Decimal = Decimal("0.002")
     MAX_LEVERAGE_MULTIPLIER: Decimal = Decimal("2.0")
 
-    MIN_POLYMARKET_EDGE: float = 0.12
+    MIN_POLYMARKET_EDGE: float = 0.06
+    MAX_PM_ARB_COMBINED_ASK: Decimal = Decimal("0.985")
     KELLY_FRACTION: Decimal = Decimal("0.25")
     MAX_POLYMARKET_BANKROLL_PCT: Decimal = Decimal("0.05")
     POLYMARKET_MIN_ORDER_USD: Decimal = Decimal("1.00")
@@ -74,12 +77,15 @@ class Gate3RiskEngine:
         starting_daily_equity_usd: Decimal = Decimal("100.00"),
         hl_min_order_usd: Decimal = Decimal("10.00"),
         polymarket_min_shares: Decimal = Decimal("5.0"),
+        polymarket_min_edge: Optional[float | Decimal] = None,
         max_margin_allocation_per_trade_pct: Decimal = Decimal("0.35"),
         max_concurrent_open_positions: int = 3,
         hyperliquid_allocation_pct: Decimal = Decimal("0.70"),
         polymarket_allocation_pct: Decimal = Decimal("0.30"),
         tp_sl_ratio: Optional[Decimal] = None,
+        tp_sl_ratio_mean_rev: Optional[Decimal] = None,
         trailing_be_multiplier: Optional[Decimal] = None,
+        trailing_be_multiplier_mean_rev: Optional[Decimal] = None,
         on_emergency_halt: Optional[
             Callable[[datetime, str], Coroutine[Any, Any, int]]
         ] = None,
@@ -90,6 +96,11 @@ class Gate3RiskEngine:
         self._starting_daily_equity_usd = starting_daily_equity_usd
         self._hl_min_order_usd = hl_min_order_usd
         self._polymarket_min_shares = polymarket_min_shares
+        self._polymarket_min_edge = (
+            float(polymarket_min_edge)
+            if polymarket_min_edge is not None
+            else self.MIN_POLYMARKET_EDGE
+        )
         self._max_margin_allocation_per_trade_pct = max_margin_allocation_per_trade_pct
         self._max_concurrent_open_positions = max_concurrent_open_positions
         self._hyperliquid_allocation_pct = hyperliquid_allocation_pct
@@ -97,10 +108,20 @@ class Gate3RiskEngine:
         self._tp_sl_ratio = (
             tp_sl_ratio if tp_sl_ratio is not None else self.TP_SL_RATIO
         )
+        self._tp_sl_ratio_mean_rev = (
+            tp_sl_ratio_mean_rev
+            if tp_sl_ratio_mean_rev is not None
+            else self.TP_SL_RATIO_MEAN_REV
+        )
         self._trailing_be_multiplier = (
             trailing_be_multiplier
             if trailing_be_multiplier is not None
             else self.TRAILING_BE_MULTIPLIER
+        )
+        self._trailing_be_multiplier_mean_rev = (
+            trailing_be_multiplier_mean_rev
+            if trailing_be_multiplier_mean_rev is not None
+            else self.TRAILING_BE_MULTIPLIER_MEAN_REV
         )
         self._on_emergency_halt = on_emergency_halt
 
@@ -400,9 +421,18 @@ class Gate3RiskEngine:
         p_win = verification.estimated_win_probability
         if not math.isfinite(p_win):
             return None
-        ev_ratio = (p_win * float(self._tp_sl_ratio)) - ((1.0 - p_win) * 1.0)
-        if ev_ratio <= 0.0:
+
+        risk_mult = verification.risk_multiplier
+        if not risk_mult.is_finite() or risk_mult <= Decimal("0"):
             return None
+
+        is_mean_rev = anomaly.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+        eff_tp_ratio = self._tp_sl_ratio_mean_rev if is_mean_rev else self._tp_sl_ratio
+        eff_be_mult = (
+            self._trailing_be_multiplier_mean_rev
+            if is_mean_rev
+            else self._trailing_be_multiplier
+        )
 
         resolved_sz_decimals = infer_sz_decimals_from_step(
             sz_decimals=anomaly.sz_decimals,
@@ -425,12 +455,26 @@ class Gate3RiskEngine:
 
         if anomaly.proposed_direction == SignalDirection.LONG:
             stop_px_raw = entry_px_raw - delta_sl_raw
-            tp_px_raw = entry_px_raw + (self._tp_sl_ratio * delta_sl_raw)
+            tp_px_raw = entry_px_raw + (eff_tp_ratio * delta_sl_raw)
+            if (
+                is_mean_rev
+                and anomaly.daily_vwap_price is not None
+                and anomaly.daily_vwap_price.is_finite()
+                and anomaly.daily_vwap_price > entry_px_raw
+            ):
+                tp_px_raw = min(tp_px_raw, anomaly.daily_vwap_price)
             if stop_px_raw <= Decimal("0"):
                 return None
         elif anomaly.proposed_direction == SignalDirection.SHORT:
             stop_px_raw = entry_px_raw + delta_sl_raw
-            tp_px_raw = entry_px_raw - (self._tp_sl_ratio * delta_sl_raw)
+            tp_px_raw = entry_px_raw - (eff_tp_ratio * delta_sl_raw)
+            if (
+                is_mean_rev
+                and anomaly.daily_vwap_price is not None
+                and anomaly.daily_vwap_price.is_finite()
+                and Decimal("0") < anomaly.daily_vwap_price < entry_px_raw
+            ):
+                tp_px_raw = max(tp_px_raw, anomaly.daily_vwap_price)
             if tp_px_raw <= Decimal("0"):
                 return None
         else:
@@ -448,10 +492,16 @@ class Gate3RiskEngine:
                 return None
 
         delta_sl = abs(entry_px - stop_px)
-        if delta_sl <= Decimal("0"):
+        delta_tp = abs(tp_px - entry_px)
+        if delta_sl <= Decimal("0") or delta_tp <= Decimal("0"):
             return None
 
-        risk_usd = self.RISK_PER_TRADE_PCT * account_equity_usd
+        realized_rr = float(delta_tp / delta_sl)
+        ev_ratio = (p_win * realized_rr) - ((1.0 - p_win) * 1.0)
+        if ev_ratio <= 0.0:
+            return None
+
+        risk_usd = self.RISK_PER_TRADE_PCT * risk_mult * account_equity_usd
         units_q = risk_usd / delta_sl
         notional_usd = units_q * entry_px
 
@@ -536,6 +586,10 @@ class Gate3RiskEngine:
             initial_atr_14=anomaly.atr_14,
             neg_risk=False,
             bid_ask_spread=anomaly.bid_ask_spread,
+            strategy_type=anomaly.strategy_type,
+            trailing_be_multiplier=eff_be_mult,
+            conviction_tier=verification.conviction_tier,
+            risk_multiplier=risk_mult,
         )
 
     def size_polymarket_order(
@@ -546,10 +600,13 @@ class Gate3RiskEngine:
         available_margin_usd: Optional[Decimal] = None,
     ) -> Optional[ApprovedOrderDTO]:
         """
-        Calculates dual-sided (`BUY_YES` vs `BUY_NO`) Quarter-Kelly size per Section 6.4,
-        enforcing dynamic `minimum_tick_size`, Polymarket minimum order constraints
-        (5.0 shares and $1.00 minimum notional), strict 5.0% max bankroll cap,
-        and fail-closed `no_token_id` validation for `BUY_NO`.
+        Calculates Polymarket position sizing across both BOLT v2.0 modes:
+        - Mode 1 (`POLY_STRUCTURAL_ARB`): Zero-AI paired CLOB ask arb (`best_ask_yes + best_ask_no < 0.985`),
+          sizing safely within <= 5% equity per leg and available margin.
+        - Mode 2 (`POLY_EVENT_SNIPER`): Dual-sided (`BUY_YES` vs `BUY_NO`) Quarter-Kelly sizing
+          with realistic `POLYMARKET_MIN_EDGE` (default 0.06), strict 5.0% max bankroll cap,
+          minimum 5 shares and $1.00 notional floor, dynamic `minimum_tick_size` rounding,
+          and fail-closed `no_token_id` validation for `BUY_NO`.
         """
         if not Gate2AIVerifier.passes_gate2(verification):
             return None
@@ -563,6 +620,88 @@ class Gate3RiskEngine:
             if available_margin_usd is not None
             else account_equity_usd
         )
+        tick = (
+            anomaly.tick_size
+            if (anomaly.tick_size.is_finite() and Decimal("0") < anomaly.tick_size < Decimal("1"))
+            else (
+                anomaly.sz_decimals_or_tick
+                if (
+                    anomaly.sz_decimals_or_tick.is_finite()
+                    and Decimal("0") < anomaly.sz_decimals_or_tick < Decimal("1")
+                )
+                else Decimal("0.01")
+            )
+        )
+
+        if anomaly.strategy_type == StrategyType.POLY_STRUCTURAL_ARB:
+            ask_yes = anomaly.best_ask_yes
+            ask_no = anomaly.best_ask_no
+            if (
+                ask_yes is None
+                or ask_no is None
+                or not (ask_yes.is_finite() and ask_no.is_finite())
+                or ask_yes <= Decimal("0")
+                or ask_no <= Decimal("0")
+            ):
+                return None
+            combined_ask = ask_yes + ask_no
+            if combined_ask >= self.MAX_PM_ARB_COMBINED_ASK:
+                return None
+            if not anomaly.target_token_id or not anomaly.no_token_id:
+                return None
+
+            per_leg_cap_usd = self.MAX_POLYMARKET_BANKROLL_PCT * account_equity_usd
+            pair_margin_cap_usd = min(per_leg_cap_usd * Decimal("2"), avail_margin)
+            if anomaly.arb_top_book_depth_usd is not None and anomaly.arb_top_book_depth_usd > Decimal("0"):
+                per_leg_cap_usd = min(per_leg_cap_usd, anomaly.arb_top_book_depth_usd)
+                pair_margin_cap_usd = min(pair_margin_cap_usd, per_leg_cap_usd * Decimal("2"))
+
+            if per_leg_cap_usd < self.POLYMARKET_MIN_ORDER_USD or pair_margin_cap_usd < self.POLYMARKET_MIN_ORDER_USD:
+                return None
+
+            max_units_yes = per_leg_cap_usd / ask_yes
+            max_units_no = per_leg_cap_usd / ask_no
+            max_units_pair = pair_margin_cap_usd / combined_ask
+            units = min(max_units_yes, max_units_no, max_units_pair).quantize(
+                Decimal("0.01"), rounding=ROUND_DOWN
+            )
+            position_usd = (units * combined_ask).quantize(
+                Decimal("0.01"), rounding=ROUND_DOWN
+            )
+            if units < self._polymarket_min_shares or position_usd < self.POLYMARKET_MIN_ORDER_USD:
+                return None
+
+            entry_px = round_polymarket_price(combined_ask, tick_size=tick, rounding=ROUND_DOWN)
+            tp_px = round_polymarket_price(
+                min(Decimal("0.99"), Decimal("1.0") - tick), tick_size=tick, rounding=ROUND_DOWN
+            )
+            stop_px = tick
+            ev_ratio = float((Decimal("1.0") - combined_ask) / combined_ask)
+            return ApprovedOrderDTO(
+                order_id=f"ord-pm-arb-{uuid.uuid4().hex[:8]}",
+                anomaly_id=anomaly.anomaly_id,
+                venue=VenueType.POLYMARKET,
+                symbol_or_market_id=anomaly.symbol_or_market_id,
+                direction=SignalDirection.BUY_YES,
+                entry_price_limit=entry_px,
+                stop_loss_price=stop_px,
+                take_profit_price=tp_px,
+                position_size_usd=position_usd,
+                position_size_units=units,
+                risk_amount_usd=Decimal("0.01"),
+                expected_value_ratio=round(ev_ratio, 4),
+                target_token_id=anomaly.target_token_id,
+                sz_decimals=None,
+                tick_size=tick,
+                sz_decimals_or_tick=tick,
+                initial_atr_14=None,
+                neg_risk=anomaly.neg_risk,
+                bid_ask_spread=anomaly.bid_ask_spread,
+                strategy_type=StrategyType.POLY_STRUCTURAL_ARB,
+                conviction_tier=verification.conviction_tier,
+                risk_multiplier=verification.risk_multiplier,
+            )
+
         p_model = Decimal(f"{verification.estimated_win_probability:.6f}")
         p_yes = anomaly.current_price
         if not p_yes.is_finite() or not (Decimal("0") < p_yes < Decimal("1")):
@@ -571,7 +710,7 @@ class Gate3RiskEngine:
 
         edge_yes = p_model - p_yes
         edge_no = (Decimal("1.0") - p_model) - p_no
-        min_edge = Decimal(f"{self.MIN_POLYMARKET_EDGE:.4f}")
+        min_edge = Decimal(f"{self._polymarket_min_edge:.4f}")
 
         if edge_yes >= min_edge:
             direction = SignalDirection.BUY_YES
@@ -598,18 +737,6 @@ class Gate3RiskEngine:
         else:
             return None
 
-        tick = (
-            anomaly.tick_size
-            if (anomaly.tick_size.is_finite() and Decimal("0") < anomaly.tick_size < Decimal("1"))
-            else (
-                anomaly.sz_decimals_or_tick
-                if (
-                    anomaly.sz_decimals_or_tick.is_finite()
-                    and Decimal("0") < anomaly.sz_decimals_or_tick < Decimal("1")
-                )
-                else Decimal("0.01")
-            )
-        )
         entry_px = round_polymarket_price(cost_c_raw, tick_size=tick, rounding=ROUND_DOWN)
         denom = Decimal("1.0") - entry_px
         if denom <= Decimal("0") or entry_px <= Decimal("0"):
@@ -710,6 +837,9 @@ class Gate3RiskEngine:
             initial_atr_14=None,
             neg_risk=anomaly.neg_risk,
             bid_ask_spread=anomaly.bid_ask_spread,
+            strategy_type=anomaly.strategy_type,
+            conviction_tier=verification.conviction_tier,
+            risk_multiplier=verification.risk_multiplier,
         )
 
     @classmethod

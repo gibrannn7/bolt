@@ -7,64 +7,68 @@ BOLT is a capital-efficient, production-grade quantitative trading and predictio
 
 ---
 
-## 1. System Architecture (The 3-Gate Funnel — v1.1.4)
+## 1. System Architecture (The 3-Gate Funnel — BOLT v2.0)
 
 ```text
 [Market Data Streams: Hyperliquid Info REST + Polymarket Gamma & CLOB Batch APIs]
                                        |
                                        v
 +-------------------------------------------------------------------------------+
-| GATE 1: DETERMINISTIC QUANT & MICROSTRUCTURE FILTER (Vectorized Python/NumPy) |
-| - Track A Hyperliquid (5m scan): 24h Vol >= $2M, RVOL >= 1.8x,                |
-|   1h OI Delta >= +2.0%, 15m Liq Guard, CLV >= 0.60, Basis +/-0.45%,           |
-|   2.2-Sigma VWAP (+ Early-UTC Floor), BTC Macro Guard                         |
-| - Track B Polymarket (10m scan): Non-sports, 6h <= Resolution <= 72h,         |
-|   Vol >= $50k, Spread <= $0.03, Prob in [$0.15, $0.85], 1h Warmup Guard,      |
-|   (|1h Shift| >= 2.5c & 1h Vol >= $5k) OR (|1h Shift| >= 5c & 1h Vol >= $2k)  |
+| GATE 1: MULTI-REGIME DETERMINISTIC QUANT FILTER (Vectorized Python/NumPy)     |
+| - HL Engine A (MOMENTUM_BREAKOUT, Composite Score 0-100 >= 65):               |
+|   Vol >= $2M, RVOL >= 1.6x, OI_1h >= +1.8%, dir CLV >= 0.58, basis <= 0.45%,  |
+|   |VWAP_z| <= 2.4, BTC Macro Guard + Opposing Squeeze Funding Bonus           |
+| - HL Engine B (MEAN_REVERSION_SQUEEZE, Exhaustion Reversal):                  |
+|   Vol >= $3M, RVOL >= 2.0x, |VWAP_z| >= 2.2, opposing wick CLV >= 0.68,       |
+|   crowded funding OR stalling/declining OI (<= +1.0%)                         |
+| - PM Mode 1 (POLY_STRUCTURAL_ARB, $0 AI): ask_yes + ask_no < 0.985, >= $50    |
+| - PM Mode 2 (POLY_EVENT_SNIPER): Non-sports/non-vanity, 6h-72h, Vol >= $50k,  |
+|   Spread <= $0.03, 1h Warmup Guard, (|1h| >= 2.5c & $5k) OR (|1h| >= 5c & $2k)|
 +-------------------------------------------------------------------------------+
-                                       | (Top ~2% microstructure anomalies)
+                                       | (Top ~2% multi-regime setups)
                                        v
 +-------------------------------------------------------------------------------+
-| 4-LAYER PRE-GATE-2 COST, PACING & MARGIN SHIELD (Pure Python, $0 Cost)        |
+| 4-LAYER PRE-GATE-2 COST, PACING & ANTI-SPAM SHIELD (Pure Python, $0 Cost)     |
 | - Circuit Breaker, Already-Open & Margin/Pending Reserve (Open < 3, >= $10)   |
-| - 90m Per-Symbol Cooldown (bypassed for extreme HL: RVOL >= 3.2 & |OI| >= 5%) |
-| - Top-2 per Scan Ranking, Max 3 AI Calls/Hour, Max 30 AI Calls/24h            |
-|   (6 calls reserved for extreme breakouts)                                    |
+| - 90m Routine Cooldown; Hard 30m + Same-Candle Lock EVEN on Extreme Breakouts |
+| - Top-2 per Scan, Max 3 AI Calls/Hr, Max 30 AI Calls/24h (6 breakout reserve) |
+| - POLY_STRUCTURAL_ARB bypasses paid-AI Layer 4 caps ($0 AI spend)             |
 +-------------------------------------------------------------------------------+
                                        |
                                        v
 +-------------------------------------------------------------------------------+
-| GATE 2: DUAL-TRACK ADVERSARIAL AI + EPISODIC MEMORY + CALIBRATED JUDGE        |
-| - Episodic Post-Mortem Memory: Injects <= 900 chars of last 5 closed trades   |
-|   (PnL, MFE/MAE, entry RVOL/OI/funding, win rate, loss streak) into Step 2A   |
-| - Step 2A (DeepSeek-V4.1-Flash via `deepseek-flash`, max 2 search/fetch):     |
-|   Stateless per-anomaly call, 120s timeout, reasoning_content/<think> trace:  |
-|   * Track A (HL): Minefield & Hazard Audit (exploits, delistings, unlocks,    |
-|     CEX whale dumps); passes clean order-flow breakouts without news catalyst |
+| GATE 2: DUAL-TRACK ADVERSARIAL AI + EPISODIC MEMORY + EV CONVICTION TIERS     |
+| - POLY_STRUCTURAL_ARB: Deterministic $0-AI bypass (P_win=0.99, 0 LLM calls)   |
+| - Episodic Memory: <= 900 chars of last 5 closed trades injected into Step 2A |
+| - Unambiguous CLV: raw_clv_0_to_1 + directional_close_strength_0_to_1         |
+| - Step 2A (DeepSeek-V4.1-Flash `deepseek-flash`, <= 2 search/fetch, 120s):    |
+|   * Track A (HL): Minefield/Hazard Audit; NEVER vetoes missing breaking news  |
 |   * Track B (PM): Strict <= 180m Event Catalyst + verifiable URLs short-cut   |
-| - Step 2B (Google gemini-decision-1 Free Tier, $0 via /v1beta/decisions):     |
-|   Zero-output-token calibrated probabilities (35x trap penalty, veto >= 0.45) |
-| - Fallback Hierarchy: gemini-decision-1 -> deepseek-flash -> legacy grok-4.7  |
+| - Step 2B (Google gemini-decision-1 Free Tier $0 / deepseek-flash fallback):  |
+|   EV-driven tiers (`ev_r = p*(RR-0.07) - (1-p)*1.07`), Hard Veto trap >= 0.40 |
+|   * TIER_3_HIGH (1.25x = 2.5% eq): ev_r >= 0.65, trap < 0.15, score >= 68     |
+|   * TIER_2_FULL (1.00x = 2.0% eq): ev_r >= 0.45, trap < 0.25, score >= 62     |
+|   * TIER_1_HALF (0.50x = 1.0% eq): ev_r >= 0.20, trap < 0.35, score >= 55     |
 +-------------------------------------------------------------------------------+
-                                       | (Passes if Veto == False & Score >= 78)
+                                       | (Passes Tier 1/2/3 & Veto == False)
                                        v
 +-------------------------------------------------------------------------------+
-| GATE 3: MATHEMATICAL RISK ENGINE, EXCHANGE FLOORS & 24H CIRCUIT BREAKER       |
-| - Hyperliquid: 2.0% equity risk at 1.8x closed-candle ATR-14 SL, 2.0x TP      |
-|   (1:2 R:R), 2.0x hard leverage cap, 35% max margin/trade, $10.00 min floor   |
-|   (<= 3.0% risk cap), trailing BE stop at +1.25x SL (+ fees & 4 bps slippage) |
-| - Polymarket: Symmetric BUY_YES / BUY_NO Quarter-Kelly sizing (edge >= 0.12,  |
-|   5.0% max bankroll cap, fair-value TP 0.85x edge, 0.25x SL, >= 5 shares/$1)  |
+| GATE 3: DYNAMIC CONVICTION RISK ENGINE, TIME-STOP & 24H CIRCUIT BREAKER       |
+| - Hyperliquid: 2.0% base risk * risk_multiplier (0.5x/1.0x/1.25x), 1.8x ATR SL|
+|   Engine A TP 2.0R (+1.25R BE); Engine B TP min(1.6R, VWAP) (+1.0R BE)        |
+|   2.0x max leverage, 35% max margin/trade, $10 floor (<= 3.0% risk cap)       |
+|   18-Hour Stagnation Time-Stop: closes stagnant [-0.30R, +0.40R] HL trades    |
+| - Polymarket: Quarter-Kelly (min edge >= 0.06) + <= 5% equity/leg Arb sizing  |
 | - Circuit Breaker: 24h lock on 3 losses (< -0.2% eq) or <= -5.0% 24h drawdown |
 +-------------------------------------------------------------------------------+
                                        |
                                        v
 +-------------------------------------------------------------------------------+
-| EXECUTION, DYNAMIC ACCOUNT LEDGER & TELEMETRY LAYER                           |
-| - Modes: PAPER | SEMI_AUTO | FULL_AUTO                                        |
+| EXECUTION, DYNAMIC ACCOUNT LEDGER, BACKTESTER & TELEMETRY LAYER               |
+| - Modes: PAPER | SEMI_AUTO | FULL_AUTO + 30-Day Historical Backtester         |
 | - Dynamic SQLite WAL account_ledger, funnel_metrics & rotating logs/bolt.log  |
-| - Telegram C2 (/status, /pnl, /export CSV upload, /halt), per-trade Open/Close|
-|   alerts & automated Weekly/Monthly performance digests with CSV attachments  |
+| - Telegram C2 (/status, /pnl, /export CSV upload, /halt), per-trade alerts    |
+|   & automated Weekly/Monthly performance digests with CSV attachments         |
 +-------------------------------------------------------------------------------+
 ```
 
@@ -82,7 +86,7 @@ bolt/
 ├── data/
 │   └── .gitkeep                     # SQLite WAL database & runtime heartbeat (data/bolt.db)
 ├── docs/
-│   ├── blueprint.md                 # Master architectural & math specification (v1.1.4)
+│   ├── blueprint.md                 # Master architectural & math specification (v2.0)
 │   ├── gemini_decision_api.md       # Google gemini-decision-1 REST Decisions API spec
 │   ├── hyperliquid_api.md           # Hyperliquid Info/Exchange REST & SDK spec
 │   ├── polymarket_api.md            # Polymarket Gamma & CLOB batch API spec
@@ -90,8 +94,9 @@ bolt/
 ├── logs/
 │   └── .gitkeep                     # Persistent rotating runtime logs (logs/bolt.log, 5MB x 5)
 ├── reports/
-│   └── .gitkeep                     # Exported post-mortem & weekly/monthly digest CSVs
+│   └── .gitkeep                     # Exported post-mortem, digest & optional backtest CSVs
 ├── scripts/
+│   ├── backtest.py                  # Built-in 30-day Hyperliquid historical backtester ($0)
 │   ├── live_smoke_test.py           # Mainnet read-only + $0 paper smoke test
 │   └── export_audit_report.py       # Post-mortem CSV/Excel audit report exporter
 ├── main.py                          # Application entrypoint & async task orchestrator
@@ -99,15 +104,15 @@ bolt/
 │   ├── config/
 │   │   └── settings.py              # Pydantic BaseSettings loading from .env
 │   ├── domain/
-│   │   ├── enums.py                 # VenueType, SignalDirection, ExecutionMode, OrderStatus
-│   │   ├── dtos.py                  # Immutable Pydantic v2 DTOs (frozen=True)
+│   │   ├── enums.py                 # VenueType, SignalDirection, StrategyType, ExecutionMode, OrderStatus
+│   │   ├── dtos.py                  # Immutable Pydantic v2 DTOs (frozen=True, Gate2VerdictDTO)
 │   │   ├── precision.py             # Hyperliquid 5-sig-fig & Polymarket tick rounding helpers
 │   │   └── interfaces.py            # Protocols and Abstract Base Classes
 │   ├── use_cases/
-│   │   ├── gate1_quant_filter.py    # Vectorized RVOL, OI delta, VWAP, ATR-14, Spread filters
-│   │   ├── gate2_ai_verifier.py     # Dual-Track DeepSeek-V4.1-Flash + Gemini Decision-1 verifier
-│   │   ├── gate3_risk_engine.py     # ATR sizing, Quarter-Kelly, exchange floors, Circuit Breaker
-│   │   └── portfolio_manager.py     # Dynamic ledger, adaptive pacing, fee/slippage, MFE/MAE, Brier
+│   │   ├── gate1_quant_filter.py    # Multi-regime Engine A/B HL + PM Structural Arb / Event Sniper
+│   │   ├── gate2_ai_verifier.py     # Dual-Track DeepSeek-V4.1-Flash + Gemini EV conviction verifier
+│   │   ├── gate3_risk_engine.py     # Dynamic conviction ATR sizing, 6% Quarter-Kelly, Arb & Circuit Breaker
+│   │   └── portfolio_manager.py     # Dynamic ledger, 30m anti-spam lock, 18h time-stop, MFE/MAE, Brier
 │   └── infrastructure/
 │       ├── db/
 │       │   ├── sqlite_client.py     # Async SQLite connection manager (PRAGMA journal_mode=WAL)
@@ -115,14 +120,15 @@ bolt/
 │       │   └── audit_exporter.py    # CSV post-mortem exporter with formula-injection hardening
 │       ├── venues/
 │       │   ├── hyperliquid_client.py# Hyperliquid Info/Exchange client with Semaphore(3) throttling
-│       │   └── polymarket_client.py # Polymarket Gamma/CLOB batch client with DoH fallback
+│       │   └── polymarket_client.py # Polymarket Gamma/CLOB batch client with /books arb enrichment
 │       ├── llm/
 │       │   ├── router.py            # DeepSeek-V4.1-Flash + Google Decisions API (+ legacy xAI) router
-│       │   └── prompts.py           # Dual-Track JSON schemas, episodic memory & decision rubrics
+│       │   └── prompts.py           # Dual-Track JSON schemas, CLV conventions, memory & rubrics
 │       └── notifications/
 │           └── telegram_bot.py      # ASCII-prefixed Telegram C2 (/status, /pnl, /export, /halt)
 └── tests/
     ├── unit/
+    │   ├── test_bolt_v2.py
     │   ├── test_dtos.py
     │   ├── test_gate1_math.py
     │   ├── test_gate2_verifier.py
@@ -168,16 +174,21 @@ Key configuration variables in `.env`:
 | `PAPER_INITIAL_EQUITY_USD` | `100.00` | Starting dynamic ledger equity in USD |
 | `HL_TAKER_FEE_BPS` | `3.5` | Hyperliquid taker fee in basis points (`0.035%`) |
 | `HL_MIN_ORDER_USD` | `10.00` | Hyperliquid minimum exchange order notional (`$10.00`) |
-| `HL_MIN_RVOL` | `1.8` | Gate 1 Hyperliquid minimum 15m Relative Volume multiple |
-| `HL_MIN_OI_DELTA_1H` | `0.02` | Gate 1 Hyperliquid minimum 1h Open Interest expansion (`+2.0%`) |
-| `TP_SL_RATIO` | `2.0` | Gate 3 Hyperliquid Take-Profit to Stop-Loss ratio (`1:2 R:R`) |
-| `TRAILING_BE_MULTIPLIER` | `1.25` | Trailing breakeven activation threshold (`+1.25x SL + 4 bps slippage`) |
-| `ANOMALY_COOLDOWN_MINUTES` | `90` | Per-symbol Gate 2 cooldown (bypassed on extreme HL breakouts `RVOL >= 3.2` & `\|OI_1h\| >= 5%`) |
-| `MAX_GATE2_CALLS_PER_SCAN` | `2` | Maximum Gate 2 AI evaluations per scan cycle |
+| `HL_MIN_RVOL` | `1.6` | Gate 1 Hyperliquid Engine A minimum 15m Relative Volume floor |
+| `HL_MIN_OI_DELTA_1H` | `0.018` | Gate 1 Hyperliquid Engine A minimum 1h Open Interest expansion (`+1.8%`) |
+| `TP_SL_RATIO` | `2.0` | Engine A (`MOMENTUM_BREAKOUT`) Take-Profit to Stop-Loss ratio (`1:2 R:R`) |
+| `TP_SL_RATIO_MEAN_REV` | `1.6` | Engine B (`MEAN_REVERSION_SQUEEZE`) max TP ratio (capped at closer of 1.6R or VWAP) |
+| `TRAILING_BE_MULTIPLIER` | `1.25` | Engine A trailing breakeven trigger (`+1.25R + fees + 4 bps slippage`) |
+| `TRAILING_BE_MULTIPLIER_MEAN_REV` | `1.0` | Engine B trailing breakeven trigger (`+1.0R + fees + 4 bps slippage`) |
+| `HL_MAX_HOLD_HOURS_STAGNANT` | `18` | Stagnation time-stop closing HL positions in `[-0.30R, +0.40R]` after 18h |
+| `ANOMALY_COOLDOWN_MINUTES` | `90` | Routine per-symbol Gate 2 cooldown |
+| `EXTREME_BREAKOUT_MIN_COOLDOWN_MINUTES` | `30` | Hard anti-spam minimum lock + same-candle lock even on extreme HL breakouts |
+| `MAX_GATE2_CALLS_PER_SCAN` | `2` | Maximum paid Gate 2 AI evaluations per scan cycle |
 | `MAX_HOURLY_AI_CALLS` | `3` | Rolling 60-minute paid Gate 2 AI call cap |
 | `MAX_DAILY_AI_CALLS` | `30` | Rolling 24-hour paid Gate 2 AI call cap |
 | `DAILY_AI_BREAKOUT_RESERVE` | `6` | Daily AI quota slots reserved for extreme breakouts |
 | `POLYMARKET_MIN_SHARES` | `5.0` | Polymarket minimum order size in outcome shares |
+| `POLYMARKET_MIN_EDGE` | `0.06` | Minimum Polymarket Event Sniper edge (`6c`) required for execution |
 | `CUSTOM_DNS_DOH_URL` | `https://cloudflare-dns.com/dns-query` | DNS-over-HTTPS resolver for sinkholed networks |
 | `DEEPSEEK_API_KEY` | `""` | Primary Step 2A DeepSeek API key (`MOCK` for `$0` smoke mode) |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | DeepSeek OpenAI-compatible API base URL |
@@ -225,6 +236,18 @@ To test live mainnet ingestion (`https://api.hyperliquid.xyz/info` and Polymarke
 
 ```bash
 python scripts/live_smoke_test.py
+```
+
+### Run the 30-Day Historical Hyperliquid Backtester ($0 Cost)
+
+To replay real 15-minute Hyperliquid `candleSnapshot` and hourly `fundingHistory` data through BOLT v2.0 Engine A (`MOMENTUM_BREAKOUT`) & Engine B (`MEAN_REVERSION_SQUEEZE`), Gate 3 ATR-14 SL/TP, Trailing BE, 18h Stagnation Time-Stop, `3.5 bps` taker fees, and `4 bps` slippage on `$100.00` initial equity:
+
+```bash
+# 30-day default 10-coin basket
+python scripts/backtest.py --days 30
+
+# Custom 14-day basket with optional CSV export
+python scripts/backtest.py --days 14 --coins BTC,ETH,SOL,NEAR,kPEPE --csv reports/backtest_v2_results.csv
 ```
 
 ### Export Post-Mortem Audit Report & Automated Telegram Digests

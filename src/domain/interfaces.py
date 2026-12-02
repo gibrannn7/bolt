@@ -190,6 +190,12 @@ class AnomalyRepositoryProtocol(Protocol):
         venue: Optional[VenueType] = None,
     ) -> bool: ...
 
+    async def get_last_gate2_evaluation_meta(
+        self,
+        symbol_or_market_id: str,
+        venue: Optional[VenueType] = None,
+    ) -> Optional[Dict[str, Any]]: ...
+
 
 @runtime_checkable
 class AIVerificationRepositoryProtocol(Protocol):

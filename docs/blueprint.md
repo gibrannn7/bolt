@@ -1,6 +1,6 @@
 # BOLT: Quantitative Microstructure & Adversarial AI Trading Engine
 
-# Architectural & Execution Blueprint (v1.1.4)
+# Architectural & Execution Blueprint (v2.0)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
@@ -26,44 +26,50 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
                                   |
                                   v
 +-------------------------------------------------------------------+
-| GATE 1: DETERMINISTIC QUANT & MICROSTRUCTURE FILTER (Pure Python) |
-| - Track A HL: RVOL >= 1.8x, OI_1h >= +2% 4-Quad + 15m Liq Guard,  |
-|   CLV >= 0.60, Basis +/-0.45%, 2.2-Sigma VWAP (+ Early-UTC Floor) |
-| - Track B PM: Non-sports, 6h-72h, Vol >= $50k, Spread <= $0.03,   |
-|   Warmup Guard, (|1h| >= 2.5c & $5k) OR (|1h| >= 5c & $2k)        |
+| GATE 1: MULTI-REGIME QUANT & MICROSTRUCTURE FILTER (Pure Python)  |
+| - HL Engine A (MOMENTUM_BREAKOUT): Composite Score >= 65/100      |
+|   Vol>=$2M, RVOL>=1.6x, OI_1h>=+1.8%, CLV>=0.58, |VWAP_z|<=2.4    |
+| - HL Engine B (MEAN_REVERSION_SQUEEZE): Vol>=$3M, RVOL>=2.0x,     |
+|   |VWAP_z|>=2.2, opposing CLV>=0.68, crowded funding or OI<=+1%   |
+| - PM Mode 1 (POLY_STRUCTURAL_ARB): ask_yes+ask_no < 0.985, >=$50  |
+| - PM Mode 2 (POLY_EVENT_SNIPER): Non-sports/vanity, 6h-72h, >=$50k|
 +-------------------------------------------------------------------+
-                                  | (Only top 2% anomalies pass)
+                                  | (Only top 2% multi-regime setups)
                                   v
 +-------------------------------------------------------------------+
-| 4-LAYER PRE-GATE-2 COST, PACING & MARGIN SHIELD (Pure Python, $0) |
+| 4-LAYER PRE-GATE-2 COST, PACING & ANTI-SPAM SHIELD ($0 Cost)      |
 | 1. Margin, Open-Symbol & Circuit Breaker Guard (Avail>=$10, < 3)  |
-| 2. 90m Per-Symbol Cooldown (bypassed: HL RVOL >= 3.2 & |OI| >= 5%)|
+| 2. 90m Routine + Hard 30m/Same-Candle Anti-Spam Lock on Breakouts |
 | 3. Top-K Ranking per Scan (Normalized HL & PM Priority Score, K=2)|
-| 4. Adaptive Quota: Max 3/hr, Max 30/24h (6 breakout reserve slots)|
+| 4. Adaptive Quota: 3/hr, 30/24h (6 reserve); PM Arb bypasses ($0) |
 +-------------------------------------------------------------------+
                                   |
                                   v
 +-------------------------------------------------------------------+
-| GATE 2: DUAL-TRACK ADVERSARIAL AI + EPISODIC MEMORY (LLM Router)  |
+| GATE 2: DUAL-TRACK AI + EPISODIC MEMORY + EV CONVICTION TIERS     |
+| - POLY_STRUCTURAL_ARB: Deterministic $0-AI bypass (P_win=0.99)    |
 | - Episodic Memory: <= 900 chars of last 5 closed trades injected  |
+| - Explicit CLV: raw_clv_0_to_1 + directional_close_strength_0_to_1|
 | - Step 2A (DeepSeek-V4.1-Flash `deepseek-flash`, <= 2 tools):     |
 |   Track A HL Minefield/Hazard Audit; Track B PM <= 180m Catalyst  |
 | - Step 2B (Gemini Decision-1 Free Tier $0 / deepseek-flash FB):   |
-|   Calibrated probability judge (35x penalty, veto >= 0.45)        |
+|   EV tiers (0.5x/1.0x/1.25x), Hard Veto trap>=0.40; NO HL news    |
+|   freshness veto when catalyst_found==False                       |
 +-------------------------------------------------------------------+
-                                  | (Passes if Score >= 78 & EV > 0)
+                                  | (Passes Tier 1/2/3 & Veto==False)
                                   v
 +-------------------------------------------------------------------+
-| GATE 3: RISK ENGINE & CIRCUIT BREAKER (Pure Python Math)          |
-| - Check Daily Drawdown (< 5%) and Consecutive Losses (< 3)        |
-| - Calculate Exact Size (Max 2% equity risk at Stop-Loss distance) |
-| - Generate OrderPayloadDTO with hard Stop-Loss & Trailing TP      |
+| GATE 3: DYNAMIC CONVICTION RISK ENGINE, TIME-STOP & CIRCUIT BREAKER|
+| - Hyperliquid: 2% base risk * multiplier (0.5x/1.0x/1.25x) at SL  |
+| - Engine A TP 2.0R (+1.25R BE); Engine B min(1.6R,VWAP) (+1.0R BE)|
+| - 18h Stagnation Time-Stop closes HL trades in [-0.30R, +0.40R]   |
+| - Polymarket: Quarter-Kelly (min edge 0.06) + <=5%/leg Arb sizing |
 +-------------------------------------------------------------------+
                                   |
                                   v
 +-------------------------------------------------------------------+
-| EXECUTION & TELEMETRY LAYER                                       |
-| - Modes: PAPER | SEMI_AUTO | FULL_AUTO                            |
+| EXECUTION, 30-DAY BACKTESTER & TELEMETRY LAYER                    |
+| - Modes: PAPER | SEMI_AUTO | FULL_AUTO + scripts/backtest.py      |
 | - Persist state to SQLite (WAL mode) & rotating logs (logs/)      |
 | - Immediate per-trade Telegram Open/Close alerts & C2 commands    |
 | - Automated Weekly/Monthly performance digests + CSV sendDocument |
@@ -261,89 +267,53 @@ class ApprovedOrderDTO(BaseModel):
 
 ## 6. MATHEMATICAL SPECIFICATIONS (GATE 1 & GATE 3)
 
-### 6.1 Gate 1: Hyperliquid Crypto Anomaly Filter (v1.1.4 Track A Order-Flow Calibration)
+### 6.1 Gate 1: Multi-Regime Hyperliquid Quant Filter (BOLT v2.0)
 
-Scan interval: Every 5 minutes on 15-minute candles (`candleSnapshot`, filtering out any unclosed forming bar into `closed_candles` for RVOL, ATR-14, Daily UTC VWAP + StdDev, and 1-hour asset return) and live ticker state (`metaAndAssetCtxs`: `markPx`, `oraclePx`, `funding`, `openInterest`). Zero additional venue API calls are required.
+Scan interval: Every 5 minutes on 15-minute candles (`candleSnapshot`, excluding any unclosed forming bar for ATR-14, Daily UTC VWAP + StdDev, and 1-hour return) and live ticker state (`metaAndAssetCtxs`). Every Hyperliquid anomaly explicitly carries BOTH `raw_clv_ratio` (`(close - low) / (high - low)` in `[0, 1]`) and `clv_ratio` (directional close strength: `raw_clv` for `LONG`, `1 - raw_clv` for `SHORT`), `trigger_candle_close_ts_ms`, `daily_vwap_price`, `strategy_type`, and `quant_composite_score`.
 
-An asset passes Gate 1 for a `LONG` candidate if and only if ALL conditions hold:
+#### Engine A: `MOMENTUM_BREAKOUT` (Composite Quant Score 0-100, Pass >= 65)
+- **Hard Floors:** 24h USD Volume >= $2,000,000, >= 21 closed 15m bars, $\text{RVOL} \ge 1.6$ (`HL_MIN_RVOL`), $\Delta \text{OI}_{1h} \ge +1.8\%$ (`HL_MIN_OI_DELTA_1H`), $\Delta \text{OI}_{15m} > -3.0\%$, color-aligned directional CLV $\ge 0.58$, $|\text{spot\_perp\_basis\_pct}| \le 0.45\%$, directional VWAP extension $|\text{vwap\_z}| \le 2.4$ (with early-UTC `< 8` bars floor `0.5 * ATR_14` and hard $\pm 10\%$ ceiling), funding anti-crowding ($\le +0.005\%$ LONG / $\ge -0.005\%$ SHORT), 1h price return aligned, and BTC Macro Regime Guard (`BTC 1h <= -2.0%` blocks altcoin LONG unless asset `1h > +1.5%`).
+- **Composite Quant Score (0-100):** Weighted sum of RVOL strength (0-35), 1h OI expansion (0-30), directional CLV strength (0-25), early VWAP positioning (0-10), plus a **Squeeze Funding Bonus (0-15)** when funding opposes trade direction (negative funding on LONG, positive funding on SHORT). Emits when `quant_composite_score >= 65`.
 
-- **Liquidity Floor & Candle Maturity:** 24-hour USD Volume >= $2,000,000 and >= 21 closed 15m candles.
-- **Relative Volume Spike (RVOL):**
-  $$\text{RVOL} = \frac{\text{Volume}_{current\_15m}}{\text{SMA}(\text{Volume}_{15m}, 20)} \ge 1.8 \quad (\text{configurable via } \texttt{HL\_MIN\_RVOL})$$
-- **OI 4-Quadrant Alignment & 15m Liquidation Exhaustion Guard:**
-  - `hl_oi_snapshots` stores `open_interest`, `mark_px`, and `funding_rate` so `OISnapshotRepository` returns `oi_delta_1h_pct`, `oi_delta_15m_pct`, and `funding_rate_1h_delta` in one query.
-  - **1h Fresh Capital Alignment:**
-    $$\Delta \text{OI}_{1h} = \frac{\text{OI}_{now} - \text{OI}_{1h\_ago}}{\text{OI}_{1h\_ago}} \ge 0.02 \quad (+2\%, \text{ configurable via } \texttt{HL\_MIN\_OI\_DELTA\_1H}) \quad \text{AND} \quad \text{Price}_{1h\_return} > 0$$
-    (Confirms aggressive fresh longs inside the VWAP band before overextension, rather than short-covering squeezes.)
-  - **15m Liquidation Exhaustion Guard:** If $\Delta \text{OI}_{15m} \le -0.03$ ($-3.0\%$ OI wipeout over the last 15 minutes), reject entry immediately because the move has already exhausted via forced liquidations.
-- **Directional Close Location Value (CLV) Anti-Wick-Rejection Filter:**
-  - On the trigger 15m candle (`high > low`): require `close > open` AND:
-    $$\text{CLV}_{long} = \frac{\text{close} - \text{low}}{\text{high} - \text{low}} \ge 0.60$$
-- **Spot-Perp Basis Guard:**
-  - Compute $\text{spot\_perp\_basis\_pct} = \frac{\text{mark\_px} - \text{oracle\_px}}{\text{oracle\_px}} \times 100.0$ (when `oracle_px > 0`).
-  - Reject `LONG` if `spot_perp_basis_pct > 0.45` (over-leveraged perp premium / long-squeeze risk).
-- **Dynamic VWAP Standard Deviation Band, Early-UTC Dispersion Floor & Anti-Crowding Funding Filter:**
-  - Alongside Daily VWAP over the active UTC session 15m bars, compute the volume-weighted price standard deviation (`vwap_std`).
-  - **Early-UTC-Session Dispersion Floor (`00:00-02:00 UTC`):** When fewer than `8` closed 15m bars exist in the active UTC session, apply `effective_vwap_std = max(vwap_std, 0.5 * ATR_14)` so early-session breakouts are not falsely rejected by near-zero sample standard deviation. Compute `vwap_zscore = (price - vwap) / effective_vwap_std`.
-  - Require $0 < (\text{price} - \text{VWAP}) \le 2.2 \times \text{effective\_vwap\_std}$ AND distance from Daily VWAP $\le +10.0\%$ (with a hard safety ceiling of $+10.0\%$ if `effective_vwap_std` is still near zero).
-  - Hourly Funding Rate must be $\le 0.005\%$ (`0.00005`, preventing entry into overcrowded retail long traps).
-- **SHORT Candidate Filter (Symmetric Breakdown):**
-  - 24h Volume >= $2,000,000, $\text{RVOL} \ge 1.8$, $\Delta \text{OI}_{1h} \ge +2.0\%$ AND $\text{Price}_{1h\_return} < 0$ (rejects long-liquidation traps and upward squeezes), plus $\Delta \text{OI}_{15m} > -3.0\%$.
-  - Trigger 15m candle (`high > low`) satisfies `open > close` AND $\text{CLV}_{short} = \frac{\text{high} - \text{close}}{\text{high} - \text{low}} \ge 0.60$ (equivalent to raw CLV $\le 0.40$).
-  - `spot_perp_basis_pct >= -0.45` (prevents entering into extreme perp discount / short-squeeze risk).
-  - Dynamic VWAP band: $0 < (\text{VWAP} - \text{price}) \le 2.2 \times \text{effective\_vwap\_std}$ (hard safety ceiling $-10.0\%$) and Hourly Funding Rate $\ge -0.005\%$ (`-0.00005`).
-- **BTC Macro Regime Filter (Anti-Knife-Catch Guard):**
-  - If BTC 1-hour return is $\le -2.0\%$, block all altcoin `LONG` signals unless the candidate asset's 1-hour return is $> +1.5\%$ (proven relative strength decoupling).
+#### Engine B: `MEAN_REVERSION_SQUEEZE` (Exhaustion / Sideways Blow-Off Reversal)
+- Evaluates when Engine A does not fire: requires 24h USD Volume >= $3,000,000, >= 21 closed bars, $\text{RVOL} \ge 2.0$, $|\text{vwap\_z}| \ge 2.2$ (reversing `SHORT` when `vwap_z >= +2.2`, `LONG` when `vwap_z <= -2.2`), extreme opposing wick rejection (`directional_clv >= 0.68` in the reversal direction back toward VWAP), BTC macro guard, and EITHER crowded funding in the exhausted direction ($|\text{funding}| \ge 0.003\%/\text{hr}$) OR stalling/declining OI ($\Delta \text{OI}_{1h} \le +1.0\%$).
 
-### 6.2 Gate 1: Polymarket Short-Horizon Filter (v1.1.4 Track B Non-Sports Liquid Event Filter)
+### 6.2 Gate 1: Polymarket Dual-Mode Filter (BOLT v2.0)
 
-Scan interval: Every 10 minutes on active Gamma markets. Current YES midpoints, 24h rolling volumes, and cumulative total volumes (`volumeNum`) are stored in local SQLite `pm_market_snapshots` with automatic 24h retention pruning; `PolymarketSnapshotRepository` returns `yes_midpoint_1h_ago`, `volume_24h_1h_ago`, and `volume_total_1h_ago`.
+- **Expanded Sports & Vanity Blocklist:** Excludes sports/esports fixtures AND social-media vanity / pop-culture noise markets (`tweet`, `tweets`, `elon musk`, `post \d+`, `followers`, `youtube`, `tiktok`, `views`, `subscribers`, `box office`, `rotten tomatoes`, `oscar`, `grammy`, `emmy`, `mrbeast`).
+- **Mode 1 (`POLY_STRUCTURAL_ARB` — $0 AI Cost):** Inspects CLOB YES and NO orderbooks (`POST /books`) for binary markets where $\text{best\_ask}_{YES} + \text{best\_ask}_{NO} < 0.985$ with top-of-book depth $\ge \$50$ on both legs. Emits immediately (even during 1h Event Sniper warmup) and bypasses Gate 2 AI completely (`estimated_win_probability = 0.99`, `$0` AI spend).
+- **Mode 2 (`POLY_EVENT_SNIPER`):** Non-noise markets with $6 \le \text{Hours} \le 72$, Total Vol $\ge \$50,000$, Spread $\le \$0.03$, $P_{market} \in [0.15, 0.85]$, 60m cold-start warmup guard, and post-warmup 1h activity confirmation:
+  $$(|\Delta P_{1h}| \ge 0.025 \;\land\; \Delta V_{1h} \ge 5000.0) \quad \text{OR} \quad (|\Delta P_{1h}| \ge 0.050 \;\land\; \Delta V_{1h} \ge 2000.0)$$
 
-A market passes Gate 1 if and only if:
+### 6.3 Gate 2: Anti-Spam Shield, Track A Fix & EV-Driven Conviction Tiers (BOLT v2.0)
 
-- **Non-Sports Filter:** Exclude sports/esports/match-outcome markets (NBA, NFL, MLB, NHL, soccer, UFC, tennis, esports, spread/total/moneyline fixtures) so Gate 2 focuses exclusively on macro, crypto, political, and corporate events.
-- **Time Horizon:** $6 \le \text{Hours to Resolution} \le 72$.
-- **Orderbook Quality:** Total Market Volume >= $50,000 AND Best Bid-Ask Spread <= $0.03.
-- **Price Zone:** Current Implied Probability ($P_{market}$) is between $0.15 and $0.85 (avoids low-payoff tail events).
-- **Cold-Start Warmup Guard & Fresh 1h Price+Volume Confirmation (Zero Extra API Calls):**
-  - **Initial 60m Warmup (no 1h snapshot yet):** Skip emitting candidates during the first 60 minutes after cold start until a real 1-hour baseline snapshot exists (zero wasted AI calls on stagnant boot markets).
-  - **Post-Warmup (1h snapshot exists):** Require genuine fresh 1-hour odds movement backed by monotonic cumulative volume (`volume_total` / `volumeNum`, falling back to `volume_24h` delta only for legacy snapshots without `volume_total`):
-    $$(|\Delta P_{1h}| \ge 0.025 \;\land\; \Delta V_{1h} \ge 5000.0) \quad \text{OR} \quad (|\Delta P_{1h}| \ge 0.050 \;\land\; \Delta V_{1h} \ge 2000.0)$$
+#### 4-Layer Pre-Gate-2 Cost, Pacing & Anti-Spam Shield ($0 Cost)
+1. **Layer 1 — Margin, Open-Position & Circuit Breaker Guard:** Blocks when Circuit Breaker is active, symbol already open/pending, `open + pending >= 3`, or available/venue margin insufficient.
+2. **Layer 2 — Routine 90m Cooldown + Hard 30m/Same-Candle Lock (`EXTREME_BREAKOUT_MIN_COOLDOWN_MINUTES = 30`):** Even extreme HL breakouts (`RVOL >= 3.2` & `|OI_1h| >= 5%`) MUST wait at least `30` minutes AND never re-evaluate the same closed 15m candle (`trigger_candle_close_ts_ms`). Routine setups obey the full `90`-minute per-symbol cooldown.
+3. **Layer 3 — Venue-Fair Top-K Ranking (`MAX_GATE2_CALLS_PER_SCAN = 2`).**
+4. **Layer 4 — Adaptive Hourly & Daily Paid AI Caps (`MAX_HOURLY_AI_CALLS = 3`, `MAX_DAILY_AI_CALLS = 30`, `DAILY_AI_BREAKOUT_RESERVE = 6`):** Mode 1 `POLY_STRUCTURAL_ARB` costs `$0` AI and bypasses paid-AI Layer 4 caps.
 
-### 6.3 Gate 2: Pre-Gate-2 Adaptive Pacing Shield, Dual-Track Audit & Episodic Memory
+#### Dual-Track Audit, Unambiguous CLV & EV-Driven Conviction Sizing (`Gate2VerdictDTO`)
+- **CLV Prompt Convention:** Both Step 2A and Step 2B explicitly pass `raw_clv_0_to_1` and `directional_close_strength_0_to_1` with explicit system instructions clarifying that for `SHORT` signals, `raw_clv_0_to_1` near `0.0` and `directional_close_strength_0_to_1` near `1.0` confirms strong bearish alignment.
+- **Track A (`HYPERLIQUID`) No-News-Freshness-Veto Fix:** `gemini-decision-1` evaluates order-flow coherence and hazard cleanliness; Track A NEVER vetoes because `catalyst_found == False` or low breaking-news freshness probability. Strict breaking-news freshness (`<= 180m` + verifiable URLs + `P_fresh >= 0.60`) applies exclusively to Track B (`POLYMARKET` Event Sniper).
+- **Expected Value Formula (Net of 0.07R Friction):**
+  $$\text{EV}_R = p \cdot (RR - 0.07) - (1 - p) \cdot (1.0 + 0.07)$$
+- **Dynamic Conviction Tiers (`conviction_tier` & `risk_multiplier`):**
+  - **Hard Veto (`NONE`, `0.00x`):** `is_hazard_or_trap == True`, OR `trap_prob >= 0.40`, OR `is_recycled_or_old_news == True`, OR (Track B Polymarket only) missing/stale news catalyst.
+  - **Tier 3 — `TIER_3_HIGH` (`1.25x` = `2.5%` equity risk):** `ev_r >= 0.65`, `trap_prob < 0.15`, `final_confidence_score >= 68`.
+  - **Tier 2 — `TIER_2_FULL` (`1.00x` = `2.0%` equity risk):** `ev_r >= 0.45`, `trap_prob < 0.25`, `final_confidence_score >= 62`.
+  - **Tier 1 — `TIER_1_HALF` (`0.50x` = `1.0%` equity risk):** `ev_r >= 0.20`, `trap_prob < 0.35`, `final_confidence_score >= 55`.
+  - Below Tier 1 -> Rejected (`NONE`, `0.00x`).
 
-#### 4-Layer Pre-Gate-2 Cost, Pacing & Margin Shield (Pure Python, $0 Cost)
-Before any Gate 1 anomaly invokes Gate 2 (`deepseek-flash` and `gemini-decision-1`), four deterministic guards execute against SQLite WAL:
-1. **Layer 1 — Pre-Gate-2 Margin, Open-Position & Circuit Breaker Guard:** Query `account_ledger` and open trades first. If `CIRCUIT_BREAKER_ACTIVE` is True, OR `symbol_or_market_id` already has an `OPEN` position, OR `open_positions_count >= MAX_CONCURRENT_OPEN_POSITIONS` (`3`), OR `available_margin_usd < HL_MIN_ORDER_USD` (`$10.00`), skip Gate 2 completely.
-2. **Layer 2 — Per-Symbol Cooldown (`ANOMALY_COOLDOWN_MINUTES = 90`):** Query `anomalies` and `ai_verifications`. If `symbol_or_market_id` was evaluated by Gate 2 within the last `90` minutes, skip Gate 2 — **except** extreme Hyperliquid breakouts (`RVOL >= 3.2` AND `|OI_1h| >= 5.0%`), which bypass the 90-minute cooldown (Layer 1 still blocks already-open symbols).
-3. **Layer 3 — Venue-Fair Top-K Ranking per Scan Cycle (`MAX_GATE2_CALLS_PER_SCAN = 2`):** Sort candidates descending by normalized priority score (`PortfolioManager.compute_candidate_priority_score`) and forward at most `2` candidates per scan cycle:
-   - **Hyperliquid:** $\text{score}_{HL} = \text{rvol\_ratio} \times (|\Delta \text{OI}_{1h}| \times 100.0)$ (falls back to $\text{rvol\_ratio}$ if $\Delta \text{OI}_{1h}$ is unavailable/zero).
-   - **Polymarket:** $\text{score}_{PM} = \frac{\max(0.005,\; 0.04 - \text{spread})}{0.04} \times \log_{10}(\max(10,\; \text{volume\_usd})) \times \sqrt{\frac{72}{\max(6,\; \text{hours\_to\_resolution})}}$.
-4. **Layer 4 — Adaptive Hourly & Daily AI Budget Cap (`MAX_HOURLY_AI_CALLS = 3`, `MAX_DAILY_AI_CALLS = 30`, `DAILY_AI_BREAKOUT_RESERVE = 6`):**
-   - Count paid Gate 2 evaluations in `ai_verifications` over the rolling 60 minutes (`max 3/hr`) and rolling 24 hours (`max 30/24h`).
-   - Standard anomalies may consume up to `MAX_DAILY_AI_CALLS - DAILY_AI_BREAKOUT_RESERVE = 24` calls/24h; the final `6` slots are strictly reserved for extreme breakouts (Hyperliquid `RVOL >= 3.2` AND `|OI_1h| >= 5.0%`, or Polymarket `|pm_price_delta_1h| >= 0.06`).
-   - In batch processing, `process_anomalies_batch()` passes `now_utc=anomalies[0].timestamp_utc` once to `filter_anomalies_pre_gate2()` and skips the duplicate per-item shield query for `idx == 0` while re-checking `idx >= 1` after any state changes.
+### 6.4 Gate 3: Dynamic Sizing, Polymarket 6% Edge, Arb & 18h Time-Stop (BOLT v2.0)
 
-#### Episodic Post-Mortem Memory Injection (<= 900 Chars)
-Before each Step 2A call, `Gate2AIVerifier` queries `TradeRepository.get_recent_closed_trades_summary(limit=5)` (joining `trades` with entry `anomalies` for `rvol_ratio`, `oi_delta_1h_pct`, and `funding_rate_hourly`, plus rolling win rate and consecutive loss streak) and injects a compact `<recent_closed_trades_memory>` block strictly capped at `<= 900` chars into the Step 2A user payload so DeepSeek calibrates hazard sensitivity against live recent outcomes without token bloat.
-
-#### Dual-Track Step 2A Hard-Veto Short-Circuit & Step 2B Scoring (v1.1.4)
-- **Track A (`HYPERLIQUID` — Order-Flow Breakout + Minefield/Hazard Audit):**
-  - Step 2A (`deepseek-flash`) does **not** require `catalyst_found == True`. It uses at most `2` search/fetch calls to screen for disqualifying hazards (protocol exploits/hacks, exchange delistings, massive same-day token unlocks, Lookonchain/Arkham CEX whale dumps) and audits microstructure/funding alignment.
-  - Deterministic Step 2A hard-veto short-circuit fires **only** if `is_hazard_or_trap == True` OR `is_recycled_or_old_news == True`; clean catalyst-free order-flow breakouts proceed directly to Step 2B (`gemini-decision-1`) with `source_timestamps_verified = True` when `P(is_fresh_and_verifiable) >= 0.60`.
-- **Track B (`POLYMARKET` — Short-Horizon Event Catalyst):**
-  - Retains the strict deterministic Step 2A short-circuit requiring `catalyst_found == True`, `0 <= age_in_minutes <= 180`, `is_recycled_or_old_news == False`, `is_hazard_or_trap == False`, and `len(verifiable_source_urls) >= 1` before calling Step 2B.
-- **Step 2B Scoring Formula (`gemini-decision-1` Free Tier, `$0`, with `deepseek-flash` Fallback):**
-  - `red_team_veto = True` if `not source_timestamps_verified` OR `P(is_bull_trap_or_manipulation) >= 0.45` OR `is_hazard_or_trap == True` OR `is_recycled_or_old_news == True`.
-  - `bull_thesis_score = round(thesis_quality_rubric.score)` (0-100 scale), `red_team_penalty = round(P(is_bull_trap_or_manipulation) * 35)`, and `final_confidence_score = max(0, bull_thesis_score - red_team_penalty)`.
-  - `estimated_win_probability = round(P(win_probability), 4)` (for Hyperliquid: $P(\text{hits 2R TP before 1R SL})$; for Polymarket: unconditional $P(\text{YES})$).
-
-Final Confidence Score:
-$$S_{final} = \max(0, S_{bull} - P_{penalty})$$
-
-Pass Criteria: `red_team_veto == False` AND $S_{final} \ge 78$.
-
-### 6.4 Gate 3: Position Sizing & Risk Guardrails
+- **Hyperliquid Dynamic Sizing:** Multiplies base `2.0%` equity risk by `verdict.risk_multiplier` (`0.50x`, `1.00x`, `1.25x`) at `1.8x` closed-candle ATR-14 stop distance, while preserving the hard `2.0x` leverage cap, `35%` max margin/trade, `$10.00` floor (`<= 3.0%` risk cap), and 70/30 venue cap.
+  - Engine A (`MOMENTUM_BREAKOUT`): TP at `2.0R` (`TP_SL_RATIO=2.0`), Trailing BE at `+1.25R` (`TRAILING_BE_MULTIPLIER=1.25`).
+  - Engine B (`MEAN_REVERSION_SQUEEZE`): TP at the closer of `1.6R` (`TP_SL_RATIO_MEAN_REV=1.6`) or `daily_vwap_price`, Trailing BE at `+1.0R` (`TRAILING_BE_MULTIPLIER_MEAN_REV=1.0`).
+  - **18-Hour Stagnation Time-Stop (`HL_MAX_HOLD_HOURS_STAGNANT=18`):** In the 60s position monitor loop, closes any Hyperliquid position held `>= 18` hours whose unrealized PnL sits inside `[-0.30R, +0.40R]` (`close_reason="TIME_STOP_STAGNANT"`).
+- **Polymarket Dual-Mode Sizing:**
+  - Mode 1 (`POLY_STRUCTURAL_ARB`): Caps each leg at `<= 5%` equity and available top-of-book depth (`>= 5` shares, `>= $1.00`).
+  - Mode 2 (`POLY_EVENT_SNIPER`): Quarter-Kelly dual-sided sizing (`BUY_YES` / `BUY_NO`) with realistic `POLYMARKET_MIN_EDGE = 0.06` (`6c`) and strict `5.0%` bankroll cap.
 
 #### For Hyperliquid (Volatility-Adjusted Risk Sizing)
 
@@ -490,7 +460,15 @@ CREATE TABLE IF NOT EXISTS anomalies (
     funding_rate_1h_delta REAL,
     vwap_zscore REAL,
     clv_ratio REAL,
+    raw_clv_ratio REAL,
     pm_price_delta_1h REAL,
+    strategy_type TEXT DEFAULT 'MOMENTUM_BREAKOUT',
+    quant_composite_score REAL DEFAULT 0.0,
+    trigger_candle_close_ts_ms INTEGER,
+    daily_vwap_price TEXT,
+    best_ask_yes TEXT,
+    best_ask_no TEXT,
+    arb_top_book_depth_usd TEXT,
     passed_gate2 INTEGER DEFAULT 0
 );
 
@@ -512,6 +490,9 @@ CREATE TABLE IF NOT EXISTS ai_verifications (
     status TEXT NOT NULL DEFAULT 'COMPLETED',
     evaluated_at_utc TEXT,
     ai_latency_ms INTEGER,
+    ev_r REAL,
+    conviction_tier TEXT DEFAULT 'NONE',
+    risk_multiplier TEXT DEFAULT '0.00',
     FOREIGN KEY(anomaly_id) REFERENCES anomalies(anomaly_id)
 );
 
@@ -573,6 +554,7 @@ CREATE TABLE IF NOT EXISTS trades (
     tp_order_id TEXT,
     cloid TEXT,
     filled_units TEXT,
+    strategy_type TEXT DEFAULT 'MOMENTUM_BREAKOUT',
     FOREIGN KEY(anomaly_id) REFERENCES anomalies(anomaly_id)
 );
 

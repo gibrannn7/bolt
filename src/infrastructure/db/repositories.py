@@ -17,7 +17,13 @@ from src.domain.dtos import (
     RiskStateDTO,
     TradeRecordDTO,
 )
-from src.domain.enums import ExecutionMode, OrderStatus, SignalDirection, VenueType
+from src.domain.enums import (
+    ExecutionMode,
+    OrderStatus,
+    SignalDirection,
+    StrategyType,
+    VenueType,
+)
 from src.domain.precision import safe_decimal
 from src.infrastructure.db.sqlite_client import SQLiteClient
 
@@ -1014,9 +1020,17 @@ class AnomalyRepository:
                     funding_rate_1h_delta,
                     vwap_zscore,
                     clv_ratio,
+                    raw_clv_ratio,
                     pm_price_delta_1h,
+                    strategy_type,
+                    quant_composite_score,
+                    trigger_candle_close_ts_ms,
+                    daily_vwap_price,
+                    best_ask_yes,
+                    best_ask_no,
+                    arb_top_book_depth_usd,
                     passed_gate2
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     anomaly.anomaly_id,
@@ -1046,7 +1060,25 @@ class AnomalyRepository:
                     anomaly.funding_rate_1h_delta,
                     anomaly.vwap_zscore,
                     anomaly.clv_ratio,
+                    float(anomaly.raw_clv_ratio)
+                    if anomaly.raw_clv_ratio is not None
+                    else None,
                     anomaly.pm_price_delta_1h,
+                    anomaly.strategy_type.value,
+                    float(anomaly.quant_composite_score),
+                    anomaly.trigger_candle_close_ts_ms,
+                    str(anomaly.daily_vwap_price)
+                    if anomaly.daily_vwap_price is not None
+                    else None,
+                    str(anomaly.best_ask_yes)
+                    if anomaly.best_ask_yes is not None
+                    else None,
+                    str(anomaly.best_ask_no)
+                    if anomaly.best_ask_no is not None
+                    else None,
+                    str(anomaly.arb_top_book_depth_usd)
+                    if anomaly.arb_top_book_depth_usd is not None
+                    else None,
                     1 if passed_gate2 else 0,
                 ),
             )
@@ -1124,6 +1156,59 @@ class AnomalyRepository:
             await cursor.close()
             return row is not None
 
+    async def get_last_gate2_evaluation_meta(
+        self,
+        symbol_or_market_id: str,
+        venue: Optional[VenueType] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Returns the most recent Gate 2 evaluation timestamp and trigger 15m candle close
+        timestamp for `symbol_or_market_id` (optionally scoped by `venue`) so Pre-Gate-2
+        can enforce both hard extreme-breakout cooldowns and same-candle anti-duplicate locks.
+        """
+        async with self._client.session() as conn:
+            if venue is not None:
+                cursor = await conn.execute(
+                    """
+                    SELECT
+                        COALESCE(v.evaluated_at_utc, a.timestamp_utc) AS eval_ts,
+                        a.trigger_candle_close_ts_ms
+                    FROM anomalies a
+                    INNER JOIN ai_verifications v ON a.anomaly_id = v.anomaly_id
+                    WHERE a.venue = ?
+                      AND a.symbol_or_market_id = ?
+                    ORDER BY COALESCE(v.evaluated_at_utc, a.timestamp_utc) DESC
+                    LIMIT 1
+                    """,
+                    (venue.value, symbol_or_market_id),
+                )
+            else:
+                cursor = await conn.execute(
+                    """
+                    SELECT
+                        COALESCE(v.evaluated_at_utc, a.timestamp_utc) AS eval_ts,
+                        a.trigger_candle_close_ts_ms
+                    FROM anomalies a
+                    INNER JOIN ai_verifications v ON a.anomaly_id = v.anomaly_id
+                    WHERE a.symbol_or_market_id = ?
+                    ORDER BY COALESCE(v.evaluated_at_utc, a.timestamp_utc) DESC
+                    LIMIT 1
+                    """,
+                    (symbol_or_market_id,),
+                )
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is None or not row["eval_ts"]:
+                return None
+            return {
+                "evaluated_at_utc": parse_utc_iso(str(row["eval_ts"])),
+                "trigger_candle_close_ts_ms": (
+                    int(row["trigger_candle_close_ts_ms"])
+                    if row["trigger_candle_close_ts_ms"] is not None
+                    else None
+                ),
+            }
+
     @staticmethod
     def _row_to_dto(row: object) -> MarketAnomalyDTO:
         r = dict(row)  # type: ignore[call-overload]
@@ -1178,9 +1263,47 @@ class AnomalyRepository:
                 if r.get("clv_ratio") is not None
                 else None
             ),
+            raw_clv_ratio=(
+                safe_decimal(r["raw_clv_ratio"])
+                if r.get("raw_clv_ratio") is not None
+                else None
+            ),
             pm_price_delta_1h=(
                 float(r["pm_price_delta_1h"])
                 if r.get("pm_price_delta_1h") is not None
+                else None
+            ),
+            strategy_type=(
+                StrategyType(str(r["strategy_type"]))
+                if r.get("strategy_type")
+                else StrategyType.MOMENTUM_BREAKOUT
+            ),
+            quant_composite_score=safe_decimal(
+                r.get("quant_composite_score"), Decimal("0")
+            ),
+            trigger_candle_close_ts_ms=(
+                int(r["trigger_candle_close_ts_ms"])
+                if r.get("trigger_candle_close_ts_ms") is not None
+                else None
+            ),
+            daily_vwap_price=(
+                safe_decimal(r["daily_vwap_price"])
+                if r.get("daily_vwap_price") is not None
+                else None
+            ),
+            best_ask_yes=(
+                safe_decimal(r["best_ask_yes"])
+                if r.get("best_ask_yes") is not None
+                else None
+            ),
+            best_ask_no=(
+                safe_decimal(r["best_ask_no"])
+                if r.get("best_ask_no") is not None
+                else None
+            ),
+            arb_top_book_depth_usd=(
+                safe_decimal(r["arb_top_book_depth_usd"])
+                if r.get("arb_top_book_depth_usd") is not None
                 else None
             ),
         )
@@ -1240,10 +1363,12 @@ class AIVerificationRepository:
         evaluated_at_utc: Optional[datetime] = None,
         ai_latency_ms: Optional[int] = None,
     ) -> None:
-        # Infer non-paid if fallback marker is present in raw response
+        # Infer non-paid if fallback or structural-arb bypass marker is present
         inferred_paid = is_paid_call and (
             '"FALLBACK_QUANT_ONLY"' not in raw_json_response
+            and '"POLY_STRUCTURAL_ARB_BYPASS"' not in raw_json_response
             and not verification.primary_catalyst_summary.startswith("[FALLBACK_QUANT_ONLY]")
+            and not verification.primary_catalyst_summary.startswith("[STRUCTURAL_ARB]")
         )
         resolved_latency_ms = (
             ai_latency_ms if ai_latency_ms is not None else verification.ai_latency_ms
@@ -1282,8 +1407,11 @@ class AIVerificationRepository:
                     is_paid_call,
                     status,
                     evaluated_at_utc,
-                    ai_latency_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ai_latency_ms,
+                    ev_r,
+                    conviction_tier,
+                    risk_multiplier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     verification.anomaly_id,
@@ -1299,6 +1427,9 @@ class AIVerificationRepository:
                     status,
                     eval_iso,
                     int(resolved_latency_ms) if resolved_latency_ms is not None else None,
+                    verification.ev_r,
+                    verification.conviction_tier,
+                    str(verification.risk_multiplier),
                 ),
             )
             await conn.commit()
@@ -1346,6 +1477,17 @@ class AIVerificationRepository:
                     int(r["ai_latency_ms"])
                     if r.get("ai_latency_ms") is not None
                     else None
+                ),
+                ev_r=(float(r["ev_r"]) if r.get("ev_r") is not None else None),
+                conviction_tier=(
+                    str(r["conviction_tier"])
+                    if r.get("conviction_tier")
+                    else ("NONE" if bool(int(r["red_team_veto"])) else "TIER_2_FULL")
+                ),
+                risk_multiplier=(
+                    safe_decimal(r["risk_multiplier"], Decimal("0.00"))
+                    if r.get("risk_multiplier") is not None
+                    else (Decimal("0.00") if bool(int(r["red_team_veto"])) else Decimal("1.00"))
                 ),
             )
 
@@ -1458,6 +1600,7 @@ class TradeRepository:
             trade.tp_order_id,
             trade.cloid,
             str(trade.filled_units) if trade.filled_units is not None else None,
+            trade.strategy_type.value,
         )
         sql = """
             INSERT OR REPLACE INTO trades (
@@ -1493,8 +1636,9 @@ class TradeRepository:
                 sl_order_id,
                 tp_order_id,
                 cloid,
-                filled_units
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                filled_units,
+                strategy_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         if conn is not None:
             await conn.execute(sql, params)
@@ -1939,6 +2083,11 @@ class TradeRepository:
             cloid=str(r["cloid"]) if r.get("cloid") is not None else None,
             filled_units=(
                 safe_decimal(r["filled_units"]) if r.get("filled_units") is not None else None
+            ),
+            strategy_type=(
+                StrategyType(str(r["strategy_type"]))
+                if r.get("strategy_type")
+                else StrategyType.MOMENTUM_BREAKOUT
             ),
         )
 

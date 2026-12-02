@@ -165,6 +165,9 @@ class BoltEngineOrchestrator:
             deepseek_api_key=self.settings.deepseek_api_key,
             xai_api_key=self.settings.xai_api_key,
             gemini_api_key=self.settings.gemini_api_key,
+            tp_sl_ratio=self.settings.tp_sl_ratio,
+            tp_sl_ratio_mean_rev=self.settings.tp_sl_ratio_mean_rev,
+            polymarket_min_edge=self.settings.polymarket_min_edge,
         )
         self.gate3 = Gate3RiskEngine(
             trade_repo=self.trade_repo,
@@ -173,12 +176,15 @@ class BoltEngineOrchestrator:
             starting_daily_equity_usd=self.settings.paper_initial_equity_usd,
             hl_min_order_usd=self.settings.hl_min_order_usd,
             polymarket_min_shares=self.settings.polymarket_min_shares,
+            polymarket_min_edge=self.settings.polymarket_min_edge,
             max_margin_allocation_per_trade_pct=self.settings.max_margin_allocation_per_trade_pct,
             max_concurrent_open_positions=self.settings.max_concurrent_open_positions,
             hyperliquid_allocation_pct=Decimal(str(self.settings.hyperliquid_allocation_pct)),
             polymarket_allocation_pct=Decimal(str(self.settings.polymarket_allocation_pct)),
             tp_sl_ratio=self.settings.tp_sl_ratio,
+            tp_sl_ratio_mean_rev=self.settings.tp_sl_ratio_mean_rev,
             trailing_be_multiplier=self.settings.trailing_be_multiplier,
+            trailing_be_multiplier_mean_rev=self.settings.trailing_be_multiplier_mean_rev,
         )
         self.portfolio = PortfolioManager(
             settings=self.settings,

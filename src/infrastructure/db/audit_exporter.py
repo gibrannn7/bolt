@@ -29,6 +29,9 @@ AUDIT_CSV_COLUMNS: List[str] = [
     "funding_rate_1h_delta",
     "vwap_zscore",
     "clv_ratio",
+    "raw_clv_ratio",
+    "strategy_type",
+    "quant_composite_score",
     "pm_price_delta_1h",
     "passed_gate2",
     "step2b_provider",
@@ -46,6 +49,9 @@ AUDIT_CSV_COLUMNS: List[str] = [
     "red_team_veto",
     "final_confidence_score",
     "estimated_win_probability",
+    "ev_r",
+    "conviction_tier",
+    "risk_multiplier",
     "ai_latency_ms",
     "order_id",
     "execution_mode",
@@ -188,11 +194,20 @@ async def export_audit_report_csv(
                     "funding_rate_1h_delta",
                     "vwap_zscore",
                     "clv_ratio",
+                    "raw_clv_ratio",
+                    "strategy_type",
+                    "quant_composite_score",
                     "pm_price_delta_1h",
                 )
             )
-            latency_select = (
-                "v.ai_latency_ms" if "ai_latency_ms" in verif_cols else "NULL AS ai_latency_ms"
+            v20_verif_selects = ",\n                ".join(
+                f"v.{col}" if col in verif_cols else f"NULL AS {col}"
+                for col in (
+                    "ai_latency_ms",
+                    "ev_r",
+                    "conviction_tier",
+                    "risk_multiplier",
+                )
             )
             ts_expr = (
                 "COALESCE(v.evaluated_at_utc, a.timestamp_utc)"
@@ -231,7 +246,7 @@ async def export_audit_report_csv(
                 v.red_team_penalty,
                 v.estimated_win_probability,
                 v.final_confidence_score,
-                {latency_select},
+                {v20_verif_selects},
                 v.raw_json_response,
                 t.order_id,
                 t.execution_mode,
@@ -331,6 +346,9 @@ async def export_audit_report_csv(
                         "funding_rate_1h_delta": r.get("funding_rate_1h_delta") if r.get("funding_rate_1h_delta") is not None else "",
                         "vwap_zscore": r.get("vwap_zscore") if r.get("vwap_zscore") is not None else "",
                         "clv_ratio": r.get("clv_ratio") if r.get("clv_ratio") is not None else "",
+                        "raw_clv_ratio": r.get("raw_clv_ratio") if r.get("raw_clv_ratio") is not None else "",
+                        "strategy_type": sanitize_csv_text(r.get("strategy_type") or ""),
+                        "quant_composite_score": r.get("quant_composite_score") if r.get("quant_composite_score") is not None else "",
                         "pm_price_delta_1h": r.get("pm_price_delta_1h") if r.get("pm_price_delta_1h") is not None else "",
                         "passed_gate2": r.get("passed_gate2") if r.get("passed_gate2") is not None else "",
                         "step2b_provider": sanitize_csv_text(step2b_provider),
@@ -348,6 +366,9 @@ async def export_audit_report_csv(
                         "red_team_veto": r.get("red_team_veto") if r.get("red_team_veto") is not None else "",
                         "final_confidence_score": r.get("final_confidence_score") if r.get("final_confidence_score") is not None else "",
                         "estimated_win_probability": r.get("estimated_win_probability") if r.get("estimated_win_probability") is not None else "",
+                        "ev_r": r.get("ev_r") if r.get("ev_r") is not None else "",
+                        "conviction_tier": sanitize_csv_text(r.get("conviction_tier") or ""),
+                        "risk_multiplier": r.get("risk_multiplier") if r.get("risk_multiplier") is not None else "",
                         "ai_latency_ms": ai_latency_val if ai_latency_val is not None else "",
                         "order_id": sanitize_csv_text(r.get("order_id")),
                         "execution_mode": sanitize_csv_text(r.get("execution_mode")),

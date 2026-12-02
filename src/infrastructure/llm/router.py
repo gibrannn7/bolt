@@ -502,7 +502,14 @@ class XAIResponsesRouter(LLMRouterAdapter):
                 answers_block = candidate
                 break
 
-        p_fresh = cls._extract_numeric_answer(answers_block, "is_fresh_and_verifiable")
+        if "is_fresh_and_verifiable" in answers_block:
+            p_fresh = cls._extract_numeric_answer(answers_block, "is_fresh_and_verifiable")
+        elif "is_orderflow_coherent_and_clean" in answers_block:
+            p_fresh = cls._extract_numeric_answer(
+                answers_block, "is_orderflow_coherent_and_clean"
+            )
+        else:
+            p_fresh = cls._extract_numeric_answer(answers_block, "is_fresh_and_verifiable")
         p_trap = cls._extract_numeric_answer(answers_block, "is_bull_trap_or_manipulation")
         p_win = cls._extract_numeric_answer(answers_block, "win_probability")
         rubric_score = cls._extract_rubric_score_0_to_100(

@@ -756,7 +756,7 @@ async def test_v112_live_hl_multifill_orphan_sz_decimals_missing_sl_rehedge_and_
     """
     db_path = tmp_path / "v112_live_hardening.db"
     settings = _make_live_settings(db_path, ExecutionMode.FULL_AUTO)
-    now_utc = datetime(2026, 11, 20, 14, 0, 0, tzinfo=timezone.utc)
+    now_utc = datetime.now(timezone.utc) - timedelta(minutes=15)
 
     hl_ctl: Dict[str, Any] = {
         "mid": "100.0",
