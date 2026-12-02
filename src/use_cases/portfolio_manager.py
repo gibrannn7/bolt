@@ -1587,7 +1587,7 @@ class PortfolioManager:
                 hold_hours = (ref_now - trade.opened_at_utc).total_seconds() / 3600.0
                 if hold_hours >= float(self._settings.hl_max_hold_hours_stagnant):
                     r_dist = (
-                        Gate3RiskEngine.ATR_STOP_MULTIPLIER * trade.initial_atr_14
+                        self._settings.hl_sl_atr_multiplier * trade.initial_atr_14
                         if (
                             trade.initial_atr_14 is not None
                             and trade.initial_atr_14 > Decimal("0")
@@ -1729,7 +1729,7 @@ class PortfolioManager:
                     atr_val = trade.initial_atr_14
                 else:
                     initial_dist = abs(trade.entry_price - trade.stop_loss_price)
-                    atr_val = initial_dist / Gate3RiskEngine.ATR_STOP_MULTIPLIER
+                    atr_val = initial_dist / self._settings.hl_sl_atr_multiplier
 
                 if atr_val > Decimal("0"):
                     roundtrip_fee_rate = (
@@ -1750,6 +1750,7 @@ class PortfolioManager:
                         sz_decimals=trade.sz_decimals,
                         trailing_be_multiplier=be_mult,
                         slippage_buffer=Gate3RiskEngine.TRAILING_BE_SLIPPAGE_BUFFER,
+                        atr_stop_multiplier=self._settings.hl_sl_atr_multiplier,
                     )
                     if new_sl is not None:
                         new_sl_oid: Optional[str] = None

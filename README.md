@@ -15,12 +15,12 @@ BOLT is a capital-efficient, production-grade quantitative trading and predictio
                                        v
 +-------------------------------------------------------------------------------+
 | GATE 1: MULTI-REGIME DETERMINISTIC QUANT FILTER (Vectorized Python/NumPy)     |
-| - HL Engine A (MOMENTUM_BREAKOUT, Composite Score 0-100 >= 65):               |
-|   Vol >= $2M, RVOL >= 1.6x, OI_1h >= +1.8%, dir CLV >= 0.58, basis <= 0.45%,  |
+| - HL Engine A (MOMENTUM_BREAKOUT, HTF EMA-50/200 Aligned, Score >= 76/100):   |
+|   Vol >= $2M, RVOL >= 2.2x, OI_1h >= +1.8%, dir CLV >= 0.65, basis <= 0.45%,  |
 |   |VWAP_z| <= 2.4, BTC Macro Guard + Opposing Squeeze Funding Bonus           |
-| - HL Engine B (MEAN_REVERSION_SQUEEZE, Exhaustion Reversal):                  |
-|   Vol >= $3M, RVOL >= 2.0x, |VWAP_z| >= 2.2, opposing wick CLV >= 0.68,       |
-|   crowded funding OR stalling/declining OI (<= +1.0%)                         |
+| - HL Engine B (MEAN_REVERSION_SQUEEZE, RSI-14 Exhaustion Reversal):           |
+|   Vol >= $3M, RVOL >= 1.4x, |VWAP_z| >= 2.0, RSI-14 <= 24 / >= 76,            |
+|   reversal CLV >= 0.58, crowded funding OR stalling/declining OI (<= +2.0%)   |
 | - PM Mode 1 (POLY_STRUCTURAL_ARB, $0 AI): ask_yes + ask_no < 0.985, >= $50    |
 | - PM Mode 2 (POLY_EVENT_SNIPER): Non-sports/non-vanity, 6h-72h, Vol >= $50k,  |
 |   Spread <= $0.03, 1h Warmup Guard, (|1h| >= 2.5c & $5k) OR (|1h| >= 5c & $2k)|
@@ -54,8 +54,8 @@ BOLT is a capital-efficient, production-grade quantitative trading and predictio
                                        v
 +-------------------------------------------------------------------------------+
 | GATE 3: DYNAMIC CONVICTION RISK ENGINE, TIME-STOP & 24H CIRCUIT BREAKER       |
-| - Hyperliquid: 2.0% base risk * risk_multiplier (0.5x/1.0x/1.25x), 1.8x ATR SL|
-|   Engine A TP 2.0R (+1.25R BE); Engine B TP min(1.6R, VWAP) (+1.0R BE)        |
+| - Hyperliquid: 2.0% base risk * risk_multiplier (0.5x/1.0x/1.25x), 2.4x ATR SL|
+|   Engine A TP 2.0R (+1.80R BE); Engine B TP min(1.6R, VWAP) (+1.25R BE)       |
 |   2.0x max leverage, 35% max margin/trade, $10 floor (<= 3.0% risk cap)       |
 |   18-Hour Stagnation Time-Stop: closes stagnant [-0.30R, +0.40R] HL trades    |
 | - Polymarket: Quarter-Kelly (min edge >= 0.06) + <= 5% equity/leg Arb sizing  |
@@ -174,12 +174,13 @@ Key configuration variables in `.env`:
 | `PAPER_INITIAL_EQUITY_USD` | `100.00` | Starting dynamic ledger equity in USD |
 | `HL_TAKER_FEE_BPS` | `3.5` | Hyperliquid taker fee in basis points (`0.035%`) |
 | `HL_MIN_ORDER_USD` | `10.00` | Hyperliquid minimum exchange order notional (`$10.00`) |
-| `HL_MIN_RVOL` | `1.6` | Gate 1 Hyperliquid Engine A minimum 15m Relative Volume floor |
+| `HL_MIN_RVOL` | `2.2` | Gate 1 Hyperliquid Engine A minimum 15m Relative Volume floor |
 | `HL_MIN_OI_DELTA_1H` | `0.018` | Gate 1 Hyperliquid Engine A minimum 1h Open Interest expansion (`+1.8%`) |
+| `HL_SL_ATR_MULTIPLIER` | `2.4` | Hyperliquid Stop-Loss ATR-14 distance multiplier (`2.4x ATR-14`) |
 | `TP_SL_RATIO` | `2.0` | Engine A (`MOMENTUM_BREAKOUT`) Take-Profit to Stop-Loss ratio (`1:2 R:R`) |
 | `TP_SL_RATIO_MEAN_REV` | `1.6` | Engine B (`MEAN_REVERSION_SQUEEZE`) max TP ratio (capped at closer of 1.6R or VWAP) |
-| `TRAILING_BE_MULTIPLIER` | `1.25` | Engine A trailing breakeven trigger (`+1.25R + fees + 4 bps slippage`) |
-| `TRAILING_BE_MULTIPLIER_MEAN_REV` | `1.0` | Engine B trailing breakeven trigger (`+1.0R + fees + 4 bps slippage`) |
+| `TRAILING_BE_MULTIPLIER` | `1.80` | Engine A trailing breakeven trigger (`+1.80R + fees + 4 bps slippage`) |
+| `TRAILING_BE_MULTIPLIER_MEAN_REV` | `1.25` | Engine B trailing breakeven trigger (`+1.25R + fees + 4 bps slippage`) |
 | `HL_MAX_HOLD_HOURS_STAGNANT` | `18` | Stagnation time-stop closing HL positions in `[-0.30R, +0.40R]` after 18h |
 | `ANOMALY_COOLDOWN_MINUTES` | `90` | Routine per-symbol Gate 2 cooldown |
 | `EXTREME_BREAKOUT_MIN_COOLDOWN_MINUTES` | `30` | Hard anti-spam minimum lock + same-candle lock even on extreme HL breakouts |
@@ -240,14 +241,17 @@ python scripts/live_smoke_test.py
 
 ### Run the 30-Day Historical Hyperliquid Backtester ($0 Cost)
 
-To replay real 15-minute Hyperliquid `candleSnapshot` and hourly `fundingHistory` data through BOLT v2.0 Engine A (`MOMENTUM_BREAKOUT`) & Engine B (`MEAN_REVERSION_SQUEEZE`), Gate 3 ATR-14 SL/TP, Trailing BE, 18h Stagnation Time-Stop, `3.5 bps` taker fees, and `4 bps` slippage on `$100.00` initial equity:
+To replay real 15-minute Hyperliquid `candleSnapshot` (with 220-bar EMA-200 warmup) and hourly `fundingHistory` data through BOLT v2.0 Engine A (`MOMENTUM_BREAKOUT`) & Engine B (`MEAN_REVERSION_SQUEEZE`), Gate 3 `2.4x` ATR-14 SL / `2.0R` (`1.6R` MR) TP, `+1.80R` (`+1.25R` MR) Trailing BE, 4-hour per-symbol cooldown, 18h Stagnation Time-Stop, `3.5 bps` taker fees, and `4 bps` slippage on `$100.00` initial equity:
 
 ```bash
 # 30-day default 10-coin basket
 python scripts/backtest.py --days 30
 
-# Custom 14-day basket with optional CSV export
-python scripts/backtest.py --days 14 --coins BTC,ETH,SOL,NEAR,kPEPE --csv reports/backtest_v2_results.csv
+# Include universal parameter sensitivity diagnostic sweep
+python scripts/backtest.py --days 30 --sensitivity
+
+# Custom basket with optional CSV export
+python scripts/backtest.py --days 30 --coins BTC,ETH,SOL,HYPE,NEAR,kPEPE,kBONK,XRP,SUI,DOGE --csv reports/backtest_v2_results.csv
 ```
 
 ### Export Post-Mortem Audit Report & Automated Telegram Digests

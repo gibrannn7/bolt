@@ -115,6 +115,9 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
         "DAILY_AI_BREAKOUT_RESERVE",
         "HL_MIN_RVOL",
         "HL_MIN_OI_DELTA_1H",
+        "HL_SL_ATR_MULTIPLIER",
+        "TRAILING_BE_MULTIPLIER",
+        "TRAILING_BE_MULTIPLIER_MEAN_REV",
         "DEEPSEEK_API_KEY",
         "DEEPSEEK_BASE_URL",
         "DEEPSEEK_MODEL",
@@ -150,13 +153,14 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
     assert settings.reports_dir == "reports"
     assert settings.hl_taker_fee_bps == Decimal("3.5")
     assert settings.hl_min_order_usd == Decimal("10.00")
-    assert settings.hl_min_rvol == Decimal("1.6")
+    assert settings.hl_min_rvol == Decimal("2.2")
     assert settings.hl_min_oi_delta_1h == Decimal("0.018")
+    assert settings.hl_sl_atr_multiplier == Decimal("2.4")
     assert settings.extreme_breakout_min_cooldown_minutes == 30
     assert settings.tp_sl_ratio == Decimal("2.0")
     assert settings.tp_sl_ratio_mean_rev == Decimal("1.6")
-    assert settings.trailing_be_multiplier == Decimal("1.25")
-    assert settings.trailing_be_multiplier_mean_rev == Decimal("1.0")
+    assert settings.trailing_be_multiplier == Decimal("1.80")
+    assert settings.trailing_be_multiplier_mean_rev == Decimal("1.25")
     assert settings.hl_max_hold_hours_stagnant == 18
     assert settings.polymarket_min_shares == Decimal("5.0")
     assert settings.polymarket_min_edge == Decimal("0.06")

@@ -181,6 +181,7 @@ class BoltEngineOrchestrator:
             max_concurrent_open_positions=self.settings.max_concurrent_open_positions,
             hyperliquid_allocation_pct=Decimal(str(self.settings.hyperliquid_allocation_pct)),
             polymarket_allocation_pct=Decimal(str(self.settings.polymarket_allocation_pct)),
+            hl_sl_atr_multiplier=self.settings.hl_sl_atr_multiplier,
             tp_sl_ratio=self.settings.tp_sl_ratio,
             tp_sl_ratio_mean_rev=self.settings.tp_sl_ratio_mean_rev,
             trailing_be_multiplier=self.settings.trailing_be_multiplier,

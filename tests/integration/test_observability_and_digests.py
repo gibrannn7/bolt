@@ -462,9 +462,9 @@ async def test_telegram_per_trade_notifications_send_document_and_digest_idempot
             assert "POLYMARKET" in open_pm_msg
             assert "PM_1h_Shift=+0.0420" in open_pm_msg
 
-            # Close HL trade at TP ($107.2) -> verify rich Trade Close Telegram message
+            # Close HL trade at TP ($109.6) -> verify rich Trade Close Telegram message
             await orch.portfolio.reconcile_open_positions(
-                live_prices={"SOL": Decimal("107.50")},
+                live_prices={"SOL": Decimal("110.00")},
                 now_utc=nov_trade_ts + timedelta(hours=1),
             )
             close_msg = sent_messages[-1]

@@ -59,7 +59,10 @@ def _make_candles(
             high_px = max(open_px, close_px) + high_offset
             low_px = min(open_px, close_px) - low_offset
         else:
-            offset = -session_swing if (i % 2 == 0) else session_swing
+            if last_close < base_price:
+                offset = session_swing if (i % 2 == 0) else -session_swing
+            else:
+                offset = -session_swing if (i % 2 == 0) else session_swing
             bar_px = base_price + offset
             open_px = bar_px
             close_px = bar_px
@@ -1252,8 +1255,10 @@ async def test_v11_polymarket_1h_price_shift_turnover_and_warmup(tmp_path: Path)
 
 def test_v111_early_utc_vwap_std_floor_and_calibrated_hl_thresholds() -> None:
     gate1 = Gate1QuantFilter()
-    assert gate1.MIN_RVOL_RATIO == pytest.approx(1.6)
+    assert gate1.MIN_RVOL_RATIO == pytest.approx(2.2)
     assert gate1.MIN_OI_DELTA_1H_PCT == pytest.approx(0.018)
+    assert gate1.MIN_CLV_RATIO == pytest.approx(0.65)
+    assert gate1.MIN_MOMENTUM_COMPOSITE_SCORE == Decimal("76")
 
     # Build 21 closed 15m bars spanning 20:00 UTC (prev day) -> 01:15 UTC (active day):
     # Bars 0..15 are previous UTC day (high ATR ~ 3.0); bars 16..20 are ONLY 5 bars in active UTC session (< 8).
@@ -1334,29 +1339,31 @@ def test_v111_early_utc_vwap_std_floor_and_calibrated_hl_thresholds() -> None:
     assert float(Decimal("102.5") - vwap_floored) <= 2.2 * float(std_floored)
 
     asset_breakout = _sample_hl_asset(price=Decimal("102.5"))
-    # Passes with calibrated thresholds (RVOL=1.90 >= 1.8, OI_1h=0.022 >= 0.02) and early-UTC floor!
+    # Passes with calibrated v2.0 thresholds (RVOL=2.25 >= 2.2, OI_1h=0.055, CLV=0.87, score >= 76) and early-UTC floor!
     res = gate1.evaluate_hyperliquid_asset(
         asset=asset_breakout,
         candles_15m=candles,
-        oi_delta_1h_pct=0.022,
+        oi_delta_1h_pct=0.055,
         btc_1h_return_pct=0.005,
     )
     assert res is not None
     assert res.rvol_ratio == pytest.approx(2.25)
-    assert res.vwap_zscore is not None and 0.0 < res.vwap_zscore <= 2.2
+    assert res.vwap_zscore is not None and 0.0 < res.vwap_zscore <= 2.4
 
-    rvol_19_candles = list(candles)
-    rvol_19_candles[-1] = candles[-1].model_copy(update={"volume": Decimal("1900.0")})
-    res_19 = gate1.evaluate_hyperliquid_asset(
-        asset=asset_breakout,
-        candles_15m=rvol_19_candles,
-        oi_delta_1h_pct=0.022,
-        btc_1h_return_pct=0.005,
+    # Rejects when RVOL < 2.2 (Engine A calibrated floor)
+    rvol_21_candles = list(candles)
+    rvol_21_candles[-1] = candles[-1].model_copy(update={"volume": Decimal("2100.0")})
+    assert (
+        gate1.evaluate_hyperliquid_asset(
+            asset=asset_breakout,
+            candles_15m=rvol_21_candles,
+            oi_delta_1h_pct=0.055,
+            btc_1h_return_pct=0.005,
+        )
+        is None
     )
-    assert res_19 is not None
-    assert res_19.rvol_ratio == pytest.approx(1.90)
 
-    # Rejects when OI_1h < 0.02
+    # Rejects when OI_1h < 0.018
     assert (
         gate1.evaluate_hyperliquid_asset(
             asset=asset_breakout,
@@ -1367,14 +1374,14 @@ def test_v111_early_utc_vwap_std_floor_and_calibrated_hl_thresholds() -> None:
         is None
     )
 
-    # Rejects when RVOL < 1.6 (Engine A v2.0 floor)
+    # Rejects when RVOL < 1.6 (below both Engine A and Engine B)
     low_rvol_candles = list(candles)
     low_rvol_candles[-1] = candles[-1].model_copy(update={"volume": Decimal("1550.0")})
     assert (
         gate1.evaluate_hyperliquid_asset(
             asset=asset_breakout,
             candles_15m=low_rvol_candles,
-            oi_delta_1h_pct=0.035,
+            oi_delta_1h_pct=0.055,
             btc_1h_return_pct=0.005,
         )
         is None

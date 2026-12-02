@@ -492,10 +492,10 @@ async def test_live_hyperliquid_trailing_reconcile_and_polymarket_sell_and_resol
             pm_trade2 = await orch.portfolio.execute_approved_order(pm_ord2, pm_verif2, now_utc=now_utc)
 
             # Reconcile tick 1:
-            # - Move SOL to $106.0 (+5.65 >= +1.25 * 3.6 = +4.5, below TP $107.2) -> live replace_stop_loss_trigger!
+            # - Move SOL to $109.1 (+8.75 from 100.35 avg_px >= +1.80 * 4.8 = +8.64, below TP $109.6) -> live replace_stop_loss_trigger!
             # - PM trade 1 midpoint 0.80 >= TP -> live SELL order with neg_risk=True!
             # - PM trade 2 resolves YES on Gamma -> settles at $1.00!
-            hl_state_ctl["mid"] = "106.0"
+            hl_state_ctl["mid"] = "109.1"
             pm_state_ctl["resolved"]["mkt-live-501"] = {
                 "id": "mkt-live-501",
                 "closed": True,
@@ -532,7 +532,7 @@ async def test_live_hyperliquid_trailing_reconcile_and_polymarket_sell_and_resol
             hl_state_ctl["fills"] = [
                 {
                     "coin": "SOL",
-                    "px": "107.2",
+                    "px": "109.6",
                     "sz": str(hl_after_be.position_size_units),
                     "side": "A",
                     "time": int((now_utc + timedelta(minutes=20)).timestamp() * 1000),
@@ -545,7 +545,7 @@ async def test_live_hyperliquid_trailing_reconcile_and_polymarket_sell_and_resol
             hl_final = await orch.trade_repo.get_trade(hl_trade.order_id)
             assert hl_final is not None
             assert hl_final.status == OrderStatus.CLOSED_TP
-            assert hl_final.exit_price == Decimal("107.2")
+            assert hl_final.exit_price == Decimal("109.6")
             assert ("SOL", new_sl_oid) in mock_ex.cancel_calls
             assert (await orch.ledger_repo.get_ledger()).locked_margin_usd == Decimal("0.000000")
     finally:

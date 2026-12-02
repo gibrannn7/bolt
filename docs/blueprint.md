@@ -27,10 +27,10 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
                                   v
 +-------------------------------------------------------------------+
 | GATE 1: MULTI-REGIME QUANT & MICROSTRUCTURE FILTER (Pure Python)  |
-| - HL Engine A (MOMENTUM_BREAKOUT): Composite Score >= 65/100      |
-|   Vol>=$2M, RVOL>=1.6x, OI_1h>=+1.8%, CLV>=0.58, |VWAP_z|<=2.4    |
-| - HL Engine B (MEAN_REVERSION_SQUEEZE): Vol>=$3M, RVOL>=2.0x,     |
-|   |VWAP_z|>=2.2, opposing CLV>=0.68, crowded funding or OI<=+1%   |
+| - HL Engine A (MOMENTUM_BREAKOUT): HTF EMA-50/200, Score >= 76/100|
+|   Vol>=$2M, RVOL>=2.2x, OI_1h>=+1.8%, CLV>=0.65, |VWAP_z|<=2.4    |
+| - HL Engine B (MEAN_REVERSION_SQUEEZE): Vol>=$3M, RVOL>=1.4x,     |
+|   |VWAP_z|>=2.0, RSI-14<=24/>=76, CLV>=0.58, funding or OI<=+2.0% |
 | - PM Mode 1 (POLY_STRUCTURAL_ARB): ask_yes+ask_no < 0.985, >=$50  |
 | - PM Mode 2 (POLY_EVENT_SNIPER): Non-sports/vanity, 6h-72h, >=$50k|
 +-------------------------------------------------------------------+
@@ -60,8 +60,8 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
                                   v
 +-------------------------------------------------------------------+
 | GATE 3: DYNAMIC CONVICTION RISK ENGINE, TIME-STOP & CIRCUIT BREAKER|
-| - Hyperliquid: 2% base risk * multiplier (0.5x/1.0x/1.25x) at SL  |
-| - Engine A TP 2.0R (+1.25R BE); Engine B min(1.6R,VWAP) (+1.0R BE)|
+| - Hyperliquid: 2% base risk * multiplier (0.5x/1.0x/1.25x), 2.4ATR|
+| - Engine A TP 2.0R (+1.80R BE); Engine B min(1.6R,VWAP) (+1.25RBE)|
 | - 18h Stagnation Time-Stop closes HL trades in [-0.30R, +0.40R]   |
 | - Polymarket: Quarter-Kelly (min edge 0.06) + <=5%/leg Arb sizing |
 +-------------------------------------------------------------------+
@@ -269,14 +269,15 @@ class ApprovedOrderDTO(BaseModel):
 
 ### 6.1 Gate 1: Multi-Regime Hyperliquid Quant Filter (BOLT v2.0)
 
-Scan interval: Every 5 minutes on 15-minute candles (`candleSnapshot`, excluding any unclosed forming bar for ATR-14, Daily UTC VWAP + StdDev, and 1-hour return) and live ticker state (`metaAndAssetCtxs`). Every Hyperliquid anomaly explicitly carries BOTH `raw_clv_ratio` (`(close - low) / (high - low)` in `[0, 1]`) and `clv_ratio` (directional close strength: `raw_clv` for `LONG`, `1 - raw_clv` for `SHORT`), `trigger_candle_close_ts_ms`, `daily_vwap_price`, `strategy_type`, and `quant_composite_score`.
+Scan interval: Every 5 minutes on 60-hour (240 closed bars) 15-minute candles (`candleSnapshot`, excluding any unclosed forming bar for EMA-50, EMA-200, Wilder RSI-14, ATR-14, Daily UTC VWAP + StdDev, and 1-hour return) and live ticker state (`metaAndAssetCtxs`). Every Hyperliquid anomaly explicitly carries BOTH `raw_clv_ratio` (`(close - low) / (high - low)` in `[0, 1]`) and `clv_ratio` (directional close strength: `raw_clv` for `LONG`, `1 - raw_clv` for `SHORT`), `trigger_candle_close_ts_ms`, `daily_vwap_price`, `strategy_type`, and `quant_composite_score`.
 
-#### Engine A: `MOMENTUM_BREAKOUT` (Composite Quant Score 0-100, Pass >= 65)
-- **Hard Floors:** 24h USD Volume >= $2,000,000, >= 21 closed 15m bars, $\text{RVOL} \ge 1.6$ (`HL_MIN_RVOL`), $\Delta \text{OI}_{1h} \ge +1.8\%$ (`HL_MIN_OI_DELTA_1H`), $\Delta \text{OI}_{15m} > -3.0\%$, color-aligned directional CLV $\ge 0.58$, $|\text{spot\_perp\_basis\_pct}| \le 0.45\%$, directional VWAP extension $|\text{vwap\_z}| \le 2.4$ (with early-UTC `< 8` bars floor `0.5 * ATR_14` and hard $\pm 10\%$ ceiling), funding anti-crowding ($\le +0.005\%$ LONG / $\ge -0.005\%$ SHORT), 1h price return aligned, and BTC Macro Regime Guard (`BTC 1h <= -2.0%` blocks altcoin LONG unless asset `1h > +1.5%`).
-- **Composite Quant Score (0-100):** Weighted sum of RVOL strength (0-35), 1h OI expansion (0-30), directional CLV strength (0-25), early VWAP positioning (0-10), plus a **Squeeze Funding Bonus (0-15)** when funding opposes trade direction (negative funding on LONG, positive funding on SHORT). Emits when `quant_composite_score >= 65`.
+#### Engine A: `MOMENTUM_BREAKOUT` (HTF EMA-50/EMA-200 Aligned, Composite Quant Score 0-100, Pass >= 76)
+- **Higher-Timeframe Trend Alignment:** Computes closed-candle `EMA-50` and `EMA-200` on 15m bars (240-bar live fetch / 220-bar backtest warmup): `LONG` strictly requires `close > ema50 > ema200` with `ema50` rising vs 4 bars ago (`1h`); `SHORT` strictly requires `close < ema50 < ema200` with `ema50` falling vs 4 bars ago.
+- **Hard Floors:** 24h USD Volume >= $2,000,000, >= 21 closed 15m bars, $\text{RVOL} \ge 2.2$ (`HL_MIN_RVOL`), $\Delta \text{OI}_{1h} \ge +1.8\%$ (`HL_MIN_OI_DELTA_1H`), $\Delta \text{OI}_{15m} > -3.0\%$, color-aligned directional CLV $\ge 0.65$, $|\text{spot\_perp\_basis\_pct}| \le 0.45\%$, directional VWAP extension $|\text{vwap\_z}| \le 2.4$ (with early-UTC `< 8` bars floor `0.5 * ATR_14` and hard $\pm 10\%$ ceiling), funding anti-crowding ($\le +0.005\%$ LONG / $\ge -0.005\%$ SHORT), 1h price return aligned, and BTC Macro Regime Guard (`BTC 1h <= -2.0%` blocks altcoin LONG unless asset `1h > +1.5%`).
+- **Composite Quant Score (0-100):** Weighted sum of RVOL strength (0-35), 1h OI expansion (0-30), directional CLV strength (0-25), early VWAP positioning (0-10), plus a **Squeeze Funding Bonus (0-15)** when funding opposes trade direction (negative funding on LONG, positive funding on SHORT). Emits when `quant_composite_score >= 76`.
 
-#### Engine B: `MEAN_REVERSION_SQUEEZE` (Exhaustion / Sideways Blow-Off Reversal)
-- Evaluates when Engine A does not fire: requires 24h USD Volume >= $3,000,000, >= 21 closed bars, $\text{RVOL} \ge 2.0$, $|\text{vwap\_z}| \ge 2.2$ (reversing `SHORT` when `vwap_z >= +2.2`, `LONG` when `vwap_z <= -2.2`), extreme opposing wick rejection (`directional_clv >= 0.68` in the reversal direction back toward VWAP), BTC macro guard, and EITHER crowded funding in the exhausted direction ($|\text{funding}| \ge 0.003\%/\text{hr}$) OR stalling/declining OI ($\Delta \text{OI}_{1h} \le +1.0\%$).
+#### Engine B: `MEAN_REVERSION_SQUEEZE` (Closed-Candle Wilder `RSI-14` Exhaustion Reversal)
+- Evaluates when Engine A does not fire: requires 24h USD Volume >= $3,000,000, >= 21 closed bars, $\text{RVOL} \ge 1.4$, $|\text{vwap\_z}| \ge 2.0$ paired with closed-candle Wilder's `RSI-14` exhaustion (`LONG` requires `vwap_z <= -2.0` AND `rsi_14 <= 24.0`; `SHORT` requires `vwap_z >= +2.0` AND `rsi_14 >= 76.0`), reversal candle closing back toward VWAP (`directional_clv >= 0.58`), BTC macro guard, and EITHER crowded funding in the exhausted direction ($|\text{funding}| \ge 0.003\%/\text{hr}$) OR stalling/declining OI ($\Delta \text{OI}_{1h} \le +2.0\%$).
 
 ### 6.2 Gate 1: Polymarket Dual-Mode Filter (BOLT v2.0)
 
@@ -307,9 +308,9 @@ Scan interval: Every 5 minutes on 15-minute candles (`candleSnapshot`, excluding
 
 ### 6.4 Gate 3: Dynamic Sizing, Polymarket 6% Edge, Arb & 18h Time-Stop (BOLT v2.0)
 
-- **Hyperliquid Dynamic Sizing:** Multiplies base `2.0%` equity risk by `verdict.risk_multiplier` (`0.50x`, `1.00x`, `1.25x`) at `1.8x` closed-candle ATR-14 stop distance, while preserving the hard `2.0x` leverage cap, `35%` max margin/trade, `$10.00` floor (`<= 3.0%` risk cap), and 70/30 venue cap.
-  - Engine A (`MOMENTUM_BREAKOUT`): TP at `2.0R` (`TP_SL_RATIO=2.0`), Trailing BE at `+1.25R` (`TRAILING_BE_MULTIPLIER=1.25`).
-  - Engine B (`MEAN_REVERSION_SQUEEZE`): TP at the closer of `1.6R` (`TP_SL_RATIO_MEAN_REV=1.6`) or `daily_vwap_price`, Trailing BE at `+1.0R` (`TRAILING_BE_MULTIPLIER_MEAN_REV=1.0`).
+- **Hyperliquid Dynamic Sizing:** Multiplies base `2.0%` equity risk by `verdict.risk_multiplier` (`0.50x`, `1.00x`, `1.25x`) at `2.4x` closed-candle ATR-14 stop distance (`HL_SL_ATR_MULTIPLIER=2.4`), while preserving the hard `2.0x` leverage cap, `35%` max margin/trade, `$10.00` floor (`<= 3.0%` risk cap), and 70/30 venue cap.
+  - Engine A (`MOMENTUM_BREAKOUT`): TP at `2.0R` (`TP_SL_RATIO=2.0`, `4.8x` ATR-14), Trailing BE at `+1.80R` (`TRAILING_BE_MULTIPLIER=1.80`).
+  - Engine B (`MEAN_REVERSION_SQUEEZE`): TP at the closer of `1.6R` (`TP_SL_RATIO_MEAN_REV=1.6`) or `daily_vwap_price`, Trailing BE at `+1.25R` (`TRAILING_BE_MULTIPLIER_MEAN_REV=1.25`).
   - **18-Hour Stagnation Time-Stop (`HL_MAX_HOLD_HOURS_STAGNANT=18`):** In the 60s position monitor loop, closes any Hyperliquid position held `>= 18` hours whose unrealized PnL sits inside `[-0.30R, +0.40R]` (`close_reason="TIME_STOP_STAGNANT"`).
 - **Polymarket Dual-Mode Sizing:**
   - Mode 1 (`POLY_STRUCTURAL_ARB`): Caps each leg at `<= 5%` equity and available top-of-book depth (`>= 5` shares, `>= $1.00`).
@@ -319,11 +320,11 @@ Scan interval: Every 5 minutes on 15-minute candles (`candleSnapshot`, excluding
 
 Never use arbitrary leverage. Size is dictated strictly by Stop-Loss distance derived from 14-period ATR:
 
-- **Risk Per Trade ($R_{usd}$):** Locked at $2.0\%$ of current Total Account Equity ($E$):
-  $$R_{usd} = 0.02 \times E$$
+- **Risk Per Trade ($R_{usd}$):** Base $2.0\%$ of current Total Account Equity ($E$) scaled by Gate 2 `risk_multiplier` (`0.50x`, `1.00x`, `1.25x`):
+  $$R_{usd} = 0.02 \times \text{risk\_multiplier} \times E$$
 
-- **Stop-Loss Distance ($\Delta_{SL}$) & 1:2 Take-Profit Target (`TP_SL_RATIO = 2.0`):**
-  $$\Delta_{SL} = 1.8 \times \text{ATR}_{14}, \quad \Delta_{TP} = 2.0 \times \Delta_{SL} = 3.6 \times \text{ATR}_{14}$$
+- **Stop-Loss Distance ($\Delta_{SL}$) & 1:2 Take-Profit Target (`HL_SL_ATR_MULTIPLIER = 2.4`, `TP_SL_RATIO = 2.0`):**
+  $$\Delta_{SL} = 2.4 \times \text{ATR}_{14}, \quad \Delta_{TP} = 2.0 \times \Delta_{SL} = 4.8 \times \text{ATR}_{14}$$
   $$\text{StopPrice}_{long} = \text{EntryPrice} - \Delta_{SL}, \quad \text{TakeProfit}_{long} = \text{EntryPrice} + 2.0 \times \Delta_{SL}$$
   $$\text{StopPrice}_{short} = \text{EntryPrice} + \Delta_{SL}, \quad \text{TakeProfit}_{short} = \text{EntryPrice} - 2.0 \times \Delta_{SL}$$
 - **Expected Value Gate:** Require $\text{EV} = (P_{win} \times 2.0) - ((1 - P_{win}) \times 1.0) > 0$.
@@ -333,16 +334,16 @@ Never use arbitrary leverage. Size is dictated strictly by Stop-Loss distance de
 - **Hard Leverage & Per-Trade Margin Cap:** Total Notional Position Value ($Q \times \text{EntryPrice}$) must never exceed $2.0 \times E$ (Maximum effective leverage = 2x), and margin locked in any single position must never exceed `MAX_MARGIN_ALLOCATION_PER_TRADE_PCT` ($35\%$ of $E$, i.e. $\$35.00$ margin / $\$70.00$ notional on a $\$100.00$ account), with at most `MAX_CONCURRENT_OPEN_POSITIONS` ($3$) open positions.
 
 - **Take-Profit & Trailing Stop:**
-  - Initial Take-Profit target set at $2.0 \times \Delta_{SL}$ ($3.6 \times \text{ATR}_{14}$ using strictly closed 15m candles, 1:2 Risk-to-Reward ratio, configurable via `TP_SL_RATIO`).
-  - Once unrealized profit reaches $+1.25 \times \Delta_{SL}$ (configurable via `TRAILING_BE_MULTIPLIER`), automatically move Stop-Loss to Breakeven ($\text{EntryPrice} \pm (\text{roundtrip\_fees} + 4\text{ bps slippage buffer})$).
+  - Initial Take-Profit target set at $2.0 \times \Delta_{SL}$ ($4.8 \times \text{ATR}_{14}$ using strictly closed 15m candles, 1:2 Risk-to-Reward ratio, configurable via `TP_SL_RATIO`; Engine B caps at closer of `1.6R` or `daily_vwap_price`).
+  - Once unrealized profit reaches $+1.80 \times \Delta_{SL}$ (configurable via `TRAILING_BE_MULTIPLIER`; `+1.25R` for Engine B via `TRAILING_BE_MULTIPLIER_MEAN_REV`), automatically move Stop-Loss to Breakeven ($\text{EntryPrice} \pm (\text{roundtrip\_fees} + 4\text{ bps slippage buffer})$).
 
 #### For Polymarket (Quarter-Kelly Sizing)
 
 - **Dual-Sided Edge Calculation (`BUY_YES` vs `BUY_NO`):**
   Let $P_{model}$ be the calibrated probability that the event resolves `YES`, and $P_{yes}$ be the current midpoint price of the `YES` token (with $P_{no} = 1 - P_{yes}$):
-  - If $P_{model} - P_{yes} \ge 0.12$: Direction is `BUY_YES`, $\text{Edge} = P_{model} - P_{yes}$, and Effective Cost $C = P_{yes}$.
-  - If $(1 - P_{model}) - P_{no} \ge 0.12$: Direction is `BUY_NO` (using `no_token_id`), $\text{Edge} = (1 - P_{model}) - P_{no}$, and Effective Cost $C = P_{no}$.
-  - Otherwise, reject trade ($\text{Edge} < 0.12$).
+  - If $P_{model} - P_{yes} \ge 0.06$: Direction is `BUY_YES`, $\text{Edge} = P_{model} - P_{yes}$, and Effective Cost $C = P_{yes}$.
+  - If $(1 - P_{model}) - P_{no} \ge 0.06$: Direction is `BUY_NO` (using `no_token_id`), $\text{Edge} = (1 - P_{model}) - P_{no}$, and Effective Cost $C = P_{no}$.
+  - Otherwise, reject trade ($\text{Edge} < 0.06$, configurable via `POLYMARKET_MIN_EDGE`).
 
 - **Quarter-Kelly Fraction ($f$):**
   $$f = 0.25 \times \left( \frac{\text{Edge}}{1 - C} \right)$$

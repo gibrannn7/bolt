@@ -35,12 +35,14 @@ class Gate3RiskEngine:
     Gate 3 Pure Python Mathematical Risk Engine & Persistent Automated Circuit Breaker.
     Strictly implements Section 6.4 of @docs/blueprint.md plus exchange minimum
     order notional & precision guardrails:
-    - Hyperliquid: 2% equity risk at 1.8x ATR-14 stop distance, 1:2 R:R TP (3.6x ATR-14),
-      2.0x max leverage cap, $10.00 minimum notional floor (scales up only if risk at SL <= 3.0%
-      of equity and margin suffices), exact szDecimals lot-size and 5-sig-fig / (6 - szDecimals)
-      price rounding, and +1.25x stop-distance trailing stop to breakeven.
-    - Polymarket: Symmetric BUY_YES / BUY_NO Quarter-Kelly sizing (min 0.12 edge, strict 5% max bankroll cap,
-      minimum 5 shares and $1.00 notional floor, dynamic `minimum_tick_size` rounding).
+    - Hyperliquid: Dynamic conviction-scaled equity risk (1.0%-2.5%) at 2.4x ATR-14 stop
+      distance, 1:2 R:R TP (4.8x ATR-14; 1.6R / VWAP for Mean Reversion), 2.0x max leverage
+      cap, $10.00 minimum notional floor (scales up only if risk at SL <= 3.0% of equity and
+      margin suffices), exact szDecimals lot-size and 5-sig-fig / (6 - szDecimals) price
+      rounding, and +1.80x (+1.25x Mean Reversion) stop-distance trailing stop to breakeven.
+    - Polymarket: Symmetric BUY_YES / BUY_NO Quarter-Kelly sizing (min 0.06 edge, strict 5%
+      max bankroll cap, minimum 5 shares and $1.00 notional floor, dynamic `minimum_tick_size`
+      rounding) plus $0-AI `POLY_STRUCTURAL_ARB` dual-leg sizing.
     - Circuit Breaker: Persistent SQLite `risk_state` with deadlock-free 3 consecutive closed losses
       OR <= -5.0% rolling 24h realized + unrealized drawdown against daily UTC equity anchor.
     """
@@ -49,12 +51,12 @@ class Gate3RiskEngine:
     MAX_FLOOR_SCALED_RISK_PCT: Decimal = Decimal("0.03")
     MAX_MARGIN_ALLOCATION_PER_TRADE_PCT: Decimal = Decimal("0.35")
     MAX_CONCURRENT_OPEN_POSITIONS: int = 3
-    ATR_STOP_MULTIPLIER: Decimal = Decimal("1.8")
+    ATR_STOP_MULTIPLIER: Decimal = Decimal("2.4")
     TP_SL_RATIO: Decimal = Decimal("2.0")
     TP_SL_RATIO_MEAN_REV: Decimal = Decimal("1.6")
     TP_R_MULTIPLIER: Decimal = Decimal("2.0")
-    TRAILING_BE_MULTIPLIER: Decimal = Decimal("1.25")
-    TRAILING_BE_MULTIPLIER_MEAN_REV: Decimal = Decimal("1.0")
+    TRAILING_BE_MULTIPLIER: Decimal = Decimal("1.80")
+    TRAILING_BE_MULTIPLIER_MEAN_REV: Decimal = Decimal("1.25")
     TRAILING_BE_SLIPPAGE_BUFFER: Decimal = Decimal("0.0004")
     BREAKEVEN_SCRATCH_TOLERANCE_PCT: Decimal = Decimal("0.002")
     MAX_LEVERAGE_MULTIPLIER: Decimal = Decimal("2.0")
@@ -82,6 +84,7 @@ class Gate3RiskEngine:
         max_concurrent_open_positions: int = 3,
         hyperliquid_allocation_pct: Decimal = Decimal("0.70"),
         polymarket_allocation_pct: Decimal = Decimal("0.30"),
+        hl_sl_atr_multiplier: Optional[Decimal] = None,
         tp_sl_ratio: Optional[Decimal] = None,
         tp_sl_ratio_mean_rev: Optional[Decimal] = None,
         trailing_be_multiplier: Optional[Decimal] = None,
@@ -105,6 +108,11 @@ class Gate3RiskEngine:
         self._max_concurrent_open_positions = max_concurrent_open_positions
         self._hyperliquid_allocation_pct = hyperliquid_allocation_pct
         self._polymarket_allocation_pct = polymarket_allocation_pct
+        self._hl_sl_atr_multiplier = (
+            hl_sl_atr_multiplier
+            if hl_sl_atr_multiplier is not None
+            else self.ATR_STOP_MULTIPLIER
+        )
         self._tp_sl_ratio = (
             tp_sl_ratio if tp_sl_ratio is not None else self.TP_SL_RATIO
         )
@@ -449,7 +457,7 @@ class Gate3RiskEngine:
             else account_equity_usd
         )
         entry_px_raw = anomaly.current_price
-        delta_sl_raw = self.ATR_STOP_MULTIPLIER * anomaly.atr_14
+        delta_sl_raw = self._hl_sl_atr_multiplier * anomaly.atr_14
         if delta_sl_raw <= Decimal("0"):
             return None
 
@@ -854,10 +862,11 @@ class Gate3RiskEngine:
         sz_decimals: Optional[int] = None,
         trailing_be_multiplier: Optional[Decimal] = None,
         slippage_buffer: Optional[Decimal] = None,
+        atr_stop_multiplier: Optional[Decimal] = None,
     ) -> Optional[Decimal]:
         """
-        Section 6.4 Trailing Stop rule (v1.1.2):
-        Once unrealized profit reaches +1.25 * Delta_SL (where Delta_SL = 1.8 * ATR_14),
+        Section 6.4 Trailing Stop rule (v2.0):
+        Once unrealized profit reaches +be_mult * Delta_SL (where Delta_SL = sl_mult * ATR_14),
         automatically move Stop-Loss to Breakeven (EntryPrice +/- (roundtrip fees + 4 bps slippage buffer)),
         rounded strictly to Hyperliquid tick/sig-fig rules when `sz_decimals` is provided.
         """
@@ -871,7 +880,12 @@ class Gate3RiskEngine:
             if slippage_buffer is not None
             else cls.TRAILING_BE_SLIPPAGE_BUFFER
         )
-        delta_sl = cls.ATR_STOP_MULTIPLIER * atr_14
+        sl_mult = (
+            atr_stop_multiplier
+            if atr_stop_multiplier is not None
+            else cls.ATR_STOP_MULTIPLIER
+        )
+        delta_sl = sl_mult * atr_14
         trigger_dist = be_mult * delta_sl
         total_buffer = entry_price * (fee_rate + slip_buf)
 

@@ -40,7 +40,11 @@ from src.infrastructure.llm.prompts import (
     build_step2a_user_prompt,
     build_step2b_masked_user_payload,
 )
-from src.use_cases.gate1_quant_filter import Gate1QuantFilter
+from src.use_cases.gate1_quant_filter import (
+    Gate1QuantFilter,
+    calculate_ema_series,
+    calculate_rsi_14,
+)
 from src.use_cases.gate2_ai_verifier import Gate2AIVerifier
 from src.use_cases.gate3_risk_engine import Gate3RiskEngine
 from src.use_cases.portfolio_manager import PortfolioManager
@@ -679,15 +683,15 @@ async def test_v20_multi_regime_hl_engines_and_18h_stagnation_time_stop(
     """
     gate1 = Gate1QuantFilter()
 
-    # 1a. Weak floor-scraping LONG setup (RVOL=1.65, OI=1.85%, CLV=0.59, high z, positive funding) -> score < 65 -> None!
+    # 1a. Weak floor-scraping LONG setup (RVOL=2.25, OI=1.85%, CLV=0.66, high z, positive funding) -> score < 76 -> None!
     weak_candles = _make_hl_candles(
         base_price=Decimal("100.0"),
         count=24,
         last_open=Decimal("100.8"),
         last_high=Decimal("102.5"),
         last_low=Decimal("100.5"),
-        last_close=Decimal("101.68"),  # CLV = (101.68 - 100.5) / 2.0 = 0.59
-        last_volume=Decimal("1650"),
+        last_close=Decimal("101.82"),  # CLV = (101.82 - 100.5) / 2.0 = 0.66
+        last_volume=Decimal("2250"),
         bar_range=Decimal("0.6"),
     )
     weak_asset = HyperliquidAssetContextDTO(
@@ -698,9 +702,9 @@ async def test_v20_multi_regime_hl_engines_and_18h_stagnation_time_stop(
         day_ntl_vlm=Decimal("10000000"),
         funding_hourly=0.000045,  # Crowded positive funding (no squeeze bonus)
         open_interest=1_000_000.0,
-        mark_px=Decimal("101.68"),
-        mid_px=Decimal("101.68"),
-        oracle_px=Decimal("101.65"),
+        mark_px=Decimal("101.82"),
+        mid_px=Decimal("101.82"),
+        oracle_px=Decimal("101.80"),
         prev_day_px=Decimal("100.0"),
     )
     assert (
@@ -714,7 +718,7 @@ async def test_v20_multi_regime_hl_engines_and_18h_stagnation_time_stop(
         is None
     )
 
-    # 1b. Same moderate RVOL/OI WITH strong negative squeeze funding (-0.004%/hr) & solid CLV -> passes >= 65!
+    # 1b. Strong HTF-aligned LONG with negative squeeze funding (-0.004%/hr), RVOL=2.4x & solid CLV -> passes >= 76!
     squeeze_candles = _make_hl_candles(
         base_price=Decimal("100.0"),
         count=24,
@@ -722,8 +726,12 @@ async def test_v20_multi_regime_hl_engines_and_18h_stagnation_time_stop(
         last_high=Decimal("101.2"),
         last_low=Decimal("100.0"),
         last_close=Decimal("101.0"),  # CLV = 0.833, near VWAP
-        last_volume=Decimal("1800"),
+        last_volume=Decimal("2400"),
         bar_range=Decimal("0.8"),
+    )
+    # Seed bar 0 below base_price so short-fixture EMA-50 > EMA-200 & rising
+    squeeze_candles[0] = squeeze_candles[0].model_copy(
+        update={"open": Decimal("98.5"), "close": Decimal("98.5"), "low": Decimal("98.0")}
     )
     squeeze_asset = weak_asset.model_copy(
         update={
@@ -737,27 +745,59 @@ async def test_v20_multi_regime_hl_engines_and_18h_stagnation_time_stop(
     sqz_anom = gate1.evaluate_hyperliquid_asset(
         squeeze_asset,
         squeeze_candles,
-        oi_delta_1h_pct=0.022,
+        oi_delta_1h_pct=0.035,
         btc_1h_return_pct=0.0,
         now_ms=squeeze_candles[-1].timestamp_close_ms,
     )
     assert sqz_anom is not None
     assert sqz_anom.strategy_type == StrategyType.MOMENTUM_BREAKOUT
-    assert sqz_anom.quant_composite_score >= Decimal("65")
+    assert sqz_anom.quant_composite_score >= Decimal("76")
 
-    # 2. Engine B (MEAN_REVERSION_SQUEEZE): blow-off above VWAP (z >= +2.2), RVOL=2.5x,
-    #    huge upper wick rejection closing near bar low (dir_clv_short >= 0.68), crowded longs & stalling OI!
-    mr_candles = _make_hl_candles(
-        base_price=Decimal("100.0"),
-        count=24,
-        last_open=Decimal("104.8"),
-        last_high=Decimal("108.0"),
-        last_low=Decimal("104.0"),
-        last_close=Decimal("104.5"),  # SHORT reversal CLV = (108.0 - 104.5) / 4.0 = 0.875
-        last_volume=Decimal("2500"),
-        oscillation=Decimal("0.5"),
-        bar_range=Decimal("0.6"),
+    # 2. Engine B (MEAN_REVERSION_SQUEEZE): blow-off above VWAP (z >= +2.0), closed-candle RSI-14 >= 76.0,
+    #    RVOL >= 1.4x, upper wick rejection closing back toward VWAP (dir_clv_short >= 0.58), crowded longs & stalling OI!
+    #    Start at UTC midnight so all 48 bars share one UTC session (38 base bars keep VWAP tight, 9-bar blow-off + wick).
+    mr_start_ms = int(datetime(2026, 12, 2, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    mr_candles: List[CandleDTO] = []
+    for i in range(47):
+        open_ms = mr_start_ms + i * 900_000
+        if i < 38:
+            px = Decimal("100.0") + (Decimal("0.3") if i % 2 == 0 else Decimal("-0.3"))
+            o_px, c_px = px, px
+        else:
+            step = Decimal(str(i - 37)) * Decimal("1.10")
+            o_px = Decimal("100.0") + step - Decimal("0.80")
+            c_px = Decimal("100.0") + step
+        mr_candles.append(
+            CandleDTO(
+                timestamp_open_ms=open_ms,
+                timestamp_close_ms=open_ms + 900_000,
+                symbol="BLOWOFF",
+                interval="15m",
+                open=o_px,
+                high=max(o_px, c_px) + Decimal("0.30"),
+                low=min(o_px, c_px) - Decimal("0.30"),
+                close=c_px,
+                volume=Decimal("1000"),
+                num_trades=100,
+            )
+        )
+    # Final blow-off exhaustion upper-wick rejection candle (RVOL=2.0x, dir_clv_short = (115.0 - 110.5) / 5.0 = 0.90)
+    mr_candles.append(
+        CandleDTO(
+            timestamp_open_ms=mr_start_ms + 47 * 900_000,
+            timestamp_close_ms=mr_start_ms + 48 * 900_000,
+            symbol="BLOWOFF",
+            interval="15m",
+            open=Decimal("110.0"),
+            high=Decimal("115.0"),
+            low=Decimal("110.0"),
+            close=Decimal("110.5"),
+            volume=Decimal("2000"),
+            num_trades=250,
+        )
     )
+    mr_rsi = calculate_rsi_14(mr_candles)
+    assert mr_rsi is not None and mr_rsi >= 76.0
     mr_asset = HyperliquidAssetContextDTO(
         coin="BLOWOFF",
         asset_index=4,
@@ -766,9 +806,9 @@ async def test_v20_multi_regime_hl_engines_and_18h_stagnation_time_stop(
         day_ntl_vlm=Decimal("15000000"),
         funding_hourly=0.00005,  # Crowded longs
         open_interest=2_000_000.0,
-        mark_px=Decimal("104.5"),
-        mid_px=Decimal("104.5"),
-        oracle_px=Decimal("104.5"),
+        mark_px=Decimal("110.5"),
+        mid_px=Decimal("110.5"),
+        oracle_px=Decimal("110.5"),
         prev_day_px=Decimal("100.0"),
     )
     mr_anom = gate1.evaluate_hyperliquid_asset(
@@ -781,7 +821,7 @@ async def test_v20_multi_regime_hl_engines_and_18h_stagnation_time_stop(
     assert mr_anom is not None
     assert mr_anom.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
     assert mr_anom.proposed_direction == SignalDirection.SHORT
-    assert mr_anom.vwap_zscore is not None and mr_anom.vwap_zscore >= 2.2
+    assert mr_anom.vwap_zscore is not None and mr_anom.vwap_zscore >= 2.0
     assert mr_anom.daily_vwap_price is not None
 
     risk_engine = Gate3RiskEngine()
@@ -802,7 +842,7 @@ async def test_v20_multi_regime_hl_engines_and_18h_stagnation_time_stop(
     mr_order = risk_engine.size_hyperliquid_order(mr_anom, mr_verif, Decimal("500.00"))
     assert mr_order is not None
     assert mr_order.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
-    assert mr_order.trailing_be_multiplier == Decimal("1.0")
+    assert mr_order.trailing_be_multiplier == Decimal("1.25")
     # TP must be capped at the closer of 1.6R or daily_vwap_price
     delta_sl = abs(mr_order.entry_price_limit - mr_order.stop_loss_price)
     tp_16r = mr_order.entry_price_limit - Decimal("1.6") * delta_sl
@@ -1019,3 +1059,208 @@ async def test_v20_legacy_v114_sqlite_migration_and_csv_export(tmp_path: Path) -
         assert by_id["v2-anom-1"]["risk_multiplier"] == "1.00"
     finally:
         await client.close()
+
+
+def test_v20_htf_ema_trend_alignment_and_rsi14_mean_reversion() -> None:
+    """
+    Calibrated BOLT v2.0 Quant Verification:
+    1. `calculate_ema_series()` computes SMA-seeded EMA-50 and EMA-200 over 220+ bars.
+    2. Engine A (`MOMENTUM_BREAKOUT`) rejects counter-trend LONG breakouts when `ema50 < ema200`
+       even with strong RVOL/OI/CLV, and approves HTF-aligned LONG (`close > ema50 > ema200`
+       and rising 4-bar `ema50` slope).
+    3. `calculate_rsi_14()` computes exact Wilder's RSI-14 and Engine B (`MEAN_REVERSION_SQUEEZE`)
+       triggers on LONG oversold exhaustion (`vwap_z <= -2.0`, `rsi_14 <= 24.0`, `RVOL >= 1.4`,
+       `reversal CLV >= 0.58`) while rejecting neutral-RSI dips.
+    """
+    gate1 = Gate1QuantFilter()
+    start_ms = 1_765_000_000_000
+
+    # 1. Counter-trend bullish breakout in a 220-bar HTF downtrend (150 -> 100):
+    #    EMA-50 < EMA-200 and falling -> Engine A MUST reject despite RVOL=3.2x, OI=+7%, CLV=0.90!
+    bear_htf: List[CandleDTO] = []
+    for i in range(219):
+        px = Decimal("150.0") - Decimal(str(i)) * Decimal("0.22")
+        bear_htf.append(
+            CandleDTO(
+                timestamp_open_ms=start_ms + i * 900_000,
+                timestamp_close_ms=start_ms + (i + 1) * 900_000,
+                symbol="SOL",
+                interval="15m",
+                open=px,
+                high=px + Decimal("0.40"),
+                low=px - Decimal("0.40"),
+                close=px,
+                volume=Decimal("1000"),
+                num_trades=100,
+            )
+        )
+    last_base = bear_htf[-1].close  # ~102.04
+    bear_htf.append(
+        CandleDTO(
+            timestamp_open_ms=start_ms + 219 * 900_000,
+            timestamp_close_ms=start_ms + 220 * 900_000,
+            symbol="SOL",
+            interval="15m",
+            open=last_base,
+            high=last_base + Decimal("2.20"),
+            low=last_base - Decimal("0.10"),
+            close=last_base + Decimal("2.00"),
+            volume=Decimal("3200"),
+            num_trades=300,
+        )
+    )
+    ema50_bear = calculate_ema_series([c.close for c in bear_htf], 50)
+    ema200_bear = calculate_ema_series([c.close for c in bear_htf], 200)
+    assert ema50_bear[-1] < ema200_bear[-1]
+    assert ema50_bear[-1] < ema50_bear[-5]
+
+    counter_asset = HyperliquidAssetContextDTO(
+        coin="SOL",
+        asset_index=2,
+        sz_decimals=2,
+        max_leverage=20,
+        day_ntl_vlm=Decimal("40000000"),
+        funding_hourly=-0.00002,
+        open_interest=5_000_000.0,
+        mark_px=bear_htf[-1].close,
+        mid_px=bear_htf[-1].close,
+        oracle_px=bear_htf[-1].close,
+        prev_day_px=bear_htf[-96].close,
+    )
+    assert (
+        gate1.evaluate_hyperliquid_asset(
+            asset=counter_asset,
+            candles_15m=bear_htf,
+            oi_delta_1h_pct=0.07,
+            btc_1h_return_pct=0.01,
+            now_ms=bear_htf[-1].timestamp_close_ms,
+        )
+        is None
+    )
+
+    # 2. HTF-aligned uptrend (70 -> 114 over 220 bars): close > EMA-50 > EMA-200 & rising EMA-50 -> PASSES!
+    bull_htf: List[CandleDTO] = []
+    for i in range(219):
+        px = Decimal("70.0") + Decimal(str(i)) * Decimal("0.20")
+        bull_htf.append(
+            CandleDTO(
+                timestamp_open_ms=start_ms + i * 900_000,
+                timestamp_close_ms=start_ms + (i + 1) * 900_000,
+                symbol="SOL",
+                interval="15m",
+                open=px,
+                high=px + Decimal("0.40"),
+                low=px - Decimal("0.40"),
+                close=px,
+                volume=Decimal("1000"),
+                num_trades=100,
+            )
+        )
+    bull_base = bull_htf[-1].close
+    bull_htf.append(
+        CandleDTO(
+            timestamp_open_ms=start_ms + 219 * 900_000,
+            timestamp_close_ms=start_ms + 220 * 900_000,
+            symbol="SOL",
+            interval="15m",
+            open=bull_base,
+            high=bull_base + Decimal("2.20"),
+            low=bull_base - Decimal("0.10"),
+            close=bull_base + Decimal("2.00"),
+            volume=Decimal("3200"),
+            num_trades=300,
+        )
+    )
+    ema50_bull = calculate_ema_series([c.close for c in bull_htf], 50)
+    ema200_bull = calculate_ema_series([c.close for c in bull_htf], 200)
+    assert float(bull_htf[-1].close) > ema50_bull[-1] > ema200_bull[-1]
+    assert ema50_bull[-1] > ema50_bull[-5]
+
+    bull_asset = counter_asset.model_copy(
+        update={
+            "mark_px": bull_htf[-1].close,
+            "mid_px": bull_htf[-1].close,
+            "oracle_px": bull_htf[-1].close,
+            "prev_day_px": bull_htf[-96].close,
+        }
+    )
+    bull_anom = gate1.evaluate_hyperliquid_asset(
+        asset=bull_asset,
+        candles_15m=bull_htf,
+        oi_delta_1h_pct=0.07,
+        btc_1h_return_pct=0.01,
+        now_ms=bull_htf[-1].timestamp_close_ms,
+    )
+    assert bull_anom is not None
+    assert bull_anom.strategy_type == StrategyType.MOMENTUM_BREAKOUT
+    assert bull_anom.proposed_direction == SignalDirection.LONG
+    assert bull_anom.quant_composite_score >= Decimal("76")
+
+    # 3. Wilder's RSI-14 edge cases + Engine B LONG oversold exhaustion (`vwap_z <= -2.0`, `RSI <= 24.0`)
+    os_start_ms = int(datetime(2026, 12, 2, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    oversold_candles: List[CandleDTO] = []
+    for i in range(47):
+        open_ms = os_start_ms + i * 900_000
+        if i < 38:
+            px = Decimal("100.0") + (Decimal("0.3") if i % 2 == 0 else Decimal("-0.3"))
+            o_px, c_px = px, px
+        else:
+            step = Decimal(str(i - 37)) * Decimal("1.10")
+            o_px = Decimal("100.0") - step + Decimal("0.80")
+            c_px = Decimal("100.0") - step
+        oversold_candles.append(
+            CandleDTO(
+                timestamp_open_ms=open_ms,
+                timestamp_close_ms=open_ms + 900_000,
+                symbol="ETH",
+                interval="15m",
+                open=o_px,
+                high=max(o_px, c_px) + Decimal("0.30"),
+                low=min(o_px, c_px) - Decimal("0.30"),
+                close=c_px,
+                volume=Decimal("1000"),
+                num_trades=100,
+            )
+        )
+    # Capitulation hammer closing near bar high (RVOL=1.6x >= 1.4, LONG reversal CLV = (89.5 - 85.0) / 5.0 = 0.90)
+    oversold_candles.append(
+        CandleDTO(
+            timestamp_open_ms=os_start_ms + 47 * 900_000,
+            timestamp_close_ms=os_start_ms + 48 * 900_000,
+            symbol="ETH",
+            interval="15m",
+            open=Decimal("90.0"),
+            high=Decimal("90.0"),
+            low=Decimal("85.0"),
+            close=Decimal("89.5"),
+            volume=Decimal("1600"),
+            num_trades=200,
+        )
+    )
+    rsi_os = calculate_rsi_14(oversold_candles)
+    assert rsi_os is not None and rsi_os <= 24.0
+
+    os_asset = HyperliquidAssetContextDTO(
+        coin="ETH",
+        asset_index=1,
+        sz_decimals=4,
+        max_leverage=25,
+        day_ntl_vlm=Decimal("50000000"),
+        funding_hourly=-0.00004,  # Crowded shorts against LONG reversal
+        open_interest=5_000_000.0,
+        mark_px=Decimal("89.5"),
+        mid_px=Decimal("89.5"),
+        oracle_px=Decimal("89.5"),
+        prev_day_px=Decimal("100.0"),
+    )
+    os_anom = gate1.evaluate_hyperliquid_asset(
+        asset=os_asset,
+        candles_15m=oversold_candles,
+        oi_delta_1h_pct=-0.006,
+        btc_1h_return_pct=0.0,
+        now_ms=oversold_candles[-1].timestamp_close_ms,
+    )
+    assert os_anom is not None
+    assert os_anom.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+    assert os_anom.proposed_direction == SignalDirection.LONG
+    assert os_anom.vwap_zscore is not None and os_anom.vwap_zscore <= -2.0

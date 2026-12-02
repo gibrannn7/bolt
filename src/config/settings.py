@@ -130,7 +130,7 @@ class Settings(BaseSettings):
         alias="HL_MIN_ORDER_USD",
     )
     hl_min_rvol: Decimal = Field(
-        default=Decimal("1.6"),
+        default=Decimal("2.2"),
         gt=Decimal("0"),
         alias="HL_MIN_RVOL",
     )
@@ -138,6 +138,11 @@ class Settings(BaseSettings):
         default=Decimal("0.018"),
         ge=Decimal("0"),
         alias="HL_MIN_OI_DELTA_1H",
+    )
+    hl_sl_atr_multiplier: Decimal = Field(
+        default=Decimal("2.4"),
+        gt=Decimal("0"),
+        alias="HL_SL_ATR_MULTIPLIER",
     )
     tp_sl_ratio: Decimal = Field(
         default=Decimal("2.0"),
@@ -150,12 +155,12 @@ class Settings(BaseSettings):
         alias="TP_SL_RATIO_MEAN_REV",
     )
     trailing_be_multiplier: Decimal = Field(
-        default=Decimal("1.25"),
+        default=Decimal("1.80"),
         gt=Decimal("0"),
         alias="TRAILING_BE_MULTIPLIER",
     )
     trailing_be_multiplier_mean_rev: Decimal = Field(
-        default=Decimal("1.0"),
+        default=Decimal("1.25"),
         gt=Decimal("0"),
         alias="TRAILING_BE_MULTIPLIER_MEAN_REV",
     )

@@ -111,22 +111,23 @@ def test_hyperliquid_atr_sizing_and_2x_leverage_cap() -> None:
     order = engine.size_hyperliquid_order(anom, verif, account_equity_usd=equity)
 
     assert order is not None
-    assert order.stop_loss_price == Decimal("96.4")
-    # v1.1.1: 1:2 R:R TP = entry + 2.0 * (1.8 * ATR_14) = 100.0 + 7.2 = 107.2
-    assert order.take_profit_price == Decimal("107.2")
+    # v2.0 calibrated: SL = entry - 2.4 * ATR_14 = 100.0 - 4.8 = 95.2
+    assert order.stop_loss_price == Decimal("95.2")
+    # 1:2 R:R TP = entry + 2.0 * (2.4 * ATR_14) = 100.0 + 9.6 = 109.6
+    assert order.take_profit_price == Decimal("109.6")
     assert order.expected_value_ratio == pytest.approx(0.65 * 2.0 - 0.35 * 1.0)
-    assert order.position_size_units == Decimal("55.55")
-    assert order.position_size_usd == Decimal("5555.00")
+    assert order.position_size_units == Decimal("41.66")
+    assert order.position_size_usd == Decimal("4166.00")
     assert order.risk_amount_usd <= Decimal("200.00")
 
-    # Symmetric SHORT 1:2 TP = 100.0 - 7.2 = 92.8
+    # Symmetric SHORT 1:2 TP = 100.0 - 9.6 = 90.4
     anom_short = _make_hl_anomaly(
         price=Decimal("100.0"), atr_14=Decimal("2.0"), direction=SignalDirection.SHORT
     )
     order_short = engine.size_hyperliquid_order(anom_short, verif, account_equity_usd=equity)
     assert order_short is not None
-    assert order_short.stop_loss_price == Decimal("103.6")
-    assert order_short.take_profit_price == Decimal("92.8")
+    assert order_short.stop_loss_price == Decimal("104.8")
+    assert order_short.take_profit_price == Decimal("90.4")
 
     # EV guard calibrated to 2R: p_win = 0.30 -> EV = 0.30*2.0 - 0.70 = -0.10 <= 0 -> REJECT!
     verif_neg_ev = _make_verification(prob=0.30, score=84)
@@ -155,17 +156,17 @@ def test_hyperliquid_atr_sizing_and_2x_leverage_cap() -> None:
     assert order_2x_global.position_size_usd == Decimal("20000.00")
     assert order_2x_global.position_size_units == Decimal("200.00")
 
-    # Small account floor scale-up allowed when risk <= 3.0% ($3.00)
-    anom_floor_ok = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("15.0"))
+    # Small account floor scale-up allowed when risk <= 3.0% ($3.00): 0.10 units * (2.4 * 10.0) = $2.40
+    anom_floor_ok = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("10.0"))
     order_floor_ok = engine.size_hyperliquid_order(
         anom_floor_ok, verif, account_equity_usd=Decimal("100.00")
     )
     assert order_floor_ok is not None
     assert order_floor_ok.position_size_usd == Decimal("10.00")
-    assert order_floor_ok.risk_amount_usd == Decimal("2.70")
+    assert order_floor_ok.risk_amount_usd == Decimal("2.40")
 
-    # Reject when floor scale-up would risk > 3.0%
-    anom_floor_reject = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("25.0"))
+    # Reject when floor scale-up would risk > 3.0% (0.10 * 2.4 * 15.0 = $3.60 > $3.00)
+    anom_floor_reject = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("15.0"))
     assert (
         engine.size_hyperliquid_order(
             anom_floor_reject, verif, account_equity_usd=Decimal("100.00")
@@ -175,11 +176,11 @@ def test_hyperliquid_atr_sizing_and_2x_leverage_cap() -> None:
 
 
 def test_trailing_stop_to_breakeven() -> None:
-    # Delta_SL = 1.8 * 2.0 = 3.6; v1.1.1 BE trigger = +1.25 * 3.6 = +4.50 ($104.50 LONG / $95.50 SHORT)
+    # v2.0 calibrated: Delta_SL = 2.4 * 2.0 = 4.8; BE trigger = +1.80 * 4.8 = +8.64 ($108.64 LONG / $91.36 SHORT)
     no_trigger = Gate3RiskEngine.compute_trailing_stop_breakeven(
         entry_price=Decimal("100.0"),
-        current_price=Decimal("104.49"),
-        current_stop_loss=Decimal("96.4"),
+        current_price=Decimal("108.63"),
+        current_stop_loss=Decimal("95.2"),
         atr_14=Decimal("2.0"),
         direction=SignalDirection.LONG,
         sz_decimals=2,
@@ -188,8 +189,8 @@ def test_trailing_stop_to_breakeven() -> None:
 
     triggered = Gate3RiskEngine.compute_trailing_stop_breakeven(
         entry_price=Decimal("100.0"),
-        current_price=Decimal("104.50"),
-        current_stop_loss=Decimal("96.4"),
+        current_price=Decimal("108.64"),
+        current_stop_loss=Decimal("95.2"),
         atr_14=Decimal("2.0"),
         direction=SignalDirection.LONG,
         sz_decimals=2,
@@ -198,12 +199,12 @@ def test_trailing_stop_to_breakeven() -> None:
     # v1.1.2: 7 bps roundtrip fees + 4 bps slippage buffer = 11 bps -> 100.11
     assert triggered == Decimal("100.11")
 
-    # Symmetric SHORT +1.25 * Delta_SL breakeven check
+    # Symmetric SHORT +1.80 * Delta_SL breakeven check
     assert (
         Gate3RiskEngine.compute_trailing_stop_breakeven(
             entry_price=Decimal("100.0"),
-            current_price=Decimal("95.51"),
-            current_stop_loss=Decimal("103.6"),
+            current_price=Decimal("91.37"),
+            current_stop_loss=Decimal("104.8"),
             atr_14=Decimal("2.0"),
             direction=SignalDirection.SHORT,
             sz_decimals=2,
@@ -212,8 +213,8 @@ def test_trailing_stop_to_breakeven() -> None:
     )
     triggered_short = Gate3RiskEngine.compute_trailing_stop_breakeven(
         entry_price=Decimal("100.0"),
-        current_price=Decimal("95.50"),
-        current_stop_loss=Decimal("103.6"),
+        current_price=Decimal("91.36"),
+        current_stop_loss=Decimal("104.8"),
         atr_14=Decimal("2.0"),
         direction=SignalDirection.SHORT,
         sz_decimals=2,
@@ -643,9 +644,9 @@ async def test_v112_breakeven_scratch_immunity_and_paper_be_nonnegative_pnl(
             assert order is not None
             opened = await pmgr.execute_approved_order(order, verification=verif, now_utc=now)
 
-            # Move price to +1.25R ($104.50) to activate trailing BE stop at 100.11
+            # Move price to +1.80R ($108.70 >= $108.64) to activate trailing BE stop at 100.11
             await pmgr.reconcile_open_positions(
-                live_prices={"SOL": Decimal("104.50")},
+                live_prices={"SOL": Decimal("108.70")},
                 now_utc=now + timedelta(minutes=5),
             )
             after_be = await trade_repo.get_trade(opened.order_id)

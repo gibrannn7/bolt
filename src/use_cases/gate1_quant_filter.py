@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 _FIFTEEN_MIN_MS: int = 900_000
 _MIN_FORMING_ELAPSED_MS: int = 180_000
 _ONE_DAY_MS: int = 86_400_000
+_HTF_LOOKBACK_MS: int = 60 * 3_600_000  # 60h = 240 closed 15m bars for EMA-200 warmup
 
 _PM_SPORTS_NOISE_RE = re.compile(
     r"(?i)(?:"
@@ -431,6 +432,81 @@ def calculate_atr_14(
     return Decimal(f"{atr_val:.8f}")
 
 
+def calculate_ema_series(
+    values: Sequence[float | Decimal] | np.ndarray,
+    period: int,
+) -> np.ndarray:
+    """
+    Pure NumPy Exponential Moving Average (EMA) series (`alpha = 2 / (period + 1)`):
+    - When `len(values) >= period`, seeds `ema[period - 1]` with `SMA(period)` for
+      standard textbook EMA convergence.
+    - When `len(values) < period` (short fixtures / newly listed coins), seeds at
+      `values[0]` and smooths progressively with `alpha = 2 / (period + 1)`.
+    Returns an empty float64 array on empty/non-finite inputs or invalid period.
+    """
+    if period <= 0:
+        return np.array([], dtype=np.float64)
+    arr = _to_finite_float_array(values)
+    n = arr.size
+    if n == 0:
+        return np.array([], dtype=np.float64)
+
+    alpha = 2.0 / float(period + 1)
+    ema = np.empty(n, dtype=np.float64)
+    if n >= period:
+        seed = float(np.mean(arr[:period]))
+        ema[:period] = seed
+        prev = seed
+        for i in range(period, n):
+            prev = alpha * float(arr[i]) + (1.0 - alpha) * prev
+            ema[i] = prev
+    else:
+        prev = float(arr[0])
+        ema[0] = prev
+        for i in range(1, n):
+            prev = alpha * float(arr[i]) + (1.0 - alpha) * prev
+            ema[i] = prev
+    return ema
+
+
+def calculate_rsi_14(
+    candles: Sequence[CandleDTO],
+    period: int = 14,
+) -> Optional[float]:
+    """
+    Pure NumPy Wilder's Relative Strength Index (RSI-14) on closed candle closes.
+    Requires at least `period + 1` candles (`period` price changes). Returns a finite
+    float in `[0.0, 100.0]`, or `None` when insufficient/non-finite data is provided.
+    """
+    if period <= 0 or len(candles) < period + 1:
+        return None
+    closes = _to_finite_float_array([c.close for c in candles])
+    if closes.size < period + 1:
+        return None
+
+    deltas = np.diff(closes)
+    gains = np.where(deltas > 0.0, deltas, 0.0)
+    losses = np.where(deltas < 0.0, -deltas, 0.0)
+
+    avg_gain = float(np.mean(gains[:period]))
+    avg_loss = float(np.mean(losses[:period]))
+    for i in range(period, deltas.size):
+        avg_gain = (avg_gain * float(period - 1) + float(gains[i])) / float(period)
+        avg_loss = (avg_loss * float(period - 1) + float(losses[i])) / float(period)
+
+    if not (math.isfinite(avg_gain) and math.isfinite(avg_loss)):
+        return None
+    if avg_gain == 0.0 and avg_loss == 0.0:
+        return 50.0
+    if avg_loss == 0.0:
+        return 100.0
+    if avg_gain == 0.0:
+        return 0.0
+    rs = avg_gain / avg_loss
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    return max(0.0, min(100.0, rsi)) if math.isfinite(rsi) else None
+
+
 def calculate_1h_return_pct(candles_15m: Sequence[CandleDTO]) -> float:
     """
     Computes 1-hour return fraction from 15-minute candles:
@@ -474,12 +550,14 @@ def evaluate_btc_macro_regime(
 class Gate1QuantFilter:
     """
     Gate 1 Deterministic Multi-Regime Quant & Microstructure Filter (BOLT v2.0):
-    - Hyperliquid Engine A (`MOMENTUM_BREAKOUT`): Composite Quant Score (0-100, pass >= 65)
-      over RVOL >= 1.6x, OI_1h >= +1.8%, directional CLV >= 0.58, basis <= 0.45%, |VWAP_z| <= 2.4,
-      BTC macro regime, and opposing squeeze funding bonus.
+    - Hyperliquid Engine A (`MOMENTUM_BREAKOUT`): HTF EMA-50/EMA-200 trend-aligned
+      Composite Quant Score (0-100, pass >= 76) over RVOL >= 2.2x, OI_1h >= +1.8%,
+      directional CLV >= 0.65, basis <= 0.45%, |VWAP_z| <= 2.4, BTC macro regime,
+      and opposing squeeze funding bonus.
     - Hyperliquid Engine B (`MEAN_REVERSION_SQUEEZE`): Exhaustion blow-off reversal on
-      Vol >= $3M, RVOL >= 2.0x, |VWAP_z| >= 2.2, opposing reversal wick CLV >= 0.68, and
-      crowded funding or stalling/declining OI (<= +1.0%).
+      Vol >= $3M, RVOL >= 1.4x, |VWAP_z| >= 2.0, Wilder RSI-14 <= 24.0 (LONG) or
+      >= 76.0 (SHORT), reversal candle directional CLV >= 0.58, and crowded funding
+      or stalling/declining OI (<= +2.0%).
     - Polymarket Mode 1 (`POLY_STRUCTURAL_ARB`): Zero-AI CLOB ask arbitrage
       (`best_ask_yes + best_ask_no < 0.985`, top-of-book depth >= $50).
     - Polymarket Mode 2 (`POLY_EVENT_SNIPER`): Non-sports/non-vanity liquid short-horizon
@@ -487,18 +565,22 @@ class Gate1QuantFilter:
     """
 
     MIN_HL_24H_VOLUME_USD: Decimal = Decimal("2000000")
-    MIN_RVOL_RATIO: float = 1.6
+    MIN_RVOL_RATIO: float = 2.2
     MIN_OI_DELTA_1H_PCT: float = 0.018
     MIN_OI_DELTA_15M_EXHAUSTION_PCT: float = -0.03
     MIN_CLOSED_CANDLES: int = 21
     EARLY_UTC_SESSION_MIN_BARS: int = 8
 
-    MIN_CLV_RATIO: float = 0.58
+    MIN_CLV_RATIO: float = 0.65
     MAX_ABS_SPOT_PERP_BASIS_PCT: float = 0.45
     MAX_VWAP_ZSCORE: float = 2.4
     MAX_VWAP_HARD_CEILING_PCT: float = 0.10
     MIN_VWAP_STD_REL_EPS: float = 1e-4
-    MIN_MOMENTUM_COMPOSITE_SCORE: Decimal = Decimal("65")
+    MIN_MOMENTUM_COMPOSITE_SCORE: Decimal = Decimal("76")
+
+    HTF_EMA_FAST_PERIOD: int = 50
+    HTF_EMA_SLOW_PERIOD: int = 200
+    HTF_EMA_SLOPE_LOOKBACK_BARS: int = 4
 
     MAX_LONG_VWAP_DIST_PCT: float = 0.10
     MAX_LONG_FUNDING_HOURLY: float = 0.00005
@@ -506,13 +588,15 @@ class Gate1QuantFilter:
     MIN_SHORT_VWAP_DIST_PCT: float = -0.10
     MIN_SHORT_FUNDING_HOURLY: float = -0.00005
 
-    # Engine B: Mean Reversion / Exhaustion Squeeze constants
+    # Engine B: Mean Reversion / Exhaustion Squeeze constants (RSI-14 confirmed)
     MIN_MEAN_REV_24H_VOLUME_USD: Decimal = Decimal("3000000")
-    MIN_MEAN_REV_RVOL_RATIO: float = 2.0
-    MIN_MEAN_REV_ABS_VWAP_ZSCORE: float = 2.2
-    MIN_MEAN_REV_CLV_RATIO: float = 0.68
+    MIN_MEAN_REV_RVOL_RATIO: float = 1.4
+    MIN_MEAN_REV_ABS_VWAP_ZSCORE: float = 2.0
+    MIN_MEAN_REV_CLV_RATIO: float = 0.58
     MIN_MEAN_REV_CROWDED_FUNDING_HOURLY: float = 0.00003
-    MAX_MEAN_REV_OI_DELTA_1H_PCT: float = 0.01
+    MAX_MEAN_REV_OI_DELTA_1H_PCT: float = 0.02
+    MEAN_REV_LONG_MAX_RSI: float = 24.0
+    MEAN_REV_SHORT_MIN_RSI: float = 76.0
 
     MIN_PM_HOURS: float = 6.0
     MAX_PM_HOURS: float = 72.0
@@ -591,15 +675,24 @@ class Gate1QuantFilter:
         funding_hourly: float,
         oi_delta_1h_pct: Optional[float],
         reversal_direction: SignalDirection,
+        rsi_14: Optional[float] = None,
     ) -> Decimal:
         """
         Engine B (`MEAN_REVERSION_SQUEEZE`) deterministic 0-100 composite quant score
-        weighting VWAP blow-off stretch, exhaustion volume, opposing wick rejection,
-        and crowded funding / stalling OI confirmation.
+        weighting VWAP blow-off stretch, RSI-14 exhaustion extremity, exhaustion volume,
+        opposing reversal close strength, and crowded funding / stalling OI confirmation.
         """
-        z_pts = min(35.0, max(0.0, 22.0 + ((abs_vwap_zscore - 2.2) / 1.3) * 13.0))
-        rvol_pts = min(25.0, max(0.0, 16.0 + ((rvol_ratio - 2.0) / 2.0) * 9.0))
-        clv_pts = min(25.0, max(0.0, 16.0 + ((directional_clv - 0.68) / 0.27) * 9.0))
+        z_pts = min(30.0, max(0.0, 18.0 + ((abs_vwap_zscore - cls.MIN_MEAN_REV_ABS_VWAP_ZSCORE) / 1.4) * 12.0))
+        rvol_pts = min(20.0, max(0.0, 12.0 + ((rvol_ratio - 1.4) / 2.0) * 8.0))
+        clv_pts = min(20.0, max(0.0, 12.0 + ((directional_clv - 0.58) / 0.35) * 8.0))
+
+        rsi_pts = 0.0
+        if rsi_14 is not None and math.isfinite(rsi_14):
+            if reversal_direction == SignalDirection.LONG:
+                rsi_depth = max(0.0, cls.MEAN_REV_LONG_MAX_RSI - rsi_14)
+            else:
+                rsi_depth = max(0.0, rsi_14 - cls.MEAN_REV_SHORT_MIN_RSI)
+            rsi_pts = min(15.0, 8.0 + (rsi_depth / 12.0) * 7.0)
 
         crowded_val = (
             funding_hourly
@@ -610,9 +703,9 @@ class Gate1QuantFilter:
         if crowded_val >= cls.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY:
             exhaust_pts += min(10.0, 6.0 + ((crowded_val - 0.00003) / 0.00005) * 4.0)
         if oi_delta_1h_pct is not None and math.isfinite(oi_delta_1h_pct) and oi_delta_1h_pct <= cls.MAX_MEAN_REV_OI_DELTA_1H_PCT:
-            exhaust_pts += min(10.0, 6.0 + max(0.0, (0.01 - oi_delta_1h_pct) / 0.03) * 4.0)
+            exhaust_pts += min(10.0, 6.0 + max(0.0, (cls.MAX_MEAN_REV_OI_DELTA_1H_PCT - oi_delta_1h_pct) / 0.03) * 4.0)
 
-        total = min(100.0, max(0.0, z_pts + rvol_pts + clv_pts + exhaust_pts))
+        total = min(100.0, max(0.0, z_pts + rvol_pts + clv_pts + rsi_pts + exhaust_pts))
         return Decimal(f"{total:.2f}")
 
     def __init__(
@@ -623,6 +716,16 @@ class Gate1QuantFilter:
         max_concurrent_candles: int = 3,
         hl_min_rvol: Optional[float | Decimal] = None,
         hl_min_oi_delta_1h: Optional[float | Decimal] = None,
+        hl_min_clv: Optional[float] = None,
+        hl_min_momentum_score: Optional[Decimal | float] = None,
+        hl_require_htf_trend: bool = True,
+        hl_enable_engine_a: bool = True,
+        hl_enable_engine_b: bool = True,
+        hl_mean_rev_min_rvol: Optional[float] = None,
+        hl_mean_rev_min_vwap_z: Optional[float] = None,
+        hl_mean_rev_min_clv: Optional[float] = None,
+        hl_mean_rev_long_max_rsi: Optional[float] = None,
+        hl_mean_rev_short_min_rsi: Optional[float] = None,
     ) -> None:
         self._hl_client = hyperliquid_client
         self._pm_client = polymarket_client
@@ -635,6 +738,42 @@ class Gate1QuantFilter:
             float(hl_min_oi_delta_1h)
             if hl_min_oi_delta_1h is not None
             else self.MIN_OI_DELTA_1H_PCT
+        )
+        self._min_clv_ratio = (
+            float(hl_min_clv) if hl_min_clv is not None else self.MIN_CLV_RATIO
+        )
+        self._min_momentum_score = (
+            Decimal(str(hl_min_momentum_score))
+            if hl_min_momentum_score is not None
+            else self.MIN_MOMENTUM_COMPOSITE_SCORE
+        )
+        self._require_htf_trend = bool(hl_require_htf_trend)
+        self._enable_engine_a = bool(hl_enable_engine_a)
+        self._enable_engine_b = bool(hl_enable_engine_b)
+        self._mean_rev_min_rvol = (
+            float(hl_mean_rev_min_rvol)
+            if hl_mean_rev_min_rvol is not None
+            else self.MIN_MEAN_REV_RVOL_RATIO
+        )
+        self._mean_rev_min_vwap_z = (
+            float(hl_mean_rev_min_vwap_z)
+            if hl_mean_rev_min_vwap_z is not None
+            else self.MIN_MEAN_REV_ABS_VWAP_ZSCORE
+        )
+        self._mean_rev_min_clv = (
+            float(hl_mean_rev_min_clv)
+            if hl_mean_rev_min_clv is not None
+            else self.MIN_MEAN_REV_CLV_RATIO
+        )
+        self._mean_rev_long_max_rsi = (
+            float(hl_mean_rev_long_max_rsi)
+            if hl_mean_rev_long_max_rsi is not None
+            else self.MEAN_REV_LONG_MAX_RSI
+        )
+        self._mean_rev_short_min_rsi = (
+            float(hl_mean_rev_short_min_rsi)
+            if hl_mean_rev_short_min_rsi is not None
+            else self.MEAN_REV_SHORT_MIN_RSI
         )
         self.last_hl_scanned_count: int = 0
         self.last_pm_scanned_count: int = 0
@@ -700,6 +839,10 @@ class Gate1QuantFilter:
             if trigger_candle is not None
             else None
         )
+        closed_closes = [c.close for c in closed_candles] if closed_candles else [c.close for c in candles_15m]
+        ema50_arr = calculate_ema_series(closed_closes, self.HTF_EMA_FAST_PERIOD)
+        ema200_arr = calculate_ema_series(closed_closes, self.HTF_EMA_SLOW_PERIOD)
+        rsi_14 = calculate_rsi_14(closed_candles if len(closed_candles) >= 15 else candles_15m, period=14)
 
         return {
             "coin": asset.coin,
@@ -714,6 +857,9 @@ class Gate1QuantFilter:
             "clv_ratio": round(clv_ratio, 4) if clv_ratio is not None else None,
             "raw_clv_ratio": round(raw_clv, 4) if raw_clv is not None else None,
             "atr_14": atr_14,
+            "ema_50": round(float(ema50_arr[-1]), 6) if ema50_arr.size > 0 else None,
+            "ema_200": round(float(ema200_arr[-1]), 6) if ema200_arr.size > 0 else None,
+            "rsi_14": round(rsi_14, 2) if rsi_14 is not None else None,
             "asset_1h_return_pct": round(asset_1h_ret, 6),
             "btc_1h_return_pct": round(btc_1h_return_pct, 6),
             "oi_delta_1h_pct": (
@@ -748,13 +894,15 @@ class Gate1QuantFilter:
     ) -> Optional[MarketAnomalyDTO]:
         """
         Evaluates a single Hyperliquid asset across BOLT v2.0 Multi-Regime Gate 1 engines:
-        - Engine A (`MOMENTUM_BREAKOUT`): Vol >= $2M, RVOL >= 1.6x, OI_1h >= +1.8%,
-          15m liquidation guard > -3%, directional CLV >= 0.58 (color-aligned),
-          |spot-perp basis| <= 0.45%, |VWAP_z| <= 2.4, BTC macro alignment, and
-          composite quant score >= 65 (including squeeze funding bonus).
-        - Engine B (`MEAN_REVERSION_SQUEEZE`): Sideways/exhaustion blow-off reversal
-          with Vol >= $3M, RVOL >= 2.0x, |VWAP_z| >= 2.2, opposing reversal wick CLV >= 0.68,
-          and crowded funding in the exhausted direction OR stalling/declining OI (<= +1.0%).
+        - Engine A (`MOMENTUM_BREAKOUT`): HTF EMA-50/EMA-200 trend-aligned (`close > ema50 > ema200`
+          and rising 4-bar `ema50` slope for LONG; mirror for SHORT), Vol >= $2M, RVOL >= 2.2x,
+          OI_1h >= +1.8%, 15m liquidation guard > -3%, directional CLV >= 0.65 (color-aligned),
+          |spot-perp basis| <= 0.45%, |VWAP_z| <= 2.4, BTC macro alignment, and composite quant
+          score >= 76 (including squeeze funding bonus).
+        - Engine B (`MEAN_REVERSION_SQUEEZE`): Exhaustion blow-off reversal with Vol >= $3M,
+          RVOL >= 1.4x, |VWAP_z| >= 2.0, closed-candle Wilder RSI-14 <= 24.0 (LONG) or >= 76.0 (SHORT),
+          reversal directional CLV >= 0.58, and crowded funding in the exhausted direction OR
+          stalling/declining OI (<= +2.0%).
         """
         if not asset.day_ntl_vlm.is_finite() or asset.day_ntl_vlm < self.MIN_HL_24H_VOLUME_USD:
             return None
@@ -775,7 +923,7 @@ class Gate1QuantFilter:
         )
         if closed_count < self.MIN_CLOSED_CANDLES or trigger_candle is None:
             return None
-        if not math.isfinite(rvol) or rvol < min(self._min_rvol_ratio, self.MIN_MEAN_REV_RVOL_RATIO):
+        if not math.isfinite(rvol) or rvol < min(self._min_rvol_ratio, self._mean_rev_min_rvol):
             return None
 
         closed_candles = (
@@ -805,6 +953,40 @@ class Gate1QuantFilter:
         spot_perp_basis_pct = calculate_spot_perp_basis_pct(asset.mark_px, asset.oracle_px)
         raw_clv_val = calculate_raw_clv(trigger_candle)
 
+        closed_closes = [c.close for c in closed_candles]
+        ema50_arr = calculate_ema_series(closed_closes, self.HTF_EMA_FAST_PERIOD)
+        ema200_arr = calculate_ema_series(closed_closes, self.HTF_EMA_SLOW_PERIOD)
+        slope_offset = self.HTF_EMA_SLOPE_LOOKBACK_BARS + 1
+        htf_ready = (
+            ema50_arr.size >= slope_offset
+            and ema200_arr.size >= 1
+            and math.isfinite(float(ema50_arr[-1]))
+            and math.isfinite(float(ema50_arr[-slope_offset]))
+            and math.isfinite(float(ema200_arr[-1]))
+        )
+        trigger_close_f = float(trigger_candle.close)
+        current_px_f = float(current_px)
+        if htf_ready:
+            ema50_now = float(ema50_arr[-1])
+            ema50_prev = float(ema50_arr[-slope_offset])
+            ema200_now = float(ema200_arr[-1])
+            htf_long_ok = (
+                trigger_close_f > ema50_now > ema200_now
+                and current_px_f > ema50_now
+                and ema50_now > ema50_prev
+            )
+            htf_short_ok = (
+                trigger_close_f < ema50_now < ema200_now
+                and current_px_f < ema50_now
+                and ema50_now < ema50_prev
+            )
+        else:
+            htf_long_ok = False
+            htf_short_ok = False
+        if not self._require_htf_trend:
+            htf_long_ok = True
+            htf_short_ok = True
+
         vwap_f = float(daily_vwap)
         vwap_std_f = float(vwap_std)
         vwap_std_near_zero = (
@@ -827,7 +1009,7 @@ class Gate1QuantFilter:
         composite_score: Decimal = Decimal("0")
 
         # ------------------------------------------------------------------
-        # ENGINE A: MOMENTUM_BREAKOUT (Composite Quant Score >= 65)
+        # ENGINE A: MOMENTUM_BREAKOUT (HTF EMA-50/200 Aligned, Score >= 72)
         # ------------------------------------------------------------------
         oi_1h_finite = oi_delta_1h_pct is not None and math.isfinite(oi_delta_1h_pct)
         engine_a_oi_ok = (
@@ -842,8 +1024,13 @@ class Gate1QuantFilter:
             )
         )
 
-        if rvol >= self._min_rvol_ratio and engine_a_oi_ok and engine_a_liq_ok:
-            # Check LONG Momentum Breakout
+        if (
+            self._enable_engine_a
+            and rvol >= self._min_rvol_ratio
+            and engine_a_oi_ok
+            and engine_a_liq_ok
+        ):
+            # Check LONG Momentum Breakout (requires HTF close > EMA50 > EMA200 & rising EMA50)
             long_diff_dec = current_px - daily_vwap
             long_vwap_ok = (
                 long_diff_dec > Decimal("0")
@@ -855,7 +1042,8 @@ class Gate1QuantFilter:
                 or spot_perp_basis_pct <= self.MAX_ABS_SPOT_PERP_BASIS_PCT
             )
             if (
-                long_vwap_ok
+                htf_long_ok
+                and long_vwap_ok
                 and long_basis_ok
                 and asset_1h_ret > 0.0
                 and asset.funding_hourly <= self.MAX_LONG_FUNDING_HOURLY
@@ -863,7 +1051,7 @@ class Gate1QuantFilter:
                 clv_ok, clv_val = passes_directional_clv_filter(
                     trigger_candle,
                     SignalDirection.LONG,
-                    min_clv=self.MIN_CLV_RATIO,
+                    min_clv=self._min_clv_ratio,
                 )
                 if (
                     clv_ok
@@ -882,13 +1070,13 @@ class Gate1QuantFilter:
                         funding_hourly=asset.funding_hourly,
                         direction=SignalDirection.LONG,
                     )
-                    if score_a >= self.MIN_MOMENTUM_COMPOSITE_SCORE:
+                    if score_a >= self._min_momentum_score:
                         direction = SignalDirection.LONG
                         clv_ratio = clv_val
                         strategy_type = StrategyType.MOMENTUM_BREAKOUT
                         composite_score = score_a
 
-            # Check SHORT Momentum Breakout if not LONG
+            # Check SHORT Momentum Breakout if not LONG (requires HTF close < EMA50 < EMA200 & falling EMA50)
             if direction is None:
                 short_diff_dec = daily_vwap - current_px
                 short_vwap_ok = (
@@ -901,7 +1089,8 @@ class Gate1QuantFilter:
                     or spot_perp_basis_pct >= -self.MAX_ABS_SPOT_PERP_BASIS_PCT
                 )
                 if (
-                    short_vwap_ok
+                    htf_short_ok
+                    and short_vwap_ok
                     and short_basis_ok
                     and asset_1h_ret < 0.0
                     and asset.funding_hourly >= self.MIN_SHORT_FUNDING_HOURLY
@@ -909,7 +1098,7 @@ class Gate1QuantFilter:
                     clv_ok, clv_val = passes_directional_clv_filter(
                         trigger_candle,
                         SignalDirection.SHORT,
-                        min_clv=self.MIN_CLV_RATIO,
+                        min_clv=self._min_clv_ratio,
                     )
                     if clv_ok and clv_val is not None:
                         score_a = self.compute_momentum_composite_score(
@@ -920,24 +1109,35 @@ class Gate1QuantFilter:
                             funding_hourly=asset.funding_hourly,
                             direction=SignalDirection.SHORT,
                         )
-                        if score_a >= self.MIN_MOMENTUM_COMPOSITE_SCORE:
+                        if score_a >= self._min_momentum_score:
                             direction = SignalDirection.SHORT
                             clv_ratio = clv_val
                             strategy_type = StrategyType.MOMENTUM_BREAKOUT
                             composite_score = score_a
 
         # ------------------------------------------------------------------
-        # ENGINE B: MEAN_REVERSION_SQUEEZE (Exhaustion / Sideways Reversal)
+        # ENGINE B: MEAN_REVERSION_SQUEEZE (Closed-Candle RSI-14 Exhaustion)
         # ------------------------------------------------------------------
         if (
-            direction is None
+            self._enable_engine_b
+            and direction is None
             and asset.day_ntl_vlm >= self.MIN_MEAN_REV_24H_VOLUME_USD
-            and rvol >= self.MIN_MEAN_REV_RVOL_RATIO
+            and rvol >= self._mean_rev_min_rvol
             and vwap_zscore is not None
-            and abs(vwap_zscore) >= self.MIN_MEAN_REV_ABS_VWAP_ZSCORE
+            and abs(vwap_zscore) >= self._mean_rev_min_vwap_z
         ):
+            rsi_14 = calculate_rsi_14(closed_candles, period=14)
             reversal_dir = (
-                SignalDirection.SHORT if vwap_zscore >= self.MIN_MEAN_REV_ABS_VWAP_ZSCORE else SignalDirection.LONG
+                SignalDirection.SHORT
+                if vwap_zscore >= self._mean_rev_min_vwap_z
+                else SignalDirection.LONG
+            )
+            rsi_exhaustion_ok = (
+                rsi_14 is not None
+                and (
+                    (reversal_dir == SignalDirection.LONG and rsi_14 <= self._mean_rev_long_max_rsi)
+                    or (reversal_dir == SignalDirection.SHORT and rsi_14 >= self._mean_rev_short_min_rsi)
+                )
             )
             rev_clv = calculate_directional_clv(trigger_candle, reversal_dir)
             crowded_funding = (
@@ -955,8 +1155,9 @@ class Gate1QuantFilter:
                 proposed_direction=reversal_dir,
             )
             if (
-                rev_clv is not None
-                and rev_clv >= self.MIN_MEAN_REV_CLV_RATIO
+                rsi_exhaustion_ok
+                and rev_clv is not None
+                and rev_clv >= self._mean_rev_min_clv
                 and (crowded_funding or stalling_or_declining_oi)
                 and btc_ok
             ):
@@ -970,6 +1171,7 @@ class Gate1QuantFilter:
                     funding_hourly=asset.funding_hourly,
                     oi_delta_1h_pct=oi_delta_1h_pct,
                     reversal_direction=reversal_dir,
+                    rsi_14=rsi_14,
                 )
 
         if direction is None:
@@ -1303,7 +1505,7 @@ class Gate1QuantFilter:
         assets = await self._hl_client.fetch_meta_and_asset_ctxs()
         self.last_hl_scanned_count = len(assets)
         now_ms = int(time.time() * 1000)
-        start_24h_ms = now_ms - _ONE_DAY_MS
+        start_htf_ms = now_ms - _HTF_LOOKBACK_MS
 
         if oi_metrics is None:
             if oi_deltas is None:
@@ -1388,7 +1590,7 @@ class Gate1QuantFilter:
                     oi_delta is not None
                     and math.isfinite(oi_delta)
                     and oi_delta <= self.MAX_MEAN_REV_OI_DELTA_1H_PCT
-                    and day_move >= 0.02
+                    and day_move >= 0.012
                 )
             )
             if not (engine_a_pre or engine_b_pre):
@@ -1406,7 +1608,7 @@ class Gate1QuantFilter:
                 candles = await self._hl_client.fetch_candles(
                     coin=asset.coin,
                     interval="15m",
-                    start_time_ms=start_24h_ms,
+                    start_time_ms=start_htf_ms,
                     end_time_ms=now_ms,
                 )
             return self.evaluate_hyperliquid_asset(

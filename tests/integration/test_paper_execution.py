@@ -110,12 +110,12 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
             approved_order = await orchestrator.process_anomaly_through_funnel(anomaly)
             assert approved_order is not None
             assert approved_order.symbol_or_market_id == "HYPE"
-            assert approved_order.stop_loss_price == Decimal("23.2")
-            assert approved_order.take_profit_price == Decimal("28.6")
-            # BOLT v2.0 TIER_3_HIGH (1.25x risk = $2.50 / $1.80 = 1.38 units -> $34.50 notional)
+            assert approved_order.stop_loss_price == Decimal("22.6")
+            assert approved_order.take_profit_price == Decimal("29.8")
+            # BOLT v2.0 TIER_3_HIGH (1.25x risk = $2.50 / (2.4 * 1.0) = 1.04 units -> $26.00 notional)
             assert approved_order.conviction_tier == "TIER_3_HIGH"
             assert approved_order.risk_multiplier == Decimal("1.25")
-            assert approved_order.position_size_usd == Decimal("34.50")
+            assert approved_order.position_size_usd == Decimal("26.00")
 
             open_trades = await orchestrator.trade_repo.list_open_trades()
             assert len(open_trades) == 1
@@ -128,19 +128,19 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
                 now_utc=now_utc + timedelta(minutes=5),
             )
 
-            # Price advances by +1.5 * Delta_SL (+2.70) to $27.80 -> moves SL to breakeven using persisted initial_atr_14
+            # Price advances by >= +1.80 * Delta_SL (+4.32 -> $29.32) to $29.40 -> moves SL to breakeven
             updated = await orchestrator.portfolio.reconcile_open_positions(
-                live_prices={"HYPE": Decimal("27.80")},
+                live_prices={"HYPE": Decimal("29.40")},
                 now_utc=now_utc + timedelta(minutes=15),
             )
             assert len(updated) == 1
             assert updated[0].status == OrderStatus.OPEN
             assert updated[0].stop_loss_price > Decimal("25.00")
             assert updated[0].trailing_be_activated is True
-            assert updated[0].max_favorable_excursion_pct == pytest.approx(11.2)
+            assert updated[0].max_favorable_excursion_pct == pytest.approx(17.6)
             assert updated[0].max_adverse_excursion_pct == pytest.approx(2.0)
 
-            # Price reaches Take-Profit ($30.50 >= $30.40)
+            # Price reaches Take-Profit ($30.50 >= $29.80)
             closed = await orchestrator.portfolio.reconcile_open_positions(
                 live_prices={"HYPE": Decimal("30.50")},
                 now_utc=now_utc + timedelta(minutes=30),
@@ -847,9 +847,9 @@ async def test_v112_reconcile_funnel_lock_and_pending_margin_reservation(
                         "dayNtlVlm": "50000000",
                         "funding": "0.00001",
                         "openInterest": "100000",
-                        "markPx": "108.0",
-                        "midPx": "108.0",
-                        "oraclePx": "108.0",
+                        "markPx": "110.0",
+                        "midPx": "110.0",
+                        "oraclePx": "110.0",
                         "prevDayPx": "100.0",
                     }
                 ],

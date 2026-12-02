@@ -43,6 +43,7 @@ from src.infrastructure.venues.hyperliquid_client import HyperliquidClient
 from src.use_cases.gate1_quant_filter import (
     Gate1QuantFilter,
     calculate_1h_return_pct,
+    calculate_raw_clv,
     calculate_rvol,
 )
 from src.use_cases.gate3_risk_engine import Gate3RiskEngine
@@ -53,7 +54,8 @@ ONE_DAY_MS = 86_400_000
 CHUNK_DAYS = 15
 TAKER_FEE_RATE = Decimal("0.00035")  # 3.5 bps per side
 SLIPPAGE_RATE = Decimal("0.0004")    # 4.0 bps half-spread / market slippage
-WARMUP_BARS = 96                     # 24h of 15m candles before signal emission
+WARMUP_BARS = 220                    # 55h of 15m candles for converged EMA-200 warmup
+DAY_BARS_15M = 96                    # Rolling 24h window for 24h notional volume
 
 
 @dataclass
@@ -72,6 +74,7 @@ class OpenSimPosition:
     entry_fee_usd: Decimal
     initial_atr_14: Decimal
     sz_decimals: int
+    sl_atr_mult: Decimal
     trailing_be_mult: Decimal
     trailing_be_activated: bool = False
     quant_score: Decimal = Decimal("0")
@@ -199,22 +202,35 @@ def estimate_historical_oi_delta_proxy(
     """
     Deterministic zero-lookahead 1h OI-expansion proxy for historical replay when
     exchange historical 15m OI snapshots are unavailable:
-    - Expanding volume & directional 1h follow-through -> positive OI delta proxy (+1.8% to +6.5%)
-    - Shrinking/stalling volume on last 2 bars vs prior 4 bars -> flat/declining OI proxy (<= +0.5%)
+    - Reversal/absorption bar opposing the prior 1h impulse (liquidation flush or
+      blow-off wick rejection) -> unwinding/flat OI proxy (-1.2% to +0.5%).
+    - Shrinking/stalling volume on last 2 bars vs prior 4 bars -> declining OI proxy (-0.5%).
+    - Continuation bar aligned with 1h direction & elevated RVOL -> fresh OI entry (+1.8% to +6.5%).
     """
     if len(window_candles) < 22:
         return 0.0
     rvol = calculate_rvol([c.volume for c in window_candles], window=20)
-    ret_1h = abs(calculate_1h_return_pct(window_candles))
+    signed_ret_1h = calculate_1h_return_pct(window_candles)
+    ret_1h = abs(signed_ret_1h)
+    cur = window_candles[-1]
+    raw_clv = calculate_raw_clv(cur)
     recent_2_vol = sum(float(c.volume) for c in window_candles[-2:]) / 2.0
     prior_4_vol = sum(float(c.volume) for c in window_candles[-6:-2]) / 4.0
 
-    # Check if latest bar is an exhaustion blow-off or stalling volume relative to prior burst
+    # Opposing absorption/rejection bar against the 1h move approximates liquidation unwind (stalling/falling OI)
+    if signed_ret_1h <= -0.004 and raw_clv is not None and raw_clv >= 0.58:
+        return -0.008
+    if signed_ret_1h >= 0.004 and raw_clv is not None and raw_clv <= 0.42:
+        return -0.008
+
+    # Stalling volume relative to prior 1h burst
     if prior_4_vol > 0.0 and recent_2_vol < prior_4_vol * 0.90:
         return -0.005
 
-    # Directional impulse backed by elevated volume approximates fresh OI entry
-    if rvol >= 1.6 and ret_1h >= 0.004:
+    # Continuation directional impulse backed by elevated volume approximates fresh OI expansion
+    bull_cont = signed_ret_1h >= 0.004 and cur.close > cur.open and (raw_clv is None or raw_clv >= 0.58)
+    bear_cont = signed_ret_1h <= -0.004 and cur.close < cur.open and (raw_clv is None or raw_clv <= 0.42)
+    if rvol >= 1.6 and (bull_cont or bear_cont):
         return round(min(0.065, 0.018 + max(0.0, (rvol - 1.6) * 0.015) + ret_1h * 0.6), 6)
     return 0.004
 
@@ -270,24 +286,47 @@ def replay_historical_backtest(
     days: int = 30,
     initial_equity_usd: Decimal = Decimal("100.00"),
     max_hold_hours: int = 18,
-    routine_cooldown_minutes: int = 90,
-    extreme_cooldown_minutes: int = 30,
+    routine_cooldown_minutes: int = 240,
+    extreme_cooldown_minutes: int = 240,
     max_concurrent_positions: int = 3,
     trade_coins: Optional[Sequence[str]] = None,
+    gate1_kwargs: Optional[Dict[str, Any]] = None,
+    sl_atr_multiplier: Optional[Decimal] = None,
+    tp_sl_ratio: Decimal = Decimal("2.0"),
+    tp_sl_ratio_mean_rev: Decimal = Decimal("1.6"),
+    trailing_be_multiplier: Optional[Decimal] = None,
+    trailing_be_multiplier_mean_rev: Optional[Decimal] = None,
+    warmup_bars: int = WARMUP_BARS,
 ) -> Tuple[List[ClosedSimTrade], Dict[str, Any]]:
     """
     Pure deterministic replay engine operating directly on BOLT v2.0 production
     `Gate1QuantFilter` and `Gate3RiskEngine` with zero lookahead bias.
     """
-    gate1 = Gate1QuantFilter()
+    eff_sl_mult = (
+        sl_atr_multiplier
+        if sl_atr_multiplier is not None
+        else Gate3RiskEngine.ATR_STOP_MULTIPLIER
+    )
+    eff_be_mult = (
+        trailing_be_multiplier
+        if trailing_be_multiplier is not None
+        else Gate3RiskEngine.TRAILING_BE_MULTIPLIER
+    )
+    eff_be_mult_mr = (
+        trailing_be_multiplier_mean_rev
+        if trailing_be_multiplier_mean_rev is not None
+        else Gate3RiskEngine.TRAILING_BE_MULTIPLIER_MEAN_REV
+    )
+    gate1 = Gate1QuantFilter(**(gate1_kwargs or {}))
     gate3 = Gate3RiskEngine(
         starting_daily_equity_usd=initial_equity_usd,
         hl_min_order_usd=Decimal("10.00"),
         max_concurrent_open_positions=max_concurrent_positions,
-        tp_sl_ratio=Decimal("2.0"),
-        tp_sl_ratio_mean_rev=Decimal("1.6"),
-        trailing_be_multiplier=Decimal("1.25"),
-        trailing_be_multiplier_mean_rev=Decimal("1.0"),
+        hl_sl_atr_multiplier=eff_sl_mult,
+        tp_sl_ratio=tp_sl_ratio,
+        tp_sl_ratio_mean_rev=tp_sl_ratio_mean_rev,
+        trailing_be_multiplier=eff_be_mult,
+        trailing_be_multiplier_mean_rev=eff_be_mult_mr,
     )
 
     # Index candles by timestamp_open_ms per coin for O(1) chronological replay
@@ -308,7 +347,7 @@ def replay_historical_backtest(
     all_ts = sorted(
         {c.timestamp_open_ms for series in candles_by_coin.values() for c in series}
     )
-    if len(all_ts) <= WARMUP_BARS:
+    if len(all_ts) <= warmup_bars:
         empty_metrics = compute_summary_metrics(
             [], initial_equity_usd, initial_equity_usd, 0.0, days
         )
@@ -451,7 +490,7 @@ def replay_historical_backtest(
 
         return rec
 
-    for ts_ms in all_ts[WARMUP_BARS:]:
+    for ts_ms in all_ts[warmup_bars:]:
         bar_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
         day_key = bar_dt.strftime("%Y-%m-%d")
         if day_key != daily_anchor_date:
@@ -517,6 +556,7 @@ def replay_historical_backtest(
                     sz_decimals=pos.sz_decimals,
                     trailing_be_multiplier=pos.trailing_be_mult,
                     slippage_buffer=Gate3RiskEngine.TRAILING_BE_SLIPPAGE_BUFFER,
+                    atr_stop_multiplier=pos.sl_atr_mult,
                 )
                 if new_sl is not None:
                     pos.stop_price = new_sl
@@ -539,12 +579,13 @@ def replay_historical_backtest(
             if coin in open_positions:
                 continue
             bar_idx = idx_by_coin[coin].get(ts_ms)
-            if bar_idx is None or bar_idx < WARMUP_BARS:
+            if bar_idx is None or bar_idx < warmup_bars:
                 continue
 
             series = candles_by_coin[coin]
-            window_24h = series[bar_idx - WARMUP_BARS + 1 : bar_idx + 1]
-            cur_bar = window_24h[-1]
+            window_htf = series[bar_idx - warmup_bars + 1 : bar_idx + 1]
+            window_24h = window_htf[-DAY_BARS_15M:]
+            cur_bar = window_htf[-1]
             close_ts = (
                 cur_bar.timestamp_close_ms
                 if cur_bar.timestamp_close_ms > 0
@@ -582,10 +623,10 @@ def replay_historical_backtest(
                 oracle_px=cur_bar.close,
                 prev_day_px=window_24h[0].close,
             )
-            oi_proxy = estimate_historical_oi_delta_proxy(window_24h)
+            oi_proxy = estimate_historical_oi_delta_proxy(window_htf)
             anom = gate1.evaluate_hyperliquid_asset(
                 asset=asset_ctx,
-                candles_15m=window_24h,
+                candles_15m=window_htf,
                 oi_delta_1h_pct=oi_proxy,
                 btc_1h_return_pct=btc_1h_ret,
                 now_utc=datetime.fromtimestamp(close_ts / 1000.0, tz=timezone.utc),
@@ -691,7 +732,8 @@ def replay_historical_backtest(
                 entry_fee_usd=entry_fee,
                 initial_atr_14=anom.atr_14 or Decimal("0"),
                 sz_decimals=order.sz_decimals if order.sz_decimals is not None else 2,
-                trailing_be_mult=order.trailing_be_multiplier or Decimal("1.25"),
+                sl_atr_mult=eff_sl_mult,
+                trailing_be_mult=order.trailing_be_multiplier or eff_be_mult,
                 quant_score=anom.quant_composite_score,
                 rvol_ratio=anom.rvol_ratio,
                 vwap_zscore=anom.vwap_zscore,
@@ -757,12 +799,88 @@ def print_ascii_report(
             f"{strat_name:<26} {s_count:>7d} {s_wr:>7.1f}% {s_pf:>7.2f} ${s_net:>+9.2f} {s_exp:>+8.3f}R"
         )
     print(sub)
+    print(f"{'DIRECTION':<26} {'TRADES':>7} {'WIN%':>8} {'PF':>7} {'NET_PNL':>11} {'EXP(R)':>9}")
+    print(sub)
+    for dir_name in (SignalDirection.LONG.value, SignalDirection.SHORT.value):
+        d_trades = [t for t in trades if t.direction == dir_name]
+        d_count = len(d_trades)
+        d_wins = [t for t in d_trades if t.net_pnl_usd > Decimal("0")]
+        d_losses = [t for t in d_trades if t.net_pnl_usd < Decimal("0")]
+        d_gp = sum((t.net_pnl_usd for t in d_wins), Decimal("0"))
+        d_gl = abs(sum((t.net_pnl_usd for t in d_losses), Decimal("0")))
+        d_pf = float(d_gp / d_gl) if d_gl > 0 else (99.99 if d_gp > 0 else 0.0)
+        d_wr = (len(d_wins) / d_count * 100.0) if d_count > 0 else 0.0
+        d_net = sum((t.net_pnl_usd for t in d_trades), Decimal("0"))
+        d_exp = (sum(t.r_multiple for t in d_trades) / d_count) if d_count > 0 else 0.0
+        print(
+            f"{dir_name:<26} {d_count:>7d} {d_wr:>7.1f}% {d_pf:>7.2f} ${d_net:>+9.2f} {d_exp:>+8.3f}R"
+        )
+    print(sub)
+    coin_parts: List[str] = []
+    for coin in coins:
+        c_trades = [t for t in trades if t.coin == coin]
+        if c_trades:
+            c_net = sum((t.net_pnl_usd for t in c_trades), Decimal("0"))
+            coin_parts.append(f"{coin}:{len(c_trades)}(${c_net:+.2f})")
+    print(f"  Per-Coin PnL      : {', '.join(coin_parts) if coin_parts else 'NONE'}")
     reason_counts: Dict[str, int] = {}
     for t in trades:
         reason_counts[t.close_reason] = reason_counts.get(t.close_reason, 0) + 1
     reasons_str = ", ".join(f"{k}={v}" for k, v in sorted(reason_counts.items())) or "NONE"
     print(f"  Close Reasons     : {reasons_str}")
     print(sep)
+
+
+def run_sensitivity_diagnostics(
+    candles_by_coin: Dict[str, List[CandleDTO]],
+    meta_by_coin: Dict[str, HyperliquidAssetContextDTO],
+    funding_by_coin: Dict[str, List[Tuple[int, float]]],
+    coins: Sequence[str],
+    days: int,
+    initial_equity: Decimal,
+    max_hold_hours: int,
+    cooldown_minutes: int,
+) -> None:
+    """
+    Universal parameter sensitivity diagnostic sweep across all coins in memory
+    (no per-coin tuning; strictly universal strategy/bracket rules).
+    """
+    scenarios: List[Tuple[str, Dict[str, Any]]] = [
+        ("CALIBRATED_PROD (SL=2.4 BE=1.80/1.25)", {}),
+        ("ENGINE_A_ONLY (SL=2.4 BE=1.80)", {"gate1_kwargs": {"hl_enable_engine_b": False}}),
+        ("ENGINE_B_ONLY (SL=2.4 BE=1.25)", {"gate1_kwargs": {"hl_enable_engine_a": False}}),
+        ("SOFTER_SCORE (score>=74 RVOL>=2.0)", {"gate1_kwargs": {"hl_min_momentum_score": Decimal("74"), "hl_min_rvol": 2.0}}),
+        ("EARLIER_BE (SL=2.4 BE=1.45/1.00)", {"trailing_be_multiplier": Decimal("1.45"), "trailing_be_multiplier_mean_rev": Decimal("1.00")}),
+        ("WIDER_SL (SL=2.6 BE=1.80/1.25)", {"sl_atr_multiplier": Decimal("2.6")}),
+        ("HIGHER_RR (SL=2.4 BE=1.80 TP=2.3/1.6)", {"tp_sl_ratio": Decimal("2.3")}),
+        ("COOLDOWN_6H (360m per-symbol)", {"routine_cooldown_minutes": 360, "extreme_cooldown_minutes": 360}),
+    ]
+    print("\n" + "=" * 96)
+    print("UNIVERSAL PARAMETER SENSITIVITY DIAGNOSTIC (ALL 10 COINS, ZERO PER-COIN TUNING)")
+    print("-" * 96)
+    print(f"{'SCENARIO':<40} {'TRD':>4} {'A/B':>7} {'WIN%':>6} {'PF':>5} {'NET$':>8} {'DD%':>6} {'EXP(R)':>8}")
+    print("-" * 96)
+    for label, overrides in scenarios:
+        tr, m = replay_historical_backtest(
+            candles_by_coin=candles_by_coin,
+            meta_by_coin=meta_by_coin,
+            funding_by_coin=funding_by_coin,
+            days=days,
+            initial_equity_usd=initial_equity,
+            max_hold_hours=max_hold_hours,
+            routine_cooldown_minutes=cooldown_minutes,
+            extreme_cooldown_minutes=cooldown_minutes,
+            trade_coins=coins,
+            **overrides,
+        )
+        cnt_a = sum(1 for t in tr if t.strategy == StrategyType.MOMENTUM_BREAKOUT.value)
+        cnt_b = sum(1 for t in tr if t.strategy == StrategyType.MEAN_REVERSION_SQUEEZE.value)
+        print(
+            f"{label:<40} {m['total_trades']:>4d} {f'{cnt_a}/{cnt_b}':>7} "
+            f"{m['win_rate_pct']:>5.1f}% {m['profit_factor']:>5.2f} "
+            f"${m['net_pnl_usd']:>+7.2f} {m['max_drawdown_pct']:>5.1f}% {m['expectancy_r']:>+7.3f}R"
+        )
+    print("=" * 96)
 
 
 def export_trades_csv(trades: Sequence[ClosedSimTrade], csv_path: Path) -> None:
@@ -821,8 +939,8 @@ async def run_live_backtest(args: argparse.Namespace) -> int:
     settings = Settings(_env_file=None)  # type: ignore[call-arg]
 
     now_ms = int(time.time() * 1000)
-    # Include 1 extra warmup day so the full requested window is evaluated cleanly
-    start_ms = now_ms - (args.days + 1) * ONE_DAY_MS
+    # Include 3 extra warmup days (~288 15m bars > WARMUP_BARS=220) for converged EMA-200
+    start_ms = now_ms - (args.days + 3) * ONE_DAY_MS
 
     semaphore = asyncio.Semaphore(3)
     async with httpx.AsyncClient(
@@ -864,7 +982,12 @@ async def run_live_backtest(args: argparse.Namespace) -> int:
         days=args.days,
         initial_equity_usd=Decimal(str(args.equity)),
         max_hold_hours=args.max_hold_hours,
+        routine_cooldown_minutes=args.cooldown_minutes,
+        extreme_cooldown_minutes=args.cooldown_minutes,
         trade_coins=coins,
+        sl_atr_multiplier=settings.hl_sl_atr_multiplier,
+        trailing_be_multiplier=settings.trailing_be_multiplier,
+        trailing_be_multiplier_mean_rev=settings.trailing_be_multiplier_mean_rev,
     )
 
     print_ascii_report(
@@ -874,6 +997,18 @@ async def run_live_backtest(args: argparse.Namespace) -> int:
         days=args.days,
         initial_equity=Decimal(str(args.equity)),
     )
+
+    if args.sensitivity:
+        run_sensitivity_diagnostics(
+            candles_by_coin=candles_by_coin,
+            meta_by_coin=meta_by_coin,
+            funding_by_coin=funding_by_coin,
+            coins=coins,
+            days=args.days,
+            initial_equity=Decimal(str(args.equity)),
+            max_hold_hours=args.max_hold_hours,
+            cooldown_minutes=args.cooldown_minutes,
+        )
 
     if args.csv:
         out_path = Path(args.csv)
@@ -912,6 +1047,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=int,
         default=18,
         help="Hyperliquid stagnation time-stop hours (default: 18)",
+    )
+    parser.add_argument(
+        "--cooldown-minutes",
+        type=int,
+        default=240,
+        help="Minimum per-symbol signal cooldown in minutes (default: 240 = 4h)",
+    )
+    parser.add_argument(
+        "--sensitivity",
+        action="store_true",
+        help="Run universal parameter sensitivity diagnostic grid on fetched data",
     )
     parser.add_argument(
         "--csv",
