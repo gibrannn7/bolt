@@ -84,7 +84,11 @@ bolt/
 ├── pyproject.toml
 ├── README.md
 ├── data/
-│   └── .gitkeep                     # SQLite WAL database & runtime heartbeat (data/bolt.db)
+│   └── .gitkeep                     # SQLite WAL database, heartbeat & telemetry_events.jsonl
+├── dashboard/
+│   ├── Dockerfile                   # Multi-stage Node 22 build -> Python 3.12-slim read-only runtime
+│   ├── api/                         # Isolated read-only FastAPI sidecar (GET-only, URI mode=ro, SSE)
+│   └── web/                         # React 19 + TS + Vite + Tailwind v4 Swiss-Quant telemetry UI
 ├── docs/
 │   ├── blueprint.md                 # Master architectural & math specification (v2.0)
 │   ├── gemini_decision_api.md       # Google gemini-decision-1 REST Decisions API spec
@@ -124,8 +128,10 @@ bolt/
 │       ├── llm/
 │       │   ├── router.py            # DeepSeek-V4.1-Flash + Google Decisions API (+ legacy xAI) router
 │       │   └── prompts.py           # Dual-Track JSON schemas, CLV conventions, memory & rubrics
-│       └── notifications/
-│           └── telegram_bot.py      # ASCII-prefixed Telegram C2 (/status, /pnl, /export, /halt)
+│       ├── notifications/
+│       │   └── telegram_bot.py      # ASCII-prefixed Telegram C2 (/status, /pnl, /export, /halt)
+│       └── telemetry/
+│           └── event_bus.py         # Fail-safe ring-buffered JSONL emitter (schema v1.0, max 500)
 └── tests/
     ├── unit/
     │   ├── test_bolt_v2.py
@@ -207,6 +213,11 @@ Key configuration variables in `.env`:
 | `SQLITE_DB_PATH` | `data/bolt.db` | SQLite WAL database path (co-locates `.bolt_heartbeat`) |
 | `REPORTS_DIR` | `reports` | Output directory for `/export` and weekly/monthly CSV digests |
 | `LOGS_DIR` | `logs` | Output directory for secret-redacted rotating `bolt.log` files |
+| `TELEMETRY_EVENTS_PATH` | `data/telemetry_events.jsonl` | Ring-buffered schema v1.0 JSONL decision pipeline event stream |
+| `TELEMETRY_MAX_EVENTS` | `500` | Maximum events retained in memory and on disk in `telemetry_events.jsonl` |
+| `DASHBOARD_ACCESS_TOKEN` | `""` | Bearer / SSE token protecting `/api/v1/*` on the read-only telemetry sidecar |
+| `DASHBOARD_CORS_ORIGINS` | `""` | Optional comma-separated origins for standalone frontend deploys (e.g. Vercel) |
+| `DASHBOARD_BIND_PORT` | `8080` | Localhost host port (`127.0.0.1:8080`) bound by the `bolt_dashboard` container |
 
 ---
 
@@ -280,26 +291,50 @@ python main.py
 
 ---
 
-## 5. Docker & Linux VPS 24/7 Deployment (2vCPU / 2GB RAM)
+## 5. Docker, Real-Time Tactical Telemetry Sidecar & Linux VPS Deployment (2vCPU / 2GB RAM)
 
-BOLT ships with a multi-stage `Dockerfile` (`python:3.12-slim`, non-root `boltuser`) and `docker-compose.yml` capped at `1024m` RAM with Docker JSON log rotation (`max-size: 10m`, `max-file: 3`) plus persistent secret-redacted application logs (`logs/bolt.log`, 5 MB x 5 backups). SQLite WAL files, CSV reports, and rotating logs are bind-mounted at the directory level (`./data:/app/data`, `./reports:/app/reports`, `./logs:/app/logs`).
+BOLT v2.1 runs two isolated non-root containers (`boltuser`, UID/GID `1000`) within a strict 2GB VPS RAM envelope:
+
+- **`bolt_engine` (`1024m` RAM / `1.5` vCPU):** Core async trading engine with read-write mounts (`./data`, `./reports`, `./logs`), Docker JSON log rotation (`10m x 3`), and rotating application logs (`logs/bolt.log`, `5m x 5`). Emits non-blocking, fail-safe `schema_version: "1.0"` JSONL pipeline events into `data/telemetry_events.jsonl` (500-event ring buffer).
+- **`bolt_dashboard` (`192m` RAM / `256m` memswap / `0.5` vCPU):** Isolated, strictly **READ-ONLY** FastAPI sidecar (`uvicorn --workers 1`, zero Node.js at runtime) serving the pre-built React 19 + Vite Swiss-Quant telemetry UI at `/`, `GET /api/v1/health`, `GET /api/v1/snapshot`, and `GET /api/v1/stream` (SSE). Mounts `./data:/app/data:ro`, opens SQLite with `mode=ro` + `PRAGMA query_only = ON`, exposes ZERO write endpoints, and receives ZERO trading/LLM/Telegram secrets.
+
+### Generate a Dashboard Access Token
+
+```bash
+# Generate a 256-bit random read-only access token and place it in .env as DASHBOARD_ACCESS_TOKEN
+openssl rand -hex 32
+```
+
+### Safe Remote Access (Never Expose Port 8080 Publicly Without TLS)
+
+The `dashboard` service binds exclusively to `127.0.0.1:8080` on the host. Use one of these secure access paths:
+
+- **Cloudflare Tunnel (Recommended):** Point a Cloudflare Zero Trust / `cloudflared` ingress rule to `http://127.0.0.1:8080` with TLS + `DASHBOARD_ACCESS_TOKEN` enabled. SSE keepalives keep streams alive across Cloudflare proxies.
+- **SSH Local Port Forward:** `ssh -N -L 8080:127.0.0.1:8080 user@your-tokyo-vps` and browse `http://127.0.0.1:8080`.
+- **Nginx / Caddy Reverse Proxy:** Terminate HTTPS on port 443, forward `/api/v1/stream` with `proxy_buffering off;` and `proxy_read_timeout 3600s;`.
+
+### Local Development & VPS Commands
 
 ```bash
 # 1. Prepare host directories with non-root boltuser (UID/GID 1000) ownership
 mkdir -p data reports logs && sudo chown -R 1000:1000 data reports logs
 
-# 2. Build and start the 24/7 background container
+# 2. Build and start both bolt_engine and bolt_dashboard in the background
 docker compose up -d --build
 
-# 3. Monitor live container logs (or inspect persistent logs/bolt.log on host)
-docker compose logs -f --tail=100 bolt
+# 3. Monitor live container logs (tokens in SSE URLs are automatically redacted)
+docker compose logs -f --tail=100 bolt dashboard
 
-# 4. Run the $0 Live Market Smoke Test inside the container
+# 4. Run the $0 Live Market Smoke Test inside the engine container
 docker compose run --rm bolt python scripts/live_smoke_test.py
 
-# 5. Export the Post-Mortem Audit CSV from the running container
+# 5. Export the Post-Mortem Audit CSV from the running engine container
 docker compose exec bolt python scripts/export_audit_report.py
 
-# 6. Pull latest updates from GitHub on the VPS and redeploy
+# 6. Local standalone dashboard build & test
+cd dashboard/web && npm ci && npm run build
+cd ../.. && uvicorn dashboard.api.main:app --host 127.0.0.1 --port 8080
+
+# 7. Pull latest updates from GitHub on the VPS and redeploy
 git pull && docker compose up -d --build
 ```

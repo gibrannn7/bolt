@@ -977,10 +977,14 @@ def test_clean_architecture_and_zero_emojis_policy() -> None:
         list((root / "src").rglob("*.py"))
         + list((root / "tests").rglob("*.py"))
         + list((root / "scripts").rglob("*.py"))
+        + list((root / "dashboard" / "api").rglob("*.py"))
+        + list((root / "dashboard" / "web" / "src").rglob("*.ts"))
+        + list((root / "dashboard" / "web" / "src").rglob("*.tsx"))
         + [
             root / "main.py",
             root / "README.md",
             root / "Dockerfile",
+            root / "dashboard" / "Dockerfile",
             root / "docker-compose.yml",
             root / "docs" / "blueprint.md",
             root / "docs" / "gemini_decision_api.md",

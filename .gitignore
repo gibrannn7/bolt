@@ -41,3 +41,11 @@ logs/*.log.*
 *.log
 .bolt_heartbeat
 data/.bolt_heartbeat
+data/telemetry_events.jsonl
+data/.telemetry_*.tmp
+
+# Dashboard Frontend Dependencies & Build Output
+node_modules/
+dashboard/web/node_modules/
+dashboard/web/dist/
+*.tsbuildinfo

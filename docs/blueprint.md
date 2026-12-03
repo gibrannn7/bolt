@@ -1,6 +1,6 @@
 # BOLT: Quantitative Microstructure & Adversarial AI Trading Engine
 
-# Architectural & Execution Blueprint (v2.0)
+# Architectural & Execution Blueprint (v2.1)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
@@ -631,3 +631,21 @@ When generating code for this repository, execute strictly in the following sequ
 - Implement src/use_cases/portfolio_manager.py to simulate fills, monitor virtual Stop-Loss / Take-Profit hits against live Hyperliquid/Polymarket prices in PAPER mode, and calculate Brier Scores.
 - Implement src/infrastructure/notifications/telegram_bot.py with /status, /pnl, /halt, and interactive [Approve Trade] / [Reject Trade] inline buttons for SEMI_AUTO mode.
 - Assemble main.py async event loop and deploy to VPS in PAPER mode for a mandatory 7-day forward test before enabling live wallet signing.
+
+---
+
+## 10. REAL-TIME TACTICAL TELEMETRY SIDECAR (BOLT v2.1)
+
+BOLT v2.1 adds a strictly read-only real-time pipeline visualizer and performance attribution dashboard designed to operate alongside `bolt_engine` on a 2GB RAM Linux VPS with zero impact on trading math or execution latency:
+
+1. **Non-Blocking Versioned Telemetry Emitter (`src/infrastructure/telemetry/event_bus.py`):**
+   - `TelemetryEventBus` appends single-line `schema_version: "1.0"` JSON events (`GATE1_SCAN`, `GATE1_FILTER`, `SHIELD`, `GATE2_STEP2A`, `GATE2_STEP2B`, `GATE3_RISK`, `EXECUTION`) to `TELEMETRY_EVENTS_PATH` (default `data/telemetry_events.jsonl`) capped atomically at `TELEMETRY_MAX_EVENTS=500`.
+   - Every `emit(...)` call is strictly fail-safe (swallows exceptions with debug logging, never raises into trading loops, < 1ms overhead).
+2. **Isolated Strictly Read-Only FastAPI Sidecar (`dashboard/api/`):**
+   - Opens SQLite via RFC 3986 URI `mode=ro` plus `PRAGMA query_only = ON;` and `PRAGMA busy_timeout = 3000;`, inspecting `PRAGMA table_info(...)` dynamically for forward/backward schema resilience.
+   - Exposes ONLY `GET` routes: `/api/v1/health`, `/api/v1/snapshot` (summary, equity curve, Top 10 Profit / Top 10 Loss leaderboards, strategy breakdown, 24h funnel, open positions, last 30 transactions, last 30 AI decisions, last 60 pipeline events), and `/api/v1/stream` (1.0s JSONL tailing SSE + 15s `snapshot_pulse` / proxy keepalive).
+   - Protects `/api/v1/snapshot` and `/api/v1/stream` with constant-time `DASHBOARD_ACCESS_TOKEN` verification (`Authorization: Bearer` header or `?token=` query param for EventSource SSE, automatically redacted from access logs).
+   - Receives ZERO exchange, LLM, or Telegram secrets in `docker-compose.yml` (`./data:/app/data:ro`, `192m` RAM limit, `127.0.0.1:8080` bind).
+3. **Institutional Swiss-Quant Single-Page UI (`dashboard/web/`):**
+   - Built with React 19 + TypeScript + Vite + Tailwind CSS v4 + `lightweight-charts` into a static production bundle served by FastAPI (zero Node.js at runtime; decoupled via `VITE_API_BASE_URL` for optional standalone Vercel hosting).
+   - Matte obsidian/graphite execution terminal with custom GPU-accelerated SVG laser flow (`PASS` emerald beams vs `DROP`/`VETO` crimson sink spurs), Replay Last Cycle control, inline Decision Inspector Drawer, baseline equity curve, Top 10 Profit/Loss leaderboard, open position SL/Entry/TP range bars, and minimal `401` sessionStorage token unlock gate.

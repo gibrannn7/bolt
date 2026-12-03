@@ -1,0 +1,223 @@
+import React from "react";
+import type { StreamConnectionState, SummaryMetrics } from "../types/telemetry";
+import { formatAgeCompact, formatPct, formatUsd } from "../lib/format";
+
+interface HeaderBarProps {
+  summary: SummaryMetrics;
+  streamState: StreamConnectionState;
+  hasToken: boolean;
+  onLock: () => void;
+  onRefresh: () => void;
+}
+
+export const HeaderBar: React.FC<HeaderBarProps> = ({
+  summary,
+  streamState,
+  hasToken,
+  onLock,
+  onRefresh,
+}) => {
+  const pnlPositive = summary.cumulative_net_pnl_usd >= 0;
+  const pnlColor =
+    summary.cumulative_net_pnl_usd > 0
+      ? "text-[#10B981]"
+      : summary.cumulative_net_pnl_usd < 0
+      ? "text-[#EF4444]"
+      : "text-[#E6EDF3]";
+
+  const sseDotColor =
+    streamState === "CONNECTED"
+      ? "bg-[#10B981]"
+      : streamState === "RECONNECTING"
+      ? "bg-[#D97706]"
+      : "bg-[#EF4444]";
+
+  const modeBadgeClass =
+    summary.execution_mode === "FULL_AUTO"
+      ? "border-[#10B981]/60 text-[#10B981] bg-[#10B981]/10"
+      : summary.execution_mode === "SEMI_AUTO"
+      ? "border-[#D97706]/60 text-[#D97706] bg-[#D97706]/10"
+      : "border-[#30363D] text-[#E6EDF3] bg-[#161B22]";
+
+  const aiPct =
+    summary.ai_calls_24h_cap > 0
+      ? Math.min(100, (summary.ai_calls_24h_used / summary.ai_calls_24h_cap) * 100)
+      : 0;
+
+  return (
+    <header className="bg-[#111419] border-b border-[#222832]">
+      {/* Top Status Bar */}
+      <div className="max-w-[1600px] mx-auto px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-[#222832]">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2">
+            <span className="inline-block w-1.5 h-4 bg-[#10B981] rounded-[1px]" />
+            <span className="font-mono text-xs sm:text-sm font-semibold tracking-wider text-[#E6EDF3]">
+              BOLT // v2.1 TELEMETRY
+            </span>
+          </div>
+          <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-[#30363D] bg-[#0A0C0F] text-[#848D97] rounded-[2px]">
+            READ-ONLY
+          </span>
+          <span
+            className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border rounded-[2px] ${modeBadgeClass}`}
+          >
+            {summary.execution_mode}
+          </span>
+          {summary.circuit_breaker_active && (
+            <span
+              title={summary.circuit_breaker_reason}
+              className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-[#EF4444] bg-[#EF4444]/15 text-[#EF4444] rounded-[2px]"
+            >
+              CB ACTIVE
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums">
+          <div className="flex items-center gap-1.5 text-[#848D97]">
+            <span className={`inline-block w-2 h-2 rounded-full ${sseDotColor}`} />
+            <span className="text-[#E6EDF3]">{streamState}</span>
+            <span className="text-[#484F58]">|</span>
+            <span
+              className={
+                summary.engine_alive ? "text-[#10B981]" : "text-[#D97706]"
+              }
+            >
+              HB {formatAgeCompact(summary.heartbeat_age_sec)}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="px-2 py-0.5 border border-[#222832] hover:border-[#30363D] bg-[#161B22] text-[#848D97] hover:text-[#E6EDF3] rounded-[2px] text-[10px] uppercase tracking-wider cursor-pointer transition-colors"
+          >
+            SYNC
+          </button>
+          {hasToken && (
+            <button
+              type="button"
+              onClick={onLock}
+              className="px-2 py-0.5 border border-[#222832] hover:border-[#EF4444]/60 bg-[#161B22] text-[#848D97] hover:text-[#EF4444] rounded-[2px] text-[10px] uppercase tracking-wider cursor-pointer transition-colors"
+            >
+              LOCK
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Compact 6-KPI Strip (6 cols desktop, 2x3 grid mobile) */}
+      <div className="max-w-[1600px] mx-auto grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-x divide-y lg:divide-y-0 divide-[#222832]">
+        <div className="px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#848D97]">
+            EQUITY
+          </div>
+          <div className="mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums text-[#E6EDF3]">
+            {formatUsd(summary.equity_usd)}
+          </div>
+          <div className="text-[10px] font-mono tabular-nums text-[#848D97]">
+            AVAIL {formatUsd(summary.available_margin_usd)}
+          </div>
+        </div>
+
+        <div className="px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#848D97]">
+            NET PNL
+          </div>
+          <div
+            className={`mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums ${pnlColor}`}
+          >
+            {formatUsd(summary.cumulative_net_pnl_usd, true)}
+          </div>
+          <div
+            className={`text-[10px] font-mono tabular-nums ${
+              pnlPositive ? "text-[#10B981]/80" : "text-[#EF4444]/80"
+            }`}
+          >
+            {formatPct(summary.cumulative_net_pnl_pct, true)} | 24H{" "}
+            {formatUsd(summary.rolling_24h_pnl_usd, true)}
+          </div>
+        </div>
+
+        <div className="px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#848D97]">
+            WIN RATE
+          </div>
+          <div className="mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums text-[#E6EDF3]">
+            {summary.total_closed_trades > 0
+              ? `${summary.win_rate_pct.toFixed(1)}%`
+              : "--"}
+          </div>
+          <div className="text-[10px] font-mono tabular-nums text-[#848D97]">
+            {summary.wins}W / {summary.losses}L ({summary.total_closed_trades})
+          </div>
+        </div>
+
+        <div className="px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#848D97]">
+            PROFIT FACTOR
+          </div>
+          <div
+            className={`mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums ${
+              summary.profit_factor !== null && summary.profit_factor >= 1.25
+                ? "text-[#10B981]"
+                : summary.profit_factor !== null && summary.profit_factor < 1.0
+                ? "text-[#EF4444]"
+                : "text-[#E6EDF3]"
+            }`}
+          >
+            {summary.profit_factor !== null
+              ? summary.profit_factor >= 99
+                ? "INF"
+                : summary.profit_factor.toFixed(2)
+              : "--"}
+          </div>
+          <div className="text-[10px] font-mono tabular-nums text-[#848D97]">
+            BRIER{" "}
+            {summary.mean_brier_score !== null
+              ? summary.mean_brier_score.toFixed(4)
+              : "--"}
+          </div>
+        </div>
+
+        <div className="px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#848D97]">
+            AI QUOTA (24H)
+          </div>
+          <div className="mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums text-[#E6EDF3]">
+            {summary.ai_calls_24h_used}
+            <span className="text-[#848D97] text-xs">
+              /{summary.ai_calls_24h_cap}
+            </span>
+          </div>
+          <div className="mt-1 h-1 w-full bg-[#161B22] rounded-[1px] overflow-hidden">
+            <div
+              className={`h-full ${
+                aiPct >= 85
+                  ? "bg-[#EF4444]"
+                  : aiPct >= 65
+                  ? "bg-[#D97706]"
+                  : "bg-[#10B981]"
+              }`}
+              style={{ width: `${aiPct}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="px-3.5 py-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#848D97]">
+            OPEN SLOTS
+          </div>
+          <div className="mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums text-[#E6EDF3]">
+            {summary.open_positions_count}
+            <span className="text-[#848D97] text-xs">
+              /{summary.max_concurrent_positions}
+            </span>
+          </div>
+          <div className="text-[10px] font-mono tabular-nums text-[#848D97]">
+            FEES {formatUsd(summary.total_fees_paid_usd)}
+          </div>
+        </div>
+      </div>
+    </header>
+  );
+};

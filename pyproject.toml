@@ -23,6 +23,10 @@ venues = [
     "py-clob-client>=0.17.0",
     "aiogram>=3.4.0",
 ]
+dashboard = [
+    "fastapi>=0.110.0",
+    "uvicorn>=0.27.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",

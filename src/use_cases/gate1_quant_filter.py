@@ -21,6 +21,7 @@ from src.domain.interfaces import (
     HyperliquidVenueAdapter,
     PolymarketSnapshotRepositoryProtocol,
     PolymarketVenueAdapter,
+    TelemetryEventBusProtocol,
 )
 from src.domain.precision import hyperliquid_size_quantum
 
@@ -726,10 +727,12 @@ class Gate1QuantFilter:
         hl_mean_rev_min_clv: Optional[float] = None,
         hl_mean_rev_long_max_rsi: Optional[float] = None,
         hl_mean_rev_short_min_rsi: Optional[float] = None,
+        telemetry_bus: Optional[TelemetryEventBusProtocol] = None,
     ) -> None:
         self._hl_client = hyperliquid_client
         self._pm_client = polymarket_client
         self._pm_snapshot_repo = pm_snapshot_repo
+        self._telemetry_bus = telemetry_bus
         self._candle_semaphore = asyncio.Semaphore(max_concurrent_candles)
         self._min_rvol_ratio = (
             float(hl_min_rvol) if hl_min_rvol is not None else self.MIN_RVOL_RATIO
@@ -1631,16 +1634,91 @@ class Gate1QuantFilter:
         )
 
         anomalies: List[MarketAnomalyDTO] = []
-        for (asset, _, _, _), res in zip(candidates_to_fetch, raw_results):
+        dropped_samples: List[Dict[str, str]] = []
+        for (asset, oi_d, _, _), res in zip(candidates_to_fetch, raw_results):
             if isinstance(res, BaseException):
                 logger.warning(
                     "[WARN] Gate 1 candle evaluation failed for %s (continuing scan): %s",
                     asset.coin,
                     res,
                 )
+                if len(dropped_samples) < 3:
+                    dropped_samples.append(
+                        {"symbol": asset.coin, "reason": f"candle error: {type(res).__name__}"}
+                    )
                 continue
             if res is not None:
                 anomalies.append(res)
+            elif len(dropped_samples) < 3:
+                oi_pct = (oi_d * 100.0) if (oi_d is not None and math.isfinite(oi_d)) else 0.0
+                dropped_samples.append(
+                    {"symbol": asset.coin, "reason": f"failed HTF/RVOL/CLV/RSI quant filter (OI_1h={oi_pct:+.1f}%)"}
+                )
+
+        if len(dropped_samples) < 3:
+            fetched_coins = {a.coin for a, _, _, _ in candidates_to_fetch}
+            for asset in assets:
+                if asset.coin in fetched_coins:
+                    continue
+                if asset.day_ntl_vlm < self.MIN_HL_24H_VOLUME_USD:
+                    reason_str = f"24h vol ${float(asset.day_ntl_vlm) / 1e6:.2f}M < $2.0M"
+                else:
+                    reason_str = "flat OI/funding pre-filter"
+                dropped_samples.append({"symbol": asset.coin, "reason": reason_str})
+                if len(dropped_samples) >= 3:
+                    break
+
+        if self._telemetry_bus is not None:
+            eval_cnt = len(assets)
+            pass_cnt = len(anomalies)
+            drop_cnt = max(0, eval_cnt - pass_cnt)
+            sample_summary = "; ".join(
+                f"{s['symbol']} ({s['reason']})" for s in dropped_samples[:3]
+            )
+            self._telemetry_bus.emit(
+                venue=VenueType.HYPERLIQUID.value,
+                symbol="HL_UNIVERSE",
+                strategy="MULTI_REGIME",
+                stage="GATE1_SCAN",
+                outcome="PASS" if pass_cnt > 0 else "DROP",
+                direction="NONE",
+                reason=(
+                    f"Scanned {eval_cnt} perps: {pass_cnt} passed, {drop_cnt} dropped"
+                    + (f" | {sample_summary}" if sample_summary else "")
+                ),
+                metrics={
+                    "evaluated_count": eval_cnt,
+                    "passed_count": pass_cnt,
+                    "dropped_count": drop_cnt,
+                    "btc_1h_ret_pct": round(btc_1h_ret * 100.0, 3),
+                    "dropped_samples": dropped_samples[:3],
+                },
+            )
+            for anom in anomalies:
+                self._telemetry_bus.emit(
+                    venue=VenueType.HYPERLIQUID.value,
+                    symbol=anom.symbol_or_market_id,
+                    strategy=anom.strategy_type.value,
+                    stage="GATE1_FILTER",
+                    outcome="PASS",
+                    direction=anom.proposed_direction.value,
+                    reason=(
+                        f"{anom.strategy_type.value} score={float(anom.quant_composite_score):.1f} "
+                        f"RVOL={anom.rvol_ratio:.2f}x CLV={anom.clv_ratio or 0.0:.2f}"
+                    ),
+                    metrics={
+                        "rvol": anom.rvol_ratio,
+                        "oi_1h_pct": (
+                            round(anom.oi_delta_1h_pct * 100.0, 2)
+                            if anom.oi_delta_1h_pct is not None
+                            else None
+                        ),
+                        "vwap_z": anom.vwap_zscore,
+                        "clv": anom.clv_ratio,
+                        "score": anom.quant_composite_score,
+                    },
+                    ts_utc=anom.timestamp_utc,
+                )
         return anomalies
 
     async def scan_polymarket(
@@ -1760,6 +1838,40 @@ class Gate1QuantFilter:
                 len(candidates),
                 len(arb_anomalies),
             )
+            if self._telemetry_bus is not None:
+                eval_cnt = len(candidates)
+                pass_cnt = len(arb_anomalies)
+                drop_cnt = max(0, eval_cnt - pass_cnt)
+                self._telemetry_bus.emit(
+                    venue=VenueType.POLYMARKET.value,
+                    symbol="PM_UNIVERSE",
+                    strategy="MULTI_REGIME",
+                    stage="GATE1_SCAN",
+                    outcome="PASS" if pass_cnt > 0 else "DROP",
+                    direction="NONE",
+                    reason=f"PM 1h warmup: {eval_cnt} markets snapshotted, {pass_cnt} structural arbs",
+                    metrics={
+                        "evaluated_count": eval_cnt,
+                        "passed_count": pass_cnt,
+                        "dropped_count": drop_cnt,
+                        "warmup": True,
+                    },
+                )
+                for anom in arb_anomalies:
+                    self._telemetry_bus.emit(
+                        venue=VenueType.POLYMARKET.value,
+                        symbol=anom.symbol_or_market_id,
+                        strategy=anom.strategy_type.value,
+                        stage="GATE1_FILTER",
+                        outcome="PASS",
+                        direction=anom.proposed_direction.value,
+                        reason=f"Structural arb ask_yes={anom.best_ask_yes} ask_no={anom.best_ask_no}",
+                        metrics={
+                            "score": anom.quant_composite_score,
+                            "hours_to_res": anom.hours_to_resolution,
+                        },
+                        ts_utc=anom.timestamp_utc,
+                    )
             return arb_anomalies
 
         event_candidates = [c for c in candidates if c.market_id not in arb_market_ids]
@@ -1768,4 +1880,57 @@ class Gate1QuantFilter:
             activity_by_mkt=activity_by_mkt,
             is_warmup=False,
         )
-        return arb_anomalies + event_anomalies
+        matched = arb_anomalies + event_anomalies
+        if self._telemetry_bus is not None:
+            matched_ids = {a.symbol_or_market_id for a in matched}
+            pm_dropped_samples: List[Dict[str, str]] = []
+            for cand in candidates:
+                if cand.market_id in matched_ids:
+                    continue
+                if self.is_polymarket_noise(cand.question):
+                    r_txt = "sports/vanity filter"
+                elif cand.spread_yes > self.MAX_PM_SPREAD:
+                    r_txt = f"wide spread {cand.spread_yes}"
+                else:
+                    r_txt = "below 1h odds/volume delta"
+                pm_dropped_samples.append({"symbol": cand.market_id[:24], "reason": r_txt})
+                if len(pm_dropped_samples) >= 3:
+                    break
+            eval_cnt = len(candidates)
+            pass_cnt = len(matched)
+            drop_cnt = max(0, eval_cnt - pass_cnt)
+            self._telemetry_bus.emit(
+                venue=VenueType.POLYMARKET.value,
+                symbol="PM_UNIVERSE",
+                strategy="MULTI_REGIME",
+                stage="GATE1_SCAN",
+                outcome="PASS" if pass_cnt > 0 else "DROP",
+                direction="NONE",
+                reason=f"Scanned {eval_cnt} PM markets: {pass_cnt} passed, {drop_cnt} dropped",
+                metrics={
+                    "evaluated_count": eval_cnt,
+                    "passed_count": pass_cnt,
+                    "dropped_count": drop_cnt,
+                    "dropped_samples": pm_dropped_samples[:3],
+                },
+            )
+            for anom in matched:
+                self._telemetry_bus.emit(
+                    venue=VenueType.POLYMARKET.value,
+                    symbol=anom.symbol_or_market_id,
+                    strategy=anom.strategy_type.value,
+                    stage="GATE1_FILTER",
+                    outcome="PASS",
+                    direction=anom.proposed_direction.value,
+                    reason=(
+                        f"{anom.strategy_type.value} score={float(anom.quant_composite_score):.1f} "
+                        f"1h_shift={anom.pm_price_delta_1h or 0.0:+.3f}"
+                    ),
+                    metrics={
+                        "pm_price_delta_1h": anom.pm_price_delta_1h,
+                        "hours_to_res": anom.hours_to_resolution,
+                        "score": anom.quant_composite_score,
+                    },
+                    ts_utc=anom.timestamp_utc,
+                )
+        return matched

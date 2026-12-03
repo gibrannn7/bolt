@@ -605,3 +605,20 @@ class LLMRouterAdapter(ABC):
 
 
 LLMRouterPort = LLMRouterAdapter
+
+
+@runtime_checkable
+class TelemetryEventBusProtocol(Protocol):
+    def emit(
+        self,
+        *,
+        venue: str,
+        symbol: str,
+        strategy: str,
+        stage: str,
+        outcome: str,
+        direction: str = "NONE",
+        reason: str = "",
+        metrics: Optional[Dict[str, Any]] = None,
+        ts_utc: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]: ...

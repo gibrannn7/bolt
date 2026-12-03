@@ -1,0 +1,173 @@
+export interface SummaryMetrics {
+  equity_usd: number;
+  starting_equity_usd: number;
+  available_margin_usd: number;
+  locked_margin_usd: number;
+  cumulative_net_pnl_usd: number;
+  cumulative_net_pnl_pct: number;
+  rolling_24h_pnl_usd: number;
+  total_fees_paid_usd: number;
+  open_positions_count: number;
+  max_concurrent_positions: number;
+  total_closed_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  profit_factor: number | null;
+  mean_brier_score: number | null;
+  ai_calls_24h_used: number;
+  ai_calls_24h_cap: number;
+  circuit_breaker_active: boolean;
+  circuit_breaker_reason: string;
+  circuit_breaker_until_utc: string | null;
+  execution_mode: string;
+  engine_alive: boolean;
+  heartbeat_age_sec: number | null;
+  updated_at_utc: string | null;
+}
+
+export interface EquityPoint {
+  time: number;
+  ts_utc: string;
+  equity_usd: number;
+  pnl_usd: number;
+  symbol: string | null;
+}
+
+export interface LeaderboardEntry {
+  symbol: string;
+  venue: string;
+  trade_count: number;
+  wins: number;
+  win_rate_pct: number;
+  total_pnl_usd: number;
+  avg_r_multiple: number | null;
+  avg_mfe_pct: number;
+  avg_mae_pct: number;
+}
+
+export interface StrategyBreakdownEntry {
+  strategy: string;
+  venue: string;
+  trade_count: number;
+  open_count: number;
+  wins: number;
+  win_rate_pct: number;
+  profit_factor: number | null;
+  total_pnl_usd: number;
+}
+
+export interface Funnel24hMetrics {
+  hl_scanned: number;
+  hl_passed_gate1: number;
+  pm_scanned: number;
+  pm_passed_gate1: number;
+  pre_gate2_shield_blocked: number;
+  gate2_approved: number;
+  gate2_vetoed: number;
+  trades_opened: number;
+}
+
+export interface OpenPositionItem {
+  order_id: string;
+  anomaly_id: string;
+  venue: string;
+  symbol: string;
+  direction: string;
+  strategy: string;
+  execution_mode: string;
+  entry_price: number;
+  stop_loss_price: number;
+  take_profit_price: number;
+  position_size_usd: number;
+  position_size_units: number;
+  margin_locked_usd: number;
+  leverage: number;
+  mfe_pct: number;
+  mae_pct: number;
+  trailing_be_activated: boolean;
+  conviction_tier: string;
+  risk_multiplier: number;
+  opened_at_utc: string;
+}
+
+export interface TransactionItem {
+  order_id: string;
+  anomaly_id: string;
+  venue: string;
+  symbol: string;
+  strategy: string;
+  direction: string;
+  status: string;
+  execution_mode: string;
+  entry_price: number;
+  exit_price: number | null;
+  stop_loss_price: number;
+  take_profit_price: number;
+  position_size_usd: number;
+  position_size_units: number;
+  realized_pnl_usd: number;
+  fees_paid_usd: number;
+  slippage_est_usd: number;
+  mfe_pct: number;
+  mae_pct: number;
+  close_reason: string | null;
+  conviction_tier: string;
+  opened_at_utc: string;
+  closed_at_utc: string | null;
+}
+
+export interface DecisionItem {
+  anomaly_id: string;
+  ts_utc: string;
+  venue: string;
+  symbol: string;
+  strategy: string;
+  direction: string;
+  outcome: string;
+  ev_r: number | null;
+  conviction_tier: string;
+  risk_multiplier: number;
+  final_confidence_score: number;
+  estimated_win_probability: number;
+  red_team_veto: boolean;
+  ai_latency_ms: number | null;
+  summary: string;
+  flaws: string[];
+  rvol_ratio: number | null;
+  vwap_zscore: number | null;
+  clv_ratio: number | null;
+}
+
+export interface TelemetryEventItem {
+  schema_version: string;
+  event_id: string;
+  ts_utc: string;
+  venue: string;
+  symbol: string;
+  strategy: string;
+  stage: string;
+  outcome: string;
+  direction: string;
+  reason: string;
+  metrics: Record<string, unknown>;
+}
+
+export interface SnapshotResponse {
+  schema_version: string;
+  generated_at_utc: string;
+  db_connected: boolean;
+  summary: SummaryMetrics;
+  equity_curve: EquityPoint[];
+  top_winners: LeaderboardEntry[];
+  top_losers: LeaderboardEntry[];
+  all_symbols: LeaderboardEntry[];
+  strategy_breakdown: StrategyBreakdownEntry[];
+  funnel_24h: Funnel24hMetrics;
+  open_positions: OpenPositionItem[];
+  recent_transactions: TransactionItem[];
+  recent_decisions: DecisionItem[];
+  recent_events: TelemetryEventItem[];
+}
+
+export type StreamConnectionState = "CONNECTED" | "RECONNECTING" | "OFFLINE";

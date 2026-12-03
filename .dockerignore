@@ -23,6 +23,11 @@ __pycache__/
 logs/
 *.log
 .bolt_heartbeat
+data/telemetry_events.jsonl
+node_modules/
+dashboard/web/node_modules/
+dashboard/web/dist/
+*.tsbuildinfo
 build/
 dist/
 *.egg-info/

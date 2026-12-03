@@ -17,6 +17,7 @@ from src.domain.enums import SignalDirection, StrategyType, VenueType
 from src.domain.interfaces import (
     AccountLedgerRepositoryProtocol,
     RiskStateRepositoryProtocol,
+    TelemetryEventBusProtocol,
     TradeRepositoryProtocol,
 )
 from src.domain.precision import (
@@ -92,9 +93,11 @@ class Gate3RiskEngine:
         on_emergency_halt: Optional[
             Callable[[datetime, str], Coroutine[Any, Any, int]]
         ] = None,
+        telemetry_bus: Optional[TelemetryEventBusProtocol] = None,
     ) -> None:
         self._trade_repo = trade_repo
         self._ledger_repo = ledger_repo
+        self._telemetry_bus = telemetry_bus
         self._risk_state_repo = risk_state_repo
         self._starting_daily_equity_usd = starting_daily_equity_usd
         self._hl_min_order_usd = hl_min_order_usd
@@ -950,6 +953,18 @@ class Gate3RiskEngine:
                     len(open_trades),
                     self._max_concurrent_open_positions,
                 )
+                if self._telemetry_bus is not None:
+                    self._telemetry_bus.emit(
+                        venue=anomaly.venue.value,
+                        symbol=anomaly.symbol_or_market_id,
+                        strategy=anomaly.strategy_type.value,
+                        stage="GATE3_RISK",
+                        outcome="DROP",
+                        direction=anomaly.proposed_direction.value,
+                        reason=f"Max concurrent open positions reached ({len(open_trades)}/{self._max_concurrent_open_positions})",
+                        metrics={"open_positions": len(open_trades)},
+                        ts_utc=now_utc,
+                    )
                 return None
 
             if any(
@@ -962,6 +977,17 @@ class Gate3RiskEngine:
                     anomaly.symbol_or_market_id,
                     anomaly.venue.value,
                 )
+                if self._telemetry_bus is not None:
+                    self._telemetry_bus.emit(
+                        venue=anomaly.venue.value,
+                        symbol=anomaly.symbol_or_market_id,
+                        strategy=anomaly.strategy_type.value,
+                        stage="GATE3_RISK",
+                        outcome="DROP",
+                        direction=anomaly.proposed_direction.value,
+                        reason="Duplicate/conflicting open position on symbol",
+                        ts_utc=now_utc,
+                    )
                 return None
 
         # Enforce 70% Hyperliquid / 30% Polymarket venue capital allocation cap
@@ -986,6 +1012,18 @@ class Gate3RiskEngine:
                 float(self.get_venue_allocation_pct(anomaly.venue)) * 100.0,
                 resolved_equity,
             )
+            if self._telemetry_bus is not None:
+                self._telemetry_bus.emit(
+                    venue=anomaly.venue.value,
+                    symbol=anomaly.symbol_or_market_id,
+                    strategy=anomaly.strategy_type.value,
+                    stage="GATE3_RISK",
+                    outcome="DROP",
+                    direction=anomaly.proposed_direction.value,
+                    reason=f"Venue allocation cap reached (rem=${venue_remaining_margin:.2f} < min=${min_venue_margin:.2f})",
+                    metrics={"venue_remaining_margin": venue_remaining_margin},
+                    ts_utc=now_utc,
+                )
             return None
 
         effective_available_margin = min(resolved_margin, venue_remaining_margin)
@@ -1001,20 +1039,69 @@ class Gate3RiskEngine:
                 anomaly.symbol_or_market_id,
                 cb_state.reason,
             )
+            if self._telemetry_bus is not None:
+                self._telemetry_bus.emit(
+                    venue=anomaly.venue.value,
+                    symbol=anomaly.symbol_or_market_id,
+                    strategy=anomaly.strategy_type.value,
+                    stage="GATE3_RISK",
+                    outcome="DROP",
+                    direction=anomaly.proposed_direction.value,
+                    reason=f"Circuit breaker active: {cb_state.reason}",
+                    ts_utc=now_utc,
+                )
             return None
 
+        order: Optional[ApprovedOrderDTO] = None
         if anomaly.venue == VenueType.HYPERLIQUID:
-            return self.size_hyperliquid_order(
+            order = self.size_hyperliquid_order(
                 anomaly=anomaly,
                 verification=verification,
                 account_equity_usd=resolved_equity,
                 available_margin_usd=effective_available_margin,
             )
-        if anomaly.venue == VenueType.POLYMARKET:
-            return self.size_polymarket_order(
+        elif anomaly.venue == VenueType.POLYMARKET:
+            order = self.size_polymarket_order(
                 anomaly=anomaly,
                 verification=verification,
                 account_equity_usd=resolved_equity,
                 available_margin_usd=effective_available_margin,
             )
-        return None
+
+        if self._telemetry_bus is not None:
+            if order is not None:
+                self._telemetry_bus.emit(
+                    venue=anomaly.venue.value,
+                    symbol=anomaly.symbol_or_market_id,
+                    strategy=anomaly.strategy_type.value,
+                    stage="GATE3_RISK",
+                    outcome="PASS",
+                    direction=order.direction.value,
+                    reason=(
+                        f"Sized ${order.position_size_usd} ({order.conviction_tier}, "
+                        f"risk=${order.risk_amount_usd})"
+                    ),
+                    metrics={
+                        "size_usd": order.position_size_usd,
+                        "risk_usd": order.risk_amount_usd,
+                        "ev_ratio": order.expected_value_ratio,
+                        "tier": order.conviction_tier,
+                    },
+                    ts_utc=now_utc,
+                )
+            else:
+                self._telemetry_bus.emit(
+                    venue=anomaly.venue.value,
+                    symbol=anomaly.symbol_or_market_id,
+                    strategy=anomaly.strategy_type.value,
+                    stage="GATE3_RISK",
+                    outcome="DROP",
+                    direction=anomaly.proposed_direction.value,
+                    reason="Order rejected by notional/margin/floor/EV sizing guard",
+                    metrics={
+                        "equity_usd": resolved_equity,
+                        "available_margin_usd": effective_available_margin,
+                    },
+                    ts_utc=now_utc,
+                )
+        return order

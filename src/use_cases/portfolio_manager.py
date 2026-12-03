@@ -28,6 +28,7 @@ from src.domain.interfaces import (
     HyperliquidVenueAdapter,
     PendingApprovalRepositoryProtocol,
     PolymarketVenueAdapter,
+    TelemetryEventBusProtocol,
     TradeRepositoryProtocol,
 )
 from src.domain.precision import safe_decimal
@@ -76,6 +77,7 @@ class PortfolioManager:
                 Coroutine[Any, Any, Any],
             ]
         ] = None,
+        telemetry_bus: Optional[TelemetryEventBusProtocol] = None,
     ) -> None:
         self._settings = settings
         self._trade_repo = trade_repo
@@ -89,6 +91,35 @@ class PortfolioManager:
         self._on_alert = on_alert
         self._on_trade_opened = on_trade_opened
         self._on_trade_closed = on_trade_closed
+        self._telemetry_bus = telemetry_bus
+
+    def _emit_shield_event(
+        self,
+        anomaly: MarketAnomalyDTO,
+        outcome: str,
+        reason: str,
+        ref_now: datetime,
+        extra_metrics: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if self._telemetry_bus is None:
+            return
+        metrics: Dict[str, Any] = {
+            "rvol": anomaly.rvol_ratio,
+            "score": anomaly.quant_composite_score,
+        }
+        if extra_metrics:
+            metrics.update(extra_metrics)
+        self._telemetry_bus.emit(
+            venue=anomaly.venue.value,
+            symbol=anomaly.symbol_or_market_id,
+            strategy=anomaly.strategy_type.value,
+            stage="SHIELD",
+            outcome=outcome,
+            direction=anomaly.proposed_direction.value,
+            reason=reason,
+            metrics=metrics,
+            ts_utc=ref_now,
+        )
 
     def set_alert_handler(
         self,
@@ -260,6 +291,13 @@ class PortfolioManager:
             logger.info(
                 "[INFO] Pre-Gate-2 Shield: Skipping AI call (position slots full or circuit breaker active)."
             )
+            drop_reason = (
+                "Circuit breaker active"
+                if cb_active
+                else f"Open slots full ({len(open_trades) + len(active_pending)}/{self._settings.max_concurrent_open_positions})"
+            )
+            for anom in anomalies:
+                self._emit_shield_event(anom, "DROP", drop_reason, ref_now)
             return []
 
         avail_margin: Optional[Decimal] = None
@@ -283,6 +321,7 @@ class PortfolioManager:
                     anom.symbol_or_market_id,
                     anom.venue.value,
                 )
+                self._emit_shield_event(anom, "DROP", "Position or pending approval already open", ref_now)
                 continue
             if avail_margin is not None:
                 min_req = (
@@ -291,6 +330,9 @@ class PortfolioManager:
                     else Gate3RiskEngine.POLYMARKET_MIN_ORDER_USD
                 )
                 if avail_margin < min_req:
+                    self._emit_shield_event(
+                        anom, "DROP", f"Insufficient margin (${avail_margin:.2f} < ${min_req:.2f})", ref_now
+                    )
                     continue
             if equity_usd is not None and equity_usd > Decimal("0"):
                 alloc_pct = (
@@ -320,6 +362,9 @@ class PortfolioManager:
                     else Gate3RiskEngine.POLYMARKET_MIN_ORDER_USD
                 )
                 if venue_remaining < min_venue_margin:
+                    self._emit_shield_event(
+                        anom, "DROP", f"Venue allocation cap reached (rem=${venue_remaining:.2f})", ref_now
+                    )
                     continue
             margin_eligible.append(anom)
 
@@ -341,6 +386,7 @@ class PortfolioManager:
         for anom in margin_eligible:
             key = (anom.venue, anom.symbol_or_market_id)
             if key in seen_keys:
+                self._emit_shield_event(anom, "DROP", "Duplicate candidate in scan batch", ref_now)
                 continue
             if self._anomaly_repo is not None:
                 if hasattr(self._anomaly_repo, "get_last_gate2_evaluation_meta"):
@@ -365,6 +411,12 @@ class PortfolioManager:
                                 age_min,
                                 same_candle,
                             )
+                            self._emit_shield_event(
+                                anom,
+                                "DROP",
+                                f"Hard {int(extreme_min_cooldown_min)}m / same-candle cooldown (age={age_min:.0f}m)",
+                                ref_now,
+                            )
                             continue
                         if age_min < routine_cooldown_min:
                             if self.is_extreme_hyperliquid_breakout(anom):
@@ -383,6 +435,12 @@ class PortfolioManager:
                                     anom.symbol_or_market_id,
                                     int(routine_cooldown_min),
                                     age_min,
+                                )
+                                self._emit_shield_event(
+                                    anom,
+                                    "DROP",
+                                    f"Per-symbol {int(routine_cooldown_min)}m cooldown (age={age_min:.0f}m)",
+                                    ref_now,
                                 )
                                 continue
                 elif hasattr(self._anomaly_repo, "has_recent_gate2_evaluation"):
@@ -407,12 +465,18 @@ class PortfolioManager:
                                     anom.symbol_or_market_id,
                                     int(extreme_min_cooldown_min),
                                 )
+                                self._emit_shield_event(
+                                    anom, "DROP", f"Hard {int(extreme_min_cooldown_min)}m anti-spam lock", ref_now
+                                )
                                 continue
                         else:
                             logger.info(
                                 "[INFO] Pre-Gate-2 Shield: Skipping %s (within %dm cooldown window).",
                                 anom.symbol_or_market_id,
                                 self._settings.anomaly_cooldown_minutes,
+                            )
+                            self._emit_shield_event(
+                                anom, "DROP", f"Per-symbol {self._settings.anomaly_cooldown_minutes}m cooldown", ref_now
                             )
                             continue
             seen_keys.add(key)
@@ -429,6 +493,8 @@ class PortfolioManager:
             a for a in cooldown_passed if a.strategy_type != StrategyType.POLY_STRUCTURAL_ARB
         ]
         if not ai_candidates:
+            for arb in zero_ai_arbs:
+                self._emit_shield_event(arb, "PASS", "POLY_STRUCTURAL_ARB $0-AI bypass", ref_now)
             return zero_ai_arbs
 
         # Layer 3 & Layer 4: Top-K Ranking, Hourly Pacing Cap, Breakout Quota Reserve & Hard 24h Ceiling
@@ -442,7 +508,12 @@ class PortfolioManager:
         if self._verification_repo is None or not hasattr(
             self._verification_repo, "count_rolling_24h_ai_calls"
         ):
-            return zero_ai_arbs + ranked[:max_per_scan]
+            out = zero_ai_arbs + ranked[:max_per_scan]
+            for item in out:
+                self._emit_shield_event(item, "PASS", "Passed pre-Gate-2 shield", ref_now)
+            for dropped in ranked[max_per_scan:]:
+                self._emit_shield_event(dropped, "DROP", f"Top-K scan limit ({max_per_scan}/scan)", ref_now)
+            return out
 
         since_24h_iso = (ref_now - timedelta(hours=24)).isoformat()
         calls_last_24h = await self._verification_repo.count_rolling_24h_ai_calls(
@@ -455,6 +526,12 @@ class PortfolioManager:
                 "[WARN] Pre-Gate-2 Shield: Daily AI call cap (%d/24h) reached.",
                 max_daily,
             )
+            for dropped in ranked:
+                self._emit_shield_event(
+                    dropped, "DROP", f"Daily AI quota cap ({calls_last_24h}/{max_daily})", ref_now
+                )
+            for arb in zero_ai_arbs:
+                self._emit_shield_event(arb, "PASS", "POLY_STRUCTURAL_ARB $0-AI bypass", ref_now)
             return zero_ai_arbs
 
         since_1h_iso = (ref_now - timedelta(hours=1)).isoformat()
@@ -481,8 +558,12 @@ class PortfolioManager:
         projected_1h = calls_last_1h
 
         for anom in ranked:
-            if len(selected) >= max_per_scan or projected_24h >= max_daily:
-                break
+            if len(selected) >= max_per_scan:
+                self._emit_shield_event(anom, "DROP", f"Top-K scan limit ({max_per_scan}/scan)", ref_now)
+                continue
+            if projected_24h >= max_daily:
+                self._emit_shield_event(anom, "DROP", f"Daily AI quota cap ({projected_24h}/{max_daily})", ref_now)
+                continue
             is_breakout = self.is_extreme_hyperliquid_breakout(anom)
             if not is_breakout:
                 if projected_1h >= max_hourly:
@@ -492,6 +573,9 @@ class PortfolioManager:
                         projected_1h,
                         max_hourly,
                     )
+                    self._emit_shield_event(
+                        anom, "DROP", f"Hourly AI pacing cap ({projected_1h}/{max_hourly}/hr)", ref_now
+                    )
                     continue
                 if projected_24h >= routine_daily_limit:
                     logger.info(
@@ -500,6 +584,9 @@ class PortfolioManager:
                         projected_24h,
                         routine_daily_limit,
                         reserve_slots,
+                    )
+                    self._emit_shield_event(
+                        anom, "DROP", f"Daily breakout reserve ({projected_24h}/{routine_daily_limit})", ref_now
                     )
                     continue
             elif projected_1h >= max_hourly or projected_24h >= routine_daily_limit:
@@ -518,7 +605,16 @@ class PortfolioManager:
             projected_24h += 1
             projected_1h += 1
 
-        return zero_ai_arbs + selected
+        final_selected = zero_ai_arbs + selected
+        for item in final_selected:
+            self._emit_shield_event(
+                item,
+                "PASS",
+                "Passed 4-layer pre-Gate-2 shield",
+                ref_now,
+                extra_metrics={"ai_calls_24h": projected_24h, "ai_cap_24h": max_daily},
+            )
+        return final_selected
 
     async def validate_semi_auto_approval(
         self,
@@ -793,6 +889,25 @@ class PortfolioManager:
             trade_record.take_profit_price,
             entry_fee_usd,
         )
+        if self._telemetry_bus is not None:
+            self._telemetry_bus.emit(
+                venue=trade_record.venue.value,
+                symbol=trade_record.symbol_or_market_id,
+                strategy=trade_record.strategy_type.value,
+                stage="EXECUTION",
+                outcome="EXECUTE",
+                direction=trade_record.direction.value,
+                reason=f"Opened {mode.value} {trade_record.order_id} (${trade_record.position_size_usd} @ {trade_record.entry_price})",
+                metrics={
+                    "order_id": trade_record.order_id,
+                    "entry_price": trade_record.entry_price,
+                    "stop_loss": trade_record.stop_loss_price,
+                    "take_profit": trade_record.take_profit_price,
+                    "size_usd": trade_record.position_size_usd,
+                    "entry_fee_usd": entry_fee_usd,
+                },
+                ts_utc=ref_now,
+            )
         if self._on_trade_opened is not None:
             anomaly_ctx: Optional[MarketAnomalyDTO] = None
             verif_ctx: Optional[AIVerificationResultDTO] = verification
@@ -910,6 +1025,25 @@ class PortfolioManager:
                 )
 
         closed_record = await self._trade_repo.get_trade(trade.order_id)
+        if self._telemetry_bus is not None:
+            self._telemetry_bus.emit(
+                venue=trade.venue.value,
+                symbol=trade.symbol_or_market_id,
+                strategy=trade.strategy_type.value,
+                stage="EXECUTION",
+                outcome="CLOSE",
+                direction=trade.direction.value,
+                reason=f"{close_reason} | Net PnL ${net_realized_pnl:+.2f}",
+                metrics={
+                    "order_id": trade.order_id,
+                    "status": status.value,
+                    "close_reason": close_reason,
+                    "exit_price": exit_px,
+                    "net_pnl_usd": net_realized_pnl,
+                    "fees_usd": total_fees_usd,
+                },
+                ts_utc=ref_now,
+            )
         if closed_record is not None and self._on_trade_closed is not None:
             mean_brier: Optional[float] = None
             if self._brier_repo is not None:

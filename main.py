@@ -40,6 +40,7 @@ from src.infrastructure.db.repositories import (
 from src.infrastructure.db.sqlite_client import SQLiteClient
 from src.infrastructure.llm.router import DeepSeekRouter, XAIResponsesRouter
 from src.infrastructure.notifications.telegram_bot import TelegramBotC2
+from src.infrastructure.telemetry.event_bus import TelemetryEventBus
 from src.infrastructure.venues.hyperliquid_client import HyperliquidClient
 from src.infrastructure.venues.polymarket_client import PolymarketClient
 from src.use_cases.gate1_quant_filter import Gate1QuantFilter
@@ -149,12 +150,28 @@ class BoltEngineOrchestrator:
         self.pm_client = PolymarketClient(settings=self.settings)
         self.llm_router = DeepSeekRouter(settings=self.settings)
 
+        resolved_telemetry_path = self.settings.telemetry_events_path
+        if (
+            self.settings.sqlite_db_path
+            and self.settings.sqlite_db_path != ":memory:"
+            and resolved_telemetry_path == "data/telemetry_events.jsonl"
+            and Path(self.settings.sqlite_db_path) != Path("data/bolt.db")
+        ):
+            resolved_telemetry_path = str(
+                Path(self.settings.sqlite_db_path).parent / "telemetry_events.jsonl"
+            )
+        self.telemetry_bus = TelemetryEventBus(
+            events_path=resolved_telemetry_path,
+            max_events=self.settings.telemetry_max_events,
+        )
+
         self.gate1 = Gate1QuantFilter(
             hyperliquid_client=self.hl_client,
             polymarket_client=self.pm_client,
             pm_snapshot_repo=self.pm_snapshot_repo,
             hl_min_rvol=self.settings.hl_min_rvol,
             hl_min_oi_delta_1h=self.settings.hl_min_oi_delta_1h,
+            telemetry_bus=self.telemetry_bus,
         )
         self.gate2 = Gate2AIVerifier(
             llm_router=self.llm_router,
@@ -168,6 +185,7 @@ class BoltEngineOrchestrator:
             tp_sl_ratio=self.settings.tp_sl_ratio,
             tp_sl_ratio_mean_rev=self.settings.tp_sl_ratio_mean_rev,
             polymarket_min_edge=self.settings.polymarket_min_edge,
+            telemetry_bus=self.telemetry_bus,
         )
         self.gate3 = Gate3RiskEngine(
             trade_repo=self.trade_repo,
@@ -186,6 +204,7 @@ class BoltEngineOrchestrator:
             tp_sl_ratio_mean_rev=self.settings.tp_sl_ratio_mean_rev,
             trailing_be_multiplier=self.settings.trailing_be_multiplier,
             trailing_be_multiplier_mean_rev=self.settings.trailing_be_multiplier_mean_rev,
+            telemetry_bus=self.telemetry_bus,
         )
         self.portfolio = PortfolioManager(
             settings=self.settings,
@@ -197,6 +216,7 @@ class BoltEngineOrchestrator:
             pending_approval_repo=self.pending_approval_repo,
             hyperliquid_client=self.hl_client,
             polymarket_client=self.pm_client,
+            telemetry_bus=self.telemetry_bus,
         )
 
         async def _rule2_halt_handler(ref_now: datetime, reason: str) -> int:

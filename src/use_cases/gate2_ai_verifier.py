@@ -18,6 +18,7 @@ from src.domain.interfaces import (
     AIVerificationRepositoryProtocol,
     AnomalyRepositoryProtocol,
     LLMRouterAdapter,
+    TelemetryEventBusProtocol,
     TradeRepositoryProtocol,
 )
 from src.infrastructure.llm.prompts import (
@@ -65,11 +66,13 @@ class Gate2AIVerifier:
         tp_sl_ratio: float | Decimal = Decimal("2.0"),
         tp_sl_ratio_mean_rev: float | Decimal = Decimal("1.6"),
         polymarket_min_edge: float | Decimal = Decimal("0.06"),
+        telemetry_bus: Optional[TelemetryEventBusProtocol] = None,
     ) -> None:
         self._router = llm_router
         self._anomaly_repo = anomaly_repo
         self._verification_repo = verification_repo
         self._trade_repo = trade_repo
+        self._telemetry_bus = telemetry_bus
         self._explicit_execution_mode = execution_mode
         self._deepseek_api_key = self._unwrap_secret(deepseek_api_key)
         self._xai_api_key = self._unwrap_secret(xai_api_key)
@@ -766,6 +769,23 @@ class Gate2AIVerifier:
                 anomaly.anomaly_id,
                 arb_verdict.ev_r,
             )
+            if self._telemetry_bus is not None:
+                self._telemetry_bus.emit(
+                    venue=anomaly.venue.value,
+                    symbol=anomaly.symbol_or_market_id,
+                    strategy=anomaly.strategy_type.value,
+                    stage="GATE2_STEP2B",
+                    outcome="PASS",
+                    direction=anomaly.proposed_direction.value,
+                    reason="POLY_STRUCTURAL_ARB $0-AI deterministic bypass",
+                    metrics={
+                        "ev_r": arb_verdict.ev_r,
+                        "tier": arb_verdict.conviction_tier,
+                        "score": arb_verdict.final_confidence_score,
+                        "latency_ms": 0,
+                    },
+                    ts_utc=eval_now,
+                )
             return arb_verdict, True
 
         if self.is_fallback_quant_only_mode():
@@ -814,6 +834,24 @@ class Gate2AIVerifier:
                 validated.final_confidence_score,
                 validated.estimated_win_probability,
             )
+            if self._telemetry_bus is not None:
+                self._telemetry_bus.emit(
+                    venue=anomaly.venue.value,
+                    symbol=anomaly.symbol_or_market_id,
+                    strategy=anomaly.strategy_type.value,
+                    stage="GATE2_STEP2B",
+                    outcome="PASS" if passed else ("VETO" if validated.red_team_veto else "DROP"),
+                    direction=anomaly.proposed_direction.value,
+                    reason=validated.primary_catalyst_summary,
+                    metrics={
+                        "ev_r": validated.ev_r,
+                        "tier": validated.conviction_tier,
+                        "score": validated.final_confidence_score,
+                        "win_prob": validated.estimated_win_probability,
+                        "latency_ms": 0,
+                    },
+                    ts_utc=eval_now,
+                )
             return validated, passed
 
         assert self._router is not None
@@ -849,6 +887,18 @@ class Gate2AIVerifier:
                 anomaly.anomaly_id,
                 reason,
             )
+            if self._telemetry_bus is not None:
+                self._telemetry_bus.emit(
+                    venue=anomaly.venue.value,
+                    symbol=anomaly.symbol_or_market_id,
+                    strategy=anomaly.strategy_type.value,
+                    stage="GATE2_STEP2A",
+                    outcome="VETO",
+                    direction=anomaly.proposed_direction.value,
+                    reason=reason,
+                    metrics={"latency_ms": 0},
+                    ts_utc=eval_now,
+                )
             return vetoed, False
 
         # Record paid attempt BEFORE dispatching any HTTP call so failures count toward cooldown & 24h cap
@@ -936,6 +986,18 @@ class Gate2AIVerifier:
                 total_latency_ms,
                 err_msg,
             )
+            if self._telemetry_bus is not None:
+                self._telemetry_bus.emit(
+                    venue=anomaly.venue.value,
+                    symbol=anomaly.symbol_or_market_id,
+                    strategy=anomaly.strategy_type.value,
+                    stage="GATE2_STEP2A",
+                    outcome="VETO",
+                    direction=anomaly.proposed_direction.value,
+                    reason=err_msg,
+                    metrics={"latency_ms": total_latency_ms},
+                    ts_utc=eval_now,
+                )
             return vetoed, False
 
         short_circuit_veto = self.evaluate_step2a_hard_veto(
@@ -976,7 +1038,40 @@ class Gate2AIVerifier:
                 sc_latency_ms,
                 short_circuit_veto.red_team_flaws_detected,
             )
+            if self._telemetry_bus is not None:
+                flaw_text = (
+                    "; ".join(short_circuit_veto.red_team_flaws_detected[:2])
+                    if short_circuit_veto.red_team_flaws_detected
+                    else catalyst.primary_catalyst_summary
+                )
+                self._telemetry_bus.emit(
+                    venue=anomaly.venue.value,
+                    symbol=anomaly.symbol_or_market_id,
+                    strategy=anomaly.strategy_type.value,
+                    stage="GATE2_STEP2A",
+                    outcome="VETO",
+                    direction=anomaly.proposed_direction.value,
+                    reason=flaw_text,
+                    metrics={"latency_ms": sc_latency_ms},
+                    ts_utc=eval_now,
+                )
             return short_circuit_veto, False
+
+        if self._telemetry_bus is not None:
+            self._telemetry_bus.emit(
+                venue=anomaly.venue.value,
+                symbol=anomaly.symbol_or_market_id,
+                strategy=anomaly.strategy_type.value,
+                stage="GATE2_STEP2A",
+                outcome="PASS",
+                direction=anomaly.proposed_direction.value,
+                reason=catalyst.primary_catalyst_summary or "Step 2A hazard audit clear",
+                metrics={
+                    "catalyst_found": catalyst.catalyst_found,
+                    "latency_ms": step2a_latency_ms,
+                },
+                ts_utc=eval_now,
+            )
 
         validated: Optional[AIVerificationResultDTO] = None
         raw_json = ""
@@ -1096,6 +1191,18 @@ class Gate2AIVerifier:
                     total_latency_ms,
                     err_msg,
                 )
+                if self._telemetry_bus is not None:
+                    self._telemetry_bus.emit(
+                        venue=anomaly.venue.value,
+                        symbol=anomaly.symbol_or_market_id,
+                        strategy=anomaly.strategy_type.value,
+                        stage="GATE2_STEP2B",
+                        outcome="VETO",
+                        direction=anomaly.proposed_direction.value,
+                        reason=err_msg,
+                        metrics={"latency_ms": total_latency_ms},
+                        ts_utc=eval_now,
+                    )
                 return vetoed, False
 
         passed = self.passes_gate2(validated)
@@ -1135,6 +1242,35 @@ class Gate2AIVerifier:
                 validated.final_confidence_score,
                 validated.ai_latency_ms,
                 validated.red_team_flaws_detected,
+            )
+
+        if self._telemetry_bus is not None:
+            outcome_2b = "PASS" if passed else ("VETO" if validated.red_team_veto else "DROP")
+            reason_2b = (
+                validated.primary_catalyst_summary
+                if passed
+                else (
+                    "; ".join(validated.red_team_flaws_detected[:2])
+                    if validated.red_team_flaws_detected
+                    else f"tier={validated.conviction_tier} ev_r={validated.ev_r} score={validated.final_confidence_score}"
+                )
+            )
+            self._telemetry_bus.emit(
+                venue=anomaly.venue.value,
+                symbol=anomaly.symbol_or_market_id,
+                strategy=anomaly.strategy_type.value,
+                stage="GATE2_STEP2B",
+                outcome=outcome_2b,
+                direction=anomaly.proposed_direction.value,
+                reason=reason_2b,
+                metrics={
+                    "ev_r": validated.ev_r,
+                    "tier": validated.conviction_tier,
+                    "score": validated.final_confidence_score,
+                    "win_prob": validated.estimated_win_probability,
+                    "latency_ms": validated.ai_latency_ms,
+                },
+                ts_utc=eval_now,
             )
 
         return validated, passed

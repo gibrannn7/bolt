@@ -267,6 +267,16 @@ class Settings(BaseSettings):
         default="logs",
         alias="LOGS_DIR",
     )
+    telemetry_events_path: str = Field(
+        default="data/telemetry_events.jsonl",
+        alias="TELEMETRY_EVENTS_PATH",
+    )
+    telemetry_max_events: int = Field(
+        default=500,
+        ge=10,
+        le=5000,
+        alias="TELEMETRY_MAX_EVENTS",
+    )
     hyperliquid_allocation_pct: float = Field(
         default=0.70,
         alias="HYPERLIQUID_ALLOCATION_PCT",
