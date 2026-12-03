@@ -171,9 +171,18 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
   );
   const [selectedNode, setSelectedNode] = useState<NodeId | null>(null);
   const [isReplaying, setIsReplaying] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const replayTimersRef = useRef<number[]>([]);
   const beamSeqRef = useRef(0);
+
+  // 1-second tick for Gate 1 next-scan countdown pill
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const fireBeam = useCallback((ev: TelemetryEventItem) => {
     const mapped = mapEventToBeam(ev);
@@ -306,6 +315,25 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
     return null;
   }, [events]);
 
+  const nextScanCountdown = useMemo<{ label: string; scanning: boolean }>(() => {
+    const refEvent = latestHlScan ?? latestPmScan;
+    if (!refEvent || !refEvent.ts_utc) {
+      return { label: "NEXT SCAN --:--", scanning: false };
+    }
+    const lastMs = Date.parse(refEvent.ts_utc);
+    if (Number.isNaN(lastMs)) {
+      return { label: "NEXT SCAN --:--", scanning: false };
+    }
+    const remainingSec = Math.ceil((lastMs + 300_000 - nowMs) / 1000);
+    if (remainingSec <= 0) {
+      return { label: "SCANNING...", scanning: true };
+    }
+    const clamped = Math.min(300, remainingSec);
+    const mm = String(Math.floor(clamped / 60)).padStart(2, "0");
+    const ss = String(clamped % 60).padStart(2, "0");
+    return { label: `NEXT SCAN ${mm}:${ss}`, scanning: false };
+  }, [latestHlScan, latestPmScan, nowMs]);
+
   const hlEvalCount =
     typeof latestHlScan?.metrics?.evaluated_count === "number"
       ? latestHlScan.metrics.evaluated_count
@@ -393,7 +421,16 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             </span>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span
+            className={`px-2 py-0.5 border rounded-[2px] font-mono text-[10px] uppercase tracking-wider tabular-nums ${
+              nextScanCountdown.scanning
+                ? "border-[#D97706]/60 bg-[#D97706]/10 text-[#D97706]"
+                : "border-[#222832] bg-[#0A0C0F] text-[#848D97]"
+            }`}
+          >
+            {nextScanCountdown.label}
+          </span>
           <span className="font-mono text-[10px] text-[#848D97] tabular-nums">
             EVENTS: {events.length}
           </span>

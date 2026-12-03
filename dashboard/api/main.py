@@ -3,9 +3,10 @@ import json
 import logging
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncGenerator, Deque, Optional, Set
-from fastapi import FastAPI, HTTPException, Request
+from typing import Any, AsyncGenerator, Deque, Dict, Optional, Set
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 
@@ -13,8 +14,10 @@ from dashboard.api.auth import (
     DashboardConfig,
     install_access_log_redaction,
     verify_dashboard_token,
+    verify_websocket_token,
 )
 from dashboard.api.db_reader import ReadOnlyTelemetryReader
+from dashboard.api.market_relay import HyperliquidMarketRelay
 from dashboard.api.schemas import HealthResponse, SnapshotResponse
 
 logger = logging.getLogger("bolt.dashboard.api")
@@ -27,12 +30,14 @@ def create_app(
     web_dist_dir: Optional[Path] = None,
     sse_poll_interval_sec: float = 1.0,
     sse_pulse_interval_sec: float = 15.0,
+    market_relay: Optional[HyperliquidMarketRelay] = None,
+    relay_kwargs: Optional[Dict[str, Any]] = None,
 ) -> FastAPI:
     """
-    Creates the strictly READ-ONLY FastAPI telemetry sidecar application.
-    - Exposes ONLY GET routes (zero write/trade/halt capabilities).
-    - Protects `/api/v1/snapshot` and `/api/v1/stream` with Bearer / query token when
-      `DASHBOARD_ACCESS_TOKEN` is configured.
+    Creates the strictly READ-ONLY FastAPI telemetry sidecar application (BOLT v2.1.1).
+    - Exposes ONLY GET routes plus read-only push WebSocket `/api/v1/ws/market`.
+    - Protects `/api/v1/snapshot`, `/api/v1/stream`, and `/api/v1/ws/market` with
+      constant-time Bearer / query token check when `DASHBOARD_ACCESS_TOKEN` is set.
     - Serves pre-built static React production bundle from `dashboard/web/dist` at `/`.
     """
     install_access_log_redaction()
@@ -40,12 +45,31 @@ def create_app(
     reader = ReadOnlyTelemetryReader(cfg)
     dist_dir = (web_dist_dir or _DEFAULT_WEB_DIST).resolve()
 
+    if market_relay is not None:
+        relay = market_relay
+    else:
+        rk = dict(relay_kwargs or {})
+        relay = HyperliquidMarketRelay(
+            ws_url=cfg.hl_ws_url,
+            watchlist_symbols=cfg.watchlist_symbols,
+            open_symbols_provider=reader.get_open_position_symbols,
+            **rk,
+        )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        try:
+            yield
+        finally:
+            await relay.shutdown()
+
     app = FastAPI(
-        title="BOLT v2.1 Tactical Telemetry API (Read-Only)",
-        version="2.1.0",
+        title="BOLT v2.1.1 Tactical Telemetry API (Read-Only)",
+        version="2.1.1",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
 
     if cfg.cors_origins:
@@ -59,6 +83,7 @@ def create_app(
 
     app.state.config = cfg
     app.state.reader = reader
+    app.state.market_relay = relay
 
     @app.get("/api/v1/health", response_model=HealthResponse)
     async def get_health() -> HealthResponse:
@@ -77,8 +102,6 @@ def create_app(
             seen_order: Deque[str] = deque(maxlen=1200)
             seen_ids: Set[str] = set()
 
-            # Initialize tail cursor at current end of file so only live events stream
-            # (client fetches initial history from GET /api/v1/snapshot)
             last_offset = 0
             last_inode: Optional[int] = None
             ep = reader.events_path
@@ -140,6 +163,28 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.websocket("/api/v1/ws/market")
+    async def ws_market_relay(websocket: WebSocket) -> None:
+        if not verify_websocket_token(websocket, cfg.access_token):
+            await websocket.accept()
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+
+        await websocket.accept()
+        await relay.register_client(websocket)
+        try:
+            while True:
+                raw = await websocket.receive_text()
+                if raw.strip().lower() == "ping":
+                    await websocket.send_text("pong")
+                # Strictly read-only push channel: silently ignore all other client text
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            await relay.unregister_client(websocket)
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str) -> FileResponse:

@@ -318,6 +318,37 @@ class ReadOnlyTelemetryReader:
             logger.debug("[DEBUG] Telemetry tail read skipped: %s", exc)
             return [], last_offset, last_inode
 
+    def get_open_position_symbols(self) -> List[str]:
+        """
+        Reads distinct Hyperliquid symbols currently in OPEN status from read-only SQLite.
+        Used by the on-demand WebSocket market relay to track active positions dynamically.
+        """
+        try:
+            conn = self.open_readonly_connection()
+        except Exception:
+            return []
+        try:
+            trade_cols = self._get_table_columns(conn, "trades")
+            if "symbol_or_market_id" not in trade_cols or "status" not in trade_cols:
+                return []
+            if "venue" in trade_cols:
+                rows = conn.execute(
+                    "SELECT DISTINCT symbol_or_market_id FROM trades "
+                    "WHERE status = 'OPEN' AND venue = 'HYPERLIQUID' "
+                    "ORDER BY symbol_or_market_id ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT DISTINCT symbol_or_market_id FROM trades "
+                    "WHERE status = 'OPEN' ORDER BY symbol_or_market_id ASC"
+                ).fetchall()
+            return [str(r["symbol_or_market_id"]) for r in rows if r["symbol_or_market_id"]]
+        except Exception as exc:
+            logger.debug("[DEBUG] get_open_position_symbols skipped: %s", exc)
+            return []
+        finally:
+            conn.close()
+
     def compute_state_fingerprint(self) -> str:
         _, hb_age, _ = self.read_heartbeat()
         hb_bucket = (hb_age // 15) if hb_age is not None else -1

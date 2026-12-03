@@ -24,7 +24,7 @@ export const TokenGate: React.FC<TokenGateProps> = ({
       <div className="w-full max-w-md bg-[#111419] border border-[#222832] rounded-[3px]">
         <div className="px-5 py-3.5 bg-[#161B22] border-b border-[#222832] flex items-center justify-between">
           <span className="font-mono text-xs font-semibold tracking-wider text-[#E6EDF3]">
-            BOLT // v2.1 TELEMETRY
+            BOLT // v2.1.1 TELEMETRY
           </span>
           <span className="font-mono text-[10px] tracking-wider uppercase px-2 py-0.5 border border-[#30363D] bg-[#0A0C0F] text-[#848D97] rounded-[2px]">
             READ-ONLY

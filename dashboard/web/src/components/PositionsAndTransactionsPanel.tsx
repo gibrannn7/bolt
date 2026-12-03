@@ -1,17 +1,24 @@
 import React from "react";
-import type { OpenPositionItem, TransactionItem } from "../types/telemetry";
+import type {
+  LivePriceEntry,
+  OpenPositionItem,
+  TransactionItem,
+} from "../types/telemetry";
 import {
   formatDateTime,
   formatHoldDuration,
+  formatPct,
   formatPrice,
   formatUsd,
   shortStrategy,
   shortSymbol,
 } from "../lib/format";
+import { computeLivePositionMetrics } from "../lib/livePnl";
 
 interface PositionsAndTransactionsPanelProps {
   openPositions: OpenPositionItem[];
   recentTransactions: TransactionItem[];
+  livePrices: Record<string, LivePriceEntry>;
 }
 
 function computeRangeGeometry(pos: OpenPositionItem) {
@@ -33,7 +40,7 @@ function computeRangeGeometry(pos: OpenPositionItem) {
 
 export const PositionsAndTransactionsPanel: React.FC<
   PositionsAndTransactionsPanelProps
-> = ({ openPositions, recentTransactions }) => {
+> = ({ openPositions, recentTransactions, livePrices }) => {
   return (
     <section className="bg-[#111419] border border-[#222832] rounded-[3px] flex flex-col">
       {/* Open Positions Header */}
@@ -61,10 +68,35 @@ export const PositionsAndTransactionsPanel: React.FC<
               const { entryPct, mfeWidth, maeWidth } = computeRangeGeometry(pos);
               const isBull =
                 pos.direction === "LONG" || pos.direction === "BUY_YES";
+              const live = computeLivePositionMetrics(pos, livePrices);
+
+              const markFlashColor =
+                live?.flash === "up"
+                  ? "text-[#10B981]"
+                  : live?.flash === "down"
+                  ? "text-[#EF4444]"
+                  : "text-[#E6EDF3]";
+
+              const upnlColor = !live
+                ? "text-[#848D97]"
+                : live.unrealizedPnlUsd > 0
+                ? "text-[#10B981]"
+                : live.unrealizedPnlUsd < 0
+                ? "text-[#EF4444]"
+                : "text-[#E6EDF3]";
+
+              const cursorBg = !live
+                ? "bg-[#E6EDF3]"
+                : live.unrealizedPnlUsd > 0
+                ? "bg-[#10B981]"
+                : live.unrealizedPnlUsd < 0
+                ? "bg-[#EF4444]"
+                : "bg-[#E6EDF3]";
+
               return (
                 <div key={pos.order_id} className="p-3.5 space-y-2 bg-[#0A0C0F]/40">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 font-mono text-xs">
+                    <div className="flex items-center gap-2 font-mono text-xs flex-wrap">
                       <span
                         className={`px-1.5 py-0.5 text-[10px] rounded-[2px] border font-semibold ${
                           isBull
@@ -98,13 +130,55 @@ export const PositionsAndTransactionsPanel: React.FC<
                     </div>
                   </div>
 
-                  {/* SL <-> Entry <-> TP Visual Range Bar with MFE/MAE Progress */}
+                  {/* Live Mark Price, Unrealized PnL, R-Multiple & TP/SL Distance Strip */}
+                  {live && (
+                    <div className="px-2.5 py-1.5 bg-[#111419] border border-[#222832] rounded-[2px] flex flex-wrap items-center justify-between gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums">
+                      <div className="flex items-center gap-3 flex-wrap">
+                        <span>
+                          <span className="text-[#848D97] text-[10px] mr-1">MARK</span>
+                          <span
+                            className={`font-semibold transition-colors duration-200 ${markFlashColor}`}
+                          >
+                            {formatPrice(live.markPrice)}
+                          </span>
+                        </span>
+                        <span className={`font-semibold ${upnlColor}`}>
+                          {formatUsd(live.unrealizedPnlUsd, true)}{" "}
+                          <span className="text-[10px] font-normal">
+                            ({formatPct(live.unrealizedPnlPct, true)})
+                          </span>
+                        </span>
+                        {live.rMultiple !== null && (
+                          <span className={`text-[10px] font-semibold ${upnlColor}`}>
+                            {live.rMultiple >= 0 ? "+" : ""}
+                            {live.rMultiple.toFixed(2)}R
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-3 text-[10px] text-[#848D97]">
+                        <span>
+                          TO SL{" "}
+                          <span className="text-[#EF4444]">
+                            {live.distToSlPct.toFixed(2)}%
+                          </span>
+                        </span>
+                        <span>
+                          TO TP{" "}
+                          <span className="text-[#10B981]">
+                            {live.distToTpPct.toFixed(2)}%
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* SL <-> Entry <-> TP Visual Range Bar with MFE/MAE Progress + Live Mark Cursor */}
                   <div className="space-y-1">
-                    <div className="relative h-2 bg-[#161B22] border border-[#222832] rounded-[2px] overflow-hidden">
+                    <div className="relative h-2.5 bg-[#161B22] border border-[#222832] rounded-[2px] overflow-hidden">
                       {/* MAE crimson progress from Entry toward SL */}
                       {maeWidth > 0 && (
                         <div
-                          className="absolute top-0 bottom-0 bg-[#EF4444]/55"
+                          className="absolute top-0 bottom-0 bg-[#EF4444]/40"
                           style={{
                             left: `${Math.max(0, entryPct - maeWidth)}%`,
                             width: `${maeWidth}%`,
@@ -114,7 +188,7 @@ export const PositionsAndTransactionsPanel: React.FC<
                       {/* MFE emerald progress from Entry toward TP */}
                       {mfeWidth > 0 && (
                         <div
-                          className="absolute top-0 bottom-0 bg-[#10B981]/65"
+                          className="absolute top-0 bottom-0 bg-[#10B981]/45"
                           style={{
                             left: `${entryPct}%`,
                             width: `${mfeWidth}%`,
@@ -123,9 +197,22 @@ export const PositionsAndTransactionsPanel: React.FC<
                       )}
                       {/* Crisp Entry Anchor Hairline */}
                       <div
-                        className="absolute top-0 bottom-0 w-0.5 bg-[#E6EDF3]"
+                        className="absolute top-0 bottom-0 w-[1px] bg-[#848D97]"
                         style={{ left: `${entryPct}%` }}
                       />
+                      {/* Smooth GPU-translated 2px Live Mark Cursor */}
+                      {live && (
+                        <div className="absolute top-0 bottom-0 left-0 right-[2px] pointer-events-none">
+                          <div
+                            className="w-full h-full transition-transform duration-250 ease-out will-change-transform"
+                            style={{
+                              transform: `translateX(${live.cursorPct}%)`,
+                            }}
+                          >
+                            <div className={`w-[2px] h-full ${cursorBg}`} />
+                          </div>
+                        </div>
+                      )}
                     </div>
                     <div className="flex items-center justify-between font-mono text-[10px] tabular-nums">
                       <span className="text-[#EF4444]">

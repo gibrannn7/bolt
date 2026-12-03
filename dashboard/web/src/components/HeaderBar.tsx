@@ -1,10 +1,20 @@
-import React from "react";
-import type { StreamConnectionState, SummaryMetrics } from "../types/telemetry";
+import React, { useMemo } from "react";
+import type {
+  LivePriceEntry,
+  MarketFeedStatus,
+  OpenPositionItem,
+  StreamConnectionState,
+  SummaryMetrics,
+} from "../types/telemetry";
 import { formatAgeCompact, formatPct, formatUsd } from "../lib/format";
+import { computeTotalUnrealizedPnl } from "../lib/livePnl";
 
 interface HeaderBarProps {
   summary: SummaryMetrics;
+  openPositions: OpenPositionItem[];
+  livePrices: Record<string, LivePriceEntry>;
   streamState: StreamConnectionState;
+  wsFeedStatus: MarketFeedStatus;
   hasToken: boolean;
   onLock: () => void;
   onRefresh: () => void;
@@ -12,11 +22,31 @@ interface HeaderBarProps {
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
   summary,
+  openPositions,
+  livePrices,
   streamState,
+  wsFeedStatus,
   hasToken,
   onLock,
   onRefresh,
 }) => {
+  const { totalUnrealizedPnlUsd, liveOpenCount } = useMemo(
+    () => computeTotalUnrealizedPnl(openPositions, livePrices),
+    [openPositions, livePrices]
+  );
+
+  const hasLiveUpnl = liveOpenCount > 0;
+  const floatingEquityUsd = hasLiveUpnl
+    ? summary.equity_usd + totalUnrealizedPnlUsd
+    : summary.equity_usd;
+
+  const upnlColor =
+    totalUnrealizedPnlUsd > 0
+      ? "text-[#10B981]"
+      : totalUnrealizedPnlUsd < 0
+      ? "text-[#EF4444]"
+      : "text-[#848D97]";
+
   const pnlPositive = summary.cumulative_net_pnl_usd >= 0;
   const pnlColor =
     summary.cumulative_net_pnl_usd > 0
@@ -31,6 +61,22 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       : streamState === "RECONNECTING"
       ? "bg-[#D97706]"
       : "bg-[#EF4444]";
+
+  const wsDotColor =
+    wsFeedStatus === "LIVE"
+      ? "bg-[#10B981]"
+      : wsFeedStatus === "CONNECTING" || wsFeedStatus === "RECONNECTING"
+      ? "bg-[#D97706]"
+      : "bg-[#EF4444]";
+
+  const wsLabel =
+    wsFeedStatus === "LIVE"
+      ? "LIVE"
+      : wsFeedStatus === "CONNECTING"
+      ? "SYNC"
+      : wsFeedStatus === "RECONNECTING"
+      ? "RECONN"
+      : "OFF";
 
   const modeBadgeClass =
     summary.execution_mode === "FULL_AUTO"
@@ -52,7 +98,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <div className="flex items-center gap-2">
             <span className="inline-block w-1.5 h-4 bg-[#10B981] rounded-[1px]" />
             <span className="font-mono text-xs sm:text-sm font-semibold tracking-wider text-[#E6EDF3]">
-              BOLT // v2.1 TELEMETRY
+              BOLT // v2.1.1 TELEMETRY
             </span>
           </div>
           <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-[#30363D] bg-[#0A0C0F] text-[#848D97] rounded-[2px]">
@@ -73,10 +119,13 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums">
+        <div className="flex items-center gap-2.5 sm:gap-3 text-[11px] font-mono tabular-nums flex-wrap">
           <div className="flex items-center gap-1.5 text-[#848D97]">
             <span className={`inline-block w-2 h-2 rounded-full ${sseDotColor}`} />
-            <span className="text-[#E6EDF3]">{streamState}</span>
+            <span className="text-[#E6EDF3]">SSE:{streamState === "CONNECTED" ? "ON" : streamState}</span>
+            <span className="text-[#484F58]">|</span>
+            <span className={`inline-block w-2 h-2 rounded-full ${wsDotColor}`} />
+            <span className="text-[#E6EDF3]">WS:{wsLabel}</span>
             <span className="text-[#484F58]">|</span>
             <span
               className={
@@ -108,14 +157,29 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       {/* Compact 6-KPI Strip (6 cols desktop, 2x3 grid mobile) */}
       <div className="max-w-[1600px] mx-auto grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-x divide-y lg:divide-y-0 divide-[#222832]">
         <div className="px-3.5 py-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#848D97]">
-            EQUITY
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[#848D97]">
+              {hasLiveUpnl ? "FLOATING EQUITY" : "EQUITY"}
+            </span>
+            {hasLiveUpnl && (
+              <span
+                className={`font-mono text-[10px] font-semibold tabular-nums ${upnlColor}`}
+              >
+                uPnL {formatUsd(totalUnrealizedPnlUsd, true)}
+              </span>
+            )}
           </div>
           <div className="mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums text-[#E6EDF3]">
-            {formatUsd(summary.equity_usd)}
+            {formatUsd(floatingEquityUsd)}
           </div>
           <div className="text-[10px] font-mono tabular-nums text-[#848D97]">
             AVAIL {formatUsd(summary.available_margin_usd)}
+            {hasLiveUpnl && (
+              <span className="text-[#484F58]">
+                {" "}
+                | REAL {formatUsd(summary.equity_usd)}
+              </span>
+            )}
           </div>
         </div>
 

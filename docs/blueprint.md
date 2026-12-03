@@ -1,6 +1,6 @@
 # BOLT: Quantitative Microstructure & Adversarial AI Trading Engine
 
-# Architectural & Execution Blueprint (v2.1)
+# Architectural & Execution Blueprint (v2.1.1)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
@@ -634,18 +634,19 @@ When generating code for this repository, execute strictly in the following sequ
 
 ---
 
-## 10. REAL-TIME TACTICAL TELEMETRY SIDECAR (BOLT v2.1)
+## 10. REAL-TIME TACTICAL TELEMETRY SIDECAR & ON-DEMAND WS RELAY (BOLT v2.1.1)
 
-BOLT v2.1 adds a strictly read-only real-time pipeline visualizer and performance attribution dashboard designed to operate alongside `bolt_engine` on a 2GB RAM Linux VPS with zero impact on trading math or execution latency:
+BOLT v2.1.1 operates a strictly read-only real-time pipeline visualizer, performance attribution terminal, and on-demand Hyperliquid WebSocket market relay alongside `bolt_engine` on a 2GB RAM Linux VPS with zero impact on trading math or execution latency:
 
 1. **Non-Blocking Versioned Telemetry Emitter (`src/infrastructure/telemetry/event_bus.py`):**
    - `TelemetryEventBus` appends single-line `schema_version: "1.0"` JSON events (`GATE1_SCAN`, `GATE1_FILTER`, `SHIELD`, `GATE2_STEP2A`, `GATE2_STEP2B`, `GATE3_RISK`, `EXECUTION`) to `TELEMETRY_EVENTS_PATH` (default `data/telemetry_events.jsonl`) capped atomically at `TELEMETRY_MAX_EVENTS=500`.
    - Every `emit(...)` call is strictly fail-safe (swallows exceptions with debug logging, never raises into trading loops, < 1ms overhead).
-2. **Isolated Strictly Read-Only FastAPI Sidecar (`dashboard/api/`):**
+2. **Isolated Strictly Read-Only FastAPI Sidecar & On-Demand WS Market Relay (`dashboard/api/`):**
    - Opens SQLite via RFC 3986 URI `mode=ro` plus `PRAGMA query_only = ON;` and `PRAGMA busy_timeout = 3000;`, inspecting `PRAGMA table_info(...)` dynamically for forward/backward schema resilience.
-   - Exposes ONLY `GET` routes: `/api/v1/health`, `/api/v1/snapshot` (summary, equity curve, Top 10 Profit / Top 10 Loss leaderboards, strategy breakdown, 24h funnel, open positions, last 30 transactions, last 30 AI decisions, last 60 pipeline events), and `/api/v1/stream` (1.0s JSONL tailing SSE + 15s `snapshot_pulse` / proxy keepalive).
-   - Protects `/api/v1/snapshot` and `/api/v1/stream` with constant-time `DASHBOARD_ACCESS_TOKEN` verification (`Authorization: Bearer` header or `?token=` query param for EventSource SSE, automatically redacted from access logs).
-   - Receives ZERO exchange, LLM, or Telegram secrets in `docker-compose.yml` (`./data:/app/data:ro`, `192m` RAM limit, `127.0.0.1:8080` bind).
+   - Exposes ONLY `GET` routes (`/api/v1/health`, `/api/v1/snapshot`, `/api/v1/stream`) plus strictly read-only push WebSocket `WS /api/v1/ws/market` (replies `"pong"` to `"ping"`, ignores all other client input).
+   - **On-Demand `HyperliquidMarketRelay` (`dashboard/api/market_relay.py`):** Connects at most ONE upstream Hyperliquid WebSocket (`DASHBOARD_HL_WS_URL`, `allMids`) strictly while `>= 1` authenticated dashboard client is connected, and shuts down upstream automatically after a `15s` idle grace window when the last client disconnects. Filters strictly to `DASHBOARD_WATCHLIST_SYMBOLS` union `db_reader.get_open_position_symbols()` (refreshed every `10s`), coalesces changed prices every `500ms` into compact `market_tick` frames (plus immediate `market_snapshot` on connect), and maintains upstream ping/pong (`20s`/`10s`) with jittered exponential backoff (`1s..30s`).
+   - Protects `/api/v1/snapshot`, `/api/v1/stream`, and `WS /api/v1/ws/market` with constant-time `DASHBOARD_ACCESS_TOKEN` verification (`Authorization: Bearer` header or `?token=` query param, rejecting unauthorized WS clients with close code `4401` and automatically scrubbing `?token=` from HTTP and WebSocket access logs).
+   - Receives ZERO exchange, LLM, or Telegram secrets in `docker-compose.yml` (`./data:/app/data:ro`, `192m` RAM limit, `256m` memswap, `127.0.0.1:8080` bind) and can be rebuilt independently without restarting `bolt_engine` via `docker compose up -d --build --no-deps dashboard`.
 3. **Institutional Swiss-Quant Single-Page UI (`dashboard/web/`):**
    - Built with React 19 + TypeScript + Vite + Tailwind CSS v4 + `lightweight-charts` into a static production bundle served by FastAPI (zero Node.js at runtime; decoupled via `VITE_API_BASE_URL` for optional standalone Vercel hosting).
-   - Matte obsidian/graphite execution terminal with custom GPU-accelerated SVG laser flow (`PASS` emerald beams vs `DROP`/`VETO` crimson sink spurs), Replay Last Cycle control, inline Decision Inspector Drawer, baseline equity curve, Top 10 Profit/Loss leaderboard, open position SL/Entry/TP range bars, and minimal `401` sessionStorage token unlock gate.
+   - Matte obsidian/graphite execution terminal featuring live Watchlist Ticker Strip (`MarketTickerStrip`, pinning open positions first with adaptive precision and `350ms` directional micro-flashes), Floating Equity (`equity_usd + totalUnrealizedPnl`) + `WS` health indicator in `HeaderBar`, live Mark Price / uPnL / R-multiple / TP-SL distances and smooth GPU-translated Live Mark Cursor along open position `SL <-> Entry <-> TP` range bars, `NEXT SCAN MM:SS` countdown in `DecisionPipeline`, GPU-accelerated SVG laser flow, Replay Last Cycle control, inline Decision Inspector Drawer, baseline equity curve, Top 10 Profit/Loss leaderboard, and minimal `401`/`4401` sessionStorage token unlock gate.

@@ -171,3 +171,48 @@ export interface SnapshotResponse {
 }
 
 export type StreamConnectionState = "CONNECTED" | "RECONNECTING" | "OFFLINE";
+
+export type MarketFeedStatus =
+  | "IDLE"
+  | "CONNECTING"
+  | "LIVE"
+  | "RECONNECTING"
+  | "OFFLINE";
+
+export interface LivePriceWireEntry {
+  mid: number;
+  prev: number;
+  session_pct: number;
+}
+
+export interface LivePriceEntry extends LivePriceWireEntry {
+  flash: "up" | "down" | null;
+  updatedAtMs: number;
+}
+
+export interface MarketSnapshotMessage {
+  type: "market_snapshot";
+  ts_utc: string;
+  feed_status: MarketFeedStatus;
+  watchlist: string[];
+  open_symbols: string[];
+  prices: Record<string, LivePriceWireEntry>;
+}
+
+export interface MarketTickMessage {
+  type: "market_tick";
+  ts_utc: string;
+  feed_status: MarketFeedStatus;
+  prices: Record<string, LivePriceWireEntry>;
+}
+
+export interface MarketFeedStatusMessage {
+  type: "feed_status";
+  ts_utc: string;
+  feed_status: MarketFeedStatus;
+}
+
+export type MarketWsMessage =
+  | MarketSnapshotMessage
+  | MarketTickMessage
+  | MarketFeedStatusMessage;
