@@ -3,6 +3,7 @@ from decimal import Decimal
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 from src.domain.enums import (
+    BtcRegimeState,
     ExecutionMode,
     OrderStatus,
     SignalDirection,
@@ -256,6 +257,19 @@ class ApprovedOrderDTO(BaseModel):
         Decimal("1.00"),
         description="Dynamic risk multiplier applied to base equity risk",
     )
+    macro_theme: Optional[str] = Field(
+        None,
+        description="Normalized cross-venue macro theme key (e.g., BTC, ETH, SOL, MACRO_FED)",
+    )
+    quote_drift_pct: Optional[float] = Field(
+        None,
+        description="Signed post-Gate-2 live re-quote drift vs anomaly detection price (%)",
+    )
+    total_exec_delay_ms: Optional[int] = Field(
+        None,
+        ge=0,
+        description="Wall-clock delay in milliseconds from anomaly detection to execution",
+    )
 
 
 class AccountLedgerDTO(BaseModel):
@@ -355,6 +369,11 @@ class TradeRecordDTO(BaseModel):
     cloid: Optional[str] = None
     filled_units: Optional[Decimal] = None
     strategy_type: StrategyType = StrategyType.MOMENTUM_BREAKOUT
+    initial_stop_loss_price: Optional[Decimal] = None
+    ratchet_stage: int = 0
+    macro_theme: Optional[str] = None
+    quote_drift_pct: Optional[float] = None
+    total_exec_delay_ms: Optional[int] = None
 
 
 class PendingApprovalDTO(BaseModel):
@@ -447,3 +466,15 @@ class CircuitBreakerStateDTO(BaseModel):
     rolling_24h_pnl_usd: Decimal
     daily_drawdown_pct: float
     triggered_at_utc: Optional[datetime] = None
+
+
+class BtcMacroRegimeDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    state: BtcRegimeState = BtcRegimeState.NEUTRAL
+    btc_price: Optional[Decimal] = None
+    ema20_4h: Optional[Decimal] = None
+    ema50_4h: Optional[Decimal] = None
+    btc_6h_chg_pct: Optional[float] = None
+    btc_24h_chg_pct: Optional[float] = None
+    updated_at_utc: Optional[datetime] = None

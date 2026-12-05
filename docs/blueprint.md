@@ -1,6 +1,6 @@
 # BOLT: Quantitative Microstructure & Adversarial AI Trading Engine
 
-# Architectural & Execution Blueprint (v2.1.1)
+# Architectural & Execution Blueprint (v2.2)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
@@ -194,9 +194,16 @@ class ExecutionMode(str, Enum):
 class OrderStatus(str, Enum):
     OPEN = "OPEN"
     CLOSED_TP = "CLOSED_TP"
+    CLOSED_TP_TRAIL = "CLOSED_TP_TRAIL"
+    CLOSED_BE = "CLOSED_BE"
     CLOSED_SL = "CLOSED_SL"
     CLOSED_MANUAL = "CLOSED_MANUAL"
     CANCELLED = "CANCELLED"
+
+class BtcRegimeState(str, Enum):
+    SEVERE_BEAR = "SEVERE_BEAR"
+    NEUTRAL = "NEUTRAL"
+    SEVERE_BULL = "SEVERE_BULL"
 ```
 
 ```python
@@ -528,10 +535,11 @@ CREATE TABLE IF NOT EXISTS trades (
     symbol_or_market_id TEXT NOT NULL,
     execution_mode TEXT NOT NULL,
     direction TEXT NOT NULL,
-    status TEXT NOT NULL, -- OPEN, CLOSED_TP, CLOSED_SL, CLOSED_MANUAL, CANCELLED
+    status TEXT NOT NULL, -- OPEN, CLOSED_TP, CLOSED_TP_TRAIL, CLOSED_BE, CLOSED_SL, CLOSED_MANUAL, CANCELLED
     entry_price TEXT NOT NULL,
     exit_price TEXT,
     stop_loss_price TEXT NOT NULL,
+    initial_stop_loss_price TEXT,
     take_profit_price TEXT NOT NULL,
     position_size_usd TEXT NOT NULL,
     position_size_units TEXT NOT NULL,
@@ -546,6 +554,10 @@ CREATE TABLE IF NOT EXISTS trades (
     target_token_id TEXT,
     initial_atr_14 TEXT,
     trailing_be_activated INTEGER DEFAULT 0,
+    ratchet_stage INTEGER DEFAULT 0,
+    macro_theme TEXT,
+    quote_drift_pct REAL,
+    total_exec_delay_ms INTEGER,
     margin_locked_usd TEXT DEFAULT '0.0',
     sz_decimals INTEGER,
     tick_size TEXT DEFAULT '0.01',
@@ -634,19 +646,57 @@ When generating code for this repository, execute strictly in the following sequ
 
 ---
 
-## 10. REAL-TIME TACTICAL TELEMETRY SIDECAR & ON-DEMAND WS RELAY (BOLT v2.1.1)
+## 10. REAL-TIME TACTICAL TELEMETRY SIDECAR, ON-DEMAND POSITION CHARTS & BOLT v2.2 GUARDRAILS
 
-BOLT v2.1.1 operates a strictly read-only real-time pipeline visualizer, performance attribution terminal, and on-demand Hyperliquid WebSocket market relay alongside `bolt_engine` on a 2GB RAM Linux VPS with zero impact on trading math or execution latency:
+BOLT v2.2 preserves the mature 3-gate funnel, SQLite WAL persistence, zero-blocking telemetry ring buffer, read-only FastAPI sidecar, and `HyperliquidMarketRelay` WebSocket relay while adding surgical institutional risk precision, adaptive regime defense, execution realism, and on-demand position chart telemetry:
+
+### 10.1 BOLT v2.2 Surgical Engine Upgrades (`src/` & `main.py`)
+
+1. **Universal Hard Volatility-Adjusted Risk-Cap & Self-Calibrating Conviction Tiers:**
+   - Enforces deterministic hard risk caps across BOTH Hyperliquid and Polymarket: `TIER_1_HALF` = `1.00%` equity, `TIER_2_FULL` = `1.50%` equity, `TIER_3_HIGH` = `1.50%` (`1.00x`) locked while `closed_trades < 20` (`TIER3_MIN_TRADES_UNLOCK`) OR `rolling_mean_brier >= 0.22` (`TIER3_BRIER_UNLOCK_THRESHOLD`), automatically unlocking `1.875%` (`1.25x`) ONLY when `closed_trades >= 20` AND `rolling_mean_brier < 0.22`.
+   - **Hyperliquid Volatility Cliff Guard (`HL_MAX_SL_DISTANCE_PCT = 0.040`):** Rejects stops wider than `4.0%` both pre-Gate-2 (`$0` AI cost) and at Gate 3 (`WIDE_SL_VOLATILITY_REJECT`).
+   - **Portfolio Total Open-Risk Cap (`MAX_PORTFOLIO_OPEN_RISK_PCT = 0.045`):** Sums worst-case open SL risk across all active trades (ratcheted BE positions count as `$0` downside risk). Scales down cleanly when remaining room `>= 0.75%` equity; drops at Gate 3 with `PORTFOLIO_RISK_CAP_REACHED` (`drop_code="RISK_CAP"`) when `< 0.75%`.
+2. **Two-Stage Stepped Ratchet SL & `CLOSED_BE` / `CLOSED_TP_TRAIL` Accounting:**
+   - **Engine A (`MOMENTUM_BREAKOUT`, TP `2.0R`):** Step 1 at `>= +1.25R` moves SL to `entry +/- 0.10R` (`ratchet_stage=1`); Step 2 at `>= +1.60R` moves SL to `entry +/- 0.80R` (`ratchet_stage=2`).
+   - **Engine B (`MEAN_REVERSION_SQUEEZE`):** Step 1 at `>= +1.00R` moves SL to `entry +/- 0.10R` (`ratchet_stage=1`); Step 2 at `>= +1.35R` moves SL to `entry +/- 0.65R` (`ratchet_stage=2`).
+   - Strictly monotonic (never widens SL). Closing on Step 1 SL classifies `CLOSED_BE` (`TRAILING_BE_HIT`), excluding it from `actual_outcome=0` Brier penalty (`actual_outcome=NULL`, `brier_score_component=NULL`) and win-rate denominator (`W / L / BE`). Closing on Step 2 profit-locked SL classifies `CLOSED_TP_TRAIL` (`TRAILING_PROFIT_LOCK_HIT`, `actual_outcome=1`).
+3. **Polymarket Institutional Guardrails & Cross-Venue Correlation Lock (`CORR_LOCK`):**
+   - Rejects `entry_price > 0.58` (`PM_MAX_ENTRY_PRICE`) or implied `(TP - Entry) / (Entry - SL) < 0.45` (`PM_MIN_RR_RATIO`) pre-Gate-2 (`$0` AI cost) and at Gate 3.
+   - Keeps wide `-75%` binary SL while sizing stake by dollar risk (`min(kelly, risk_usd / sl_distance_pct, equity * 0.03)`) with small-account 5-share floor strictly bounded `<= 2.0%` risk & `<= 3.0%` stake.
+   - Expands sports/eSports/pop-culture blacklist (`counter-strike`, `cs2`, `dota`, `valorant`, `league of legends`, `bo3`, `bo5`, `nba`, `nfl`, `mlb`, `nhl`, `ufc`, `premier league`, `champions league`, `oscars`, `grammy`, `tweet`, `mention`).
+   - Enforces `240m` adaptive cooldown (`PM_STALE_COOLDOWN_MINUTES=240`) on Polymarket markets rejected by `step2a-short-circuit`.
+   - **Cross-Venue Macro Theme Correlation Lock (`CORR_LOCK`):** Rule A permits max `1` active Polymarket position per normalized macro theme (`BTC`, `ETH`, `SOL`, `MACRO_FED`, etc.); Rule B permits max `2` concurrent same-direction crypto/macro bets across HL + PM combined.
+4. **Adaptive BTC Higher-Timeframe Regime Filter (`REGIME_STATUS`):**
+   - 1 cached BTC `1h` fetch per 5-minute scan aggregated into UTC-aligned `4h` candles computes `EMA20_4H`, `EMA50_4H`, and `6h`/`24h` `%` changes:
+     - `SEVERE_BEAR`: `BTC < EMA20_4H` AND (`6h <= -3.0%` OR `24h <= -5.0%`) -> blocks `MOMENTUM_BREAKOUT LONG` pre-Gate-2 (`REGIME_COUNTER_TREND_BLOCK`), permits `MEAN_REVERSION_SQUEEZE LONG` at `0.5x` risk, leaves `SHORT` unrestricted.
+     - `SEVERE_BULL`: `BTC > EMA20_4H` AND (`6h >= +3.0%` OR `24h >= +5.0%`) -> symmetric block on `MOMENTUM_BREAKOUT SHORT`, `0.5x` on `MEAN_REVERSION_SQUEEZE SHORT`, `LONG` unrestricted.
+     - `NEUTRAL`: all other conditions -> unrestricted (`1.0x`).
+   - Emits `REGIME_STATUS` telemetry event every scan cycle.
+5. **Parallel Gate-2 Concurrency & Live Re-Quote Max-Chase Guard:**
+   - `process_anomalies_batch()` performs atomic Pre-Gate-2 Cost Shield & quota reservation under `self._quota_lock`, fans out Gate 2 evaluations concurrently via `asyncio.gather` bounded by `asyncio.Semaphore(3)`, and serializes Gate 3 Risk + Correlation Lock + Live Re-Quote + Execution under `self._funnel_lock`.
+   - Immediately post-Gate-2, fetches a fresh execution quote (`execution_quote_price`): aborts (`STALE_PRICE_ABORT`, `drop_code="STALE_PRICE"`) if HL adverse drift exceeds `min(0.30 * init_sl_pct, 0.006)` (`MAX_CHASE_DRIFT_R=0.30`, `MAX_CHASE_DRIFT_PCT=0.006`) or PM adverse drift exceeds `$0.03` / breaks max entry or min R:R; otherwise fills realistically at the fresh quote, rebases SL/TP around the actual fill, and persists `quote_drift_pct` and `total_exec_delay_ms`.
+
+### 10.2 Real-Time Tactical Telemetry Sidecar & On-Demand Position Charts (`dashboard/`)
 
 1. **Non-Blocking Versioned Telemetry Emitter (`src/infrastructure/telemetry/event_bus.py`):**
-   - `TelemetryEventBus` appends single-line `schema_version: "1.0"` JSON events (`GATE1_SCAN`, `GATE1_FILTER`, `SHIELD`, `GATE2_STEP2A`, `GATE2_STEP2B`, `GATE3_RISK`, `EXECUTION`) to `TELEMETRY_EVENTS_PATH` (default `data/telemetry_events.jsonl`) capped atomically at `TELEMETRY_MAX_EVENTS=500`.
-   - Every `emit(...)` call is strictly fail-safe (swallows exceptions with debug logging, never raises into trading loops, < 1ms overhead).
-2. **Isolated Strictly Read-Only FastAPI Sidecar & On-Demand WS Market Relay (`dashboard/api/`):**
-   - Opens SQLite via RFC 3986 URI `mode=ro` plus `PRAGMA query_only = ON;` and `PRAGMA busy_timeout = 3000;`, inspecting `PRAGMA table_info(...)` dynamically for forward/backward schema resilience.
-   - Exposes ONLY `GET` routes (`/api/v1/health`, `/api/v1/snapshot`, `/api/v1/stream`) plus strictly read-only push WebSocket `WS /api/v1/ws/market` (replies `"pong"` to `"ping"`, ignores all other client input).
-   - **On-Demand `HyperliquidMarketRelay` (`dashboard/api/market_relay.py`):** Connects at most ONE upstream Hyperliquid WebSocket (`DASHBOARD_HL_WS_URL`, `allMids`) strictly while `>= 1` authenticated dashboard client is connected, and shuts down upstream automatically after a `15s` idle grace window when the last client disconnects. Filters strictly to `DASHBOARD_WATCHLIST_SYMBOLS` union `db_reader.get_open_position_symbols()` (refreshed every `10s`), coalesces changed prices every `500ms` into compact `market_tick` frames (plus immediate `market_snapshot` on connect), and maintains upstream ping/pong (`20s`/`10s`) with jittered exponential backoff (`1s..30s`).
-   - Protects `/api/v1/snapshot`, `/api/v1/stream`, and `WS /api/v1/ws/market` with constant-time `DASHBOARD_ACCESS_TOKEN` verification (`Authorization: Bearer` header or `?token=` query param, rejecting unauthorized WS clients with close code `4401` and automatically scrubbing `?token=` from HTTP and WebSocket access logs).
-   - Receives ZERO exchange, LLM, or Telegram secrets in `docker-compose.yml` (`./data:/app/data:ro`, `192m` RAM limit, `256m` memswap, `127.0.0.1:8080` bind) and can be rebuilt independently without restarting `bolt_engine` via `docker compose up -d --build --no-deps dashboard`.
+   - Appends single-line `schema_version: "1.0"` JSON events (`GATE1_SCAN`, `GATE1_FILTER`, `REGIME_STATUS`, `SHIELD`, `GATE2_STEP2A`, `GATE2_STEP2B`, `GATE3_RISK`, `EXECUTION`) to `TELEMETRY_EVENTS_PATH` capped atomically at `TELEMETRY_MAX_EVENTS=500`.
+2. **Isolated Strictly Read-Only FastAPI Sidecar (`dashboard/api/`):**
+   - Opens SQLite via RFC 3986 URI `mode=ro` plus `PRAGMA query_only = ON;` and `PRAGMA busy_timeout = 3000;`, dynamically inspecting `PRAGMA table_info(...)` for schema resilience.
+   - Exposes ONLY `GET` routes (`/api/v1/health`, `/api/v1/overview`, `/api/v1/snapshot`, `/api/v1/positions/{order_id}/candles`, `/api/v1/stream`) plus strictly read-only push WebSocket `WS /api/v1/ws/market`.
+   - **On-Demand Position Candles (`dashboard/api/position_candles.py`):** Reads position metadata from `?mode=ro` SQLite, fetches up to `60` (`10..120`) Hyperliquid candles (`5m`/`15m`/`1h`) on-demand via stdlib `urllib.request` with an in-memory `30s` TTL LRU cache (max 10 entries, zero disk writes, zero background polling), computes exact `ratchet_step1_price` & `ratchet_step2_price`, and falls back cleanly to `chart_mode: "BINARY_BRACKET"` (plus `pm_market_snapshots` points) for Polymarket positions.
+   - **Guardrail Overview (`GET /api/v1/overview`):** Exposes `circuit_breaker` (`active`, `reason`, `resume_at_utc`), `btc_regime` (`state`, `btc_6h_chg_pct`, `btc_24h_chg_pct`), `portfolio_open_risk_usd`, `portfolio_max_risk_usd`, `closed_be_count`, `closed_tp_trail_count`, and BE-excluded `win_rate_pct`.
+   - **On-Demand `HyperliquidMarketRelay` (`dashboard/api/market_relay.py`):** Connects at most ONE upstream Hyperliquid WebSocket strictly while `>= 1` authenticated browser client is connected, closing automatically `15s` after the last disconnect.
+   - Enforces constant-time `DASHBOARD_ACCESS_TOKEN` verification on all protected endpoints and WS (`401`/`4401`), scrubs `?token=` from access logs, receives ZERO exchange/LLM/Telegram secrets, and stays inside `192m` RAM (`./data:/app/data:ro`, `127.0.0.1:8080`).
 3. **Institutional Swiss-Quant Single-Page UI (`dashboard/web/`):**
-   - Built with React 19 + TypeScript + Vite + Tailwind CSS v4 + `lightweight-charts` into a static production bundle served by FastAPI (zero Node.js at runtime; decoupled via `VITE_API_BASE_URL` for optional standalone Vercel hosting).
-   - Matte obsidian/graphite execution terminal featuring live Watchlist Ticker Strip (`MarketTickerStrip`, pinning open positions first with adaptive precision and `350ms` directional micro-flashes), Floating Equity (`equity_usd + totalUnrealizedPnl`) + `WS` health indicator in `HeaderBar`, live Mark Price / uPnL / R-multiple / TP-SL distances and smooth GPU-translated Live Mark Cursor along open position `SL <-> Entry <-> TP` range bars, `NEXT SCAN MM:SS` countdown in `DecisionPipeline`, GPU-accelerated SVG laser flow, Replay Last Cycle control, inline Decision Inspector Drawer, baseline equity curve, Top 10 Profit/Loss leaderboard, and minimal `401`/`4401` sessionStorage token unlock gate.
+   - Matte obsidian/graphite execution terminal featuring:
+     - Click-to-inspect `PositionChartDrawer.tsx` (pure SVG candlesticks + TP / Ratchet S2 / BE Trigger / Entry / Active SL / 500ms Live Mark tracker overlays, `5m`/`15m`/`1h` switcher, `ESC` close, Polymarket `BINARY_BRACKET` mode).
+     - Conditional crimson Circuit Breaker alert banner with live 1-second resume countdown directly below `MarketTickerStrip`.
+     - Compact `REGIME: NEUTRAL/BEAR/BULL` and `RISK: $X.XX / $4.50` badges plus `W / L / BE` win-rate breakdown in `HeaderBar.tsx`.
+     - Explicit Gate 3 Risk `PASS / DROP` counters and drop codes (`CORR_LOCK`, `WIDE_SL`, `RISK_CAP`, `STALE_PRICE`) on `DecisionPipeline.tsx`.
+     - `"Remember this device"` (`localStorage` checked by default, `sessionStorage` when unchecked) in `TokenGate.tsx` with instant `LOCK` clear in `HeaderBar.tsx`.
+
+### 10.3 Clean v2.0-Baseline Archive & BOLT v2.2 VPS Deployment
+
+1. Export the final v2.0 audit report (`docker compose exec bolt python scripts/export_audit_report.py --db data/bolt.db --out reports/bolt_v20_baseline_final.csv`).
+2. Stop both containers (`docker compose down`) and archive the baseline ledger (`mkdir -p data/archive_v20 && mv data/bolt.db* data/telemetry_events.jsonl data/archive_v20/`), or leave `data/bolt.db` in place for automatic backward-compatible SQLite column migration.
+3. Pull BOLT v2.2 (`git pull`), add the v2.2 guardrail defaults from `.env.example` into `.env`, and rebuild/start both containers (`docker compose up -d --build`).

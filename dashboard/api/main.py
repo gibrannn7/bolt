@@ -5,8 +5,8 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncGenerator, Deque, Dict, Optional, Set
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from typing import Any, AsyncGenerator, Callable, Deque, Dict, List, Optional, Set
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 
@@ -18,7 +18,13 @@ from dashboard.api.auth import (
 )
 from dashboard.api.db_reader import ReadOnlyTelemetryReader
 from dashboard.api.market_relay import HyperliquidMarketRelay
-from dashboard.api.schemas import HealthResponse, SnapshotResponse
+from dashboard.api.position_candles import ALLOWED_INTERVAL_MS, PositionCandleCache
+from dashboard.api.schemas import (
+    HealthResponse,
+    OverviewResponse,
+    PositionCandlesResponse,
+    SnapshotResponse,
+)
 
 logger = logging.getLogger("bolt.dashboard.api")
 
@@ -32,17 +38,25 @@ def create_app(
     sse_pulse_interval_sec: float = 15.0,
     market_relay: Optional[HyperliquidMarketRelay] = None,
     relay_kwargs: Optional[Dict[str, Any]] = None,
+    candle_fetcher: Optional[Callable[[str, str, int, int], List[Dict[str, Any]]]] = None,
 ) -> FastAPI:
     """
-    Creates the strictly READ-ONLY FastAPI telemetry sidecar application (BOLT v2.1.1).
+    Creates the strictly READ-ONLY FastAPI telemetry sidecar application (BOLT v2.2).
     - Exposes ONLY GET routes plus read-only push WebSocket `/api/v1/ws/market`.
-    - Protects `/api/v1/snapshot`, `/api/v1/stream`, and `/api/v1/ws/market` with
-      constant-time Bearer / query token check when `DASHBOARD_ACCESS_TOKEN` is set.
+    - Protects `/api/v1/snapshot`, `/api/v1/overview`, `/api/v1/positions/{order_id}/candles`,
+      `/api/v1/stream`, and `/api/v1/ws/market` with constant-time Bearer / query token check
+      when `DASHBOARD_ACCESS_TOKEN` is set.
     - Serves pre-built static React production bundle from `dashboard/web/dist` at `/`.
     """
     install_access_log_redaction()
     cfg = config or DashboardConfig.from_env()
     reader = ReadOnlyTelemetryReader(cfg)
+    candle_cache = PositionCandleCache(
+        hl_info_url=cfg.hl_info_url,
+        ttl_sec=30.0,
+        max_entries=10,
+        fetch_fn=candle_fetcher,
+    )
     dist_dir = (web_dist_dir or _DEFAULT_WEB_DIST).resolve()
 
     if market_relay is not None:
@@ -64,8 +78,8 @@ def create_app(
             await relay.shutdown()
 
     app = FastAPI(
-        title="BOLT v2.1.1 Tactical Telemetry API (Read-Only)",
-        version="2.1.1",
+        title="BOLT v2.2 Tactical Telemetry API (Read-Only)",
+        version="2.2.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -84,15 +98,61 @@ def create_app(
     app.state.config = cfg
     app.state.reader = reader
     app.state.market_relay = relay
+    app.state.candle_cache = candle_cache
 
     @app.get("/api/v1/health", response_model=HealthResponse)
     async def get_health() -> HealthResponse:
         return await asyncio.to_thread(reader.read_health)
 
+    @app.get("/api/v1/overview", response_model=OverviewResponse)
+    async def get_overview(request: Request) -> OverviewResponse:
+        verify_dashboard_token(request, cfg.access_token)
+        return await asyncio.to_thread(reader.build_overview)
+
     @app.get("/api/v1/snapshot", response_model=SnapshotResponse)
     async def get_snapshot(request: Request) -> SnapshotResponse:
         verify_dashboard_token(request, cfg.access_token)
         return await asyncio.to_thread(reader.build_snapshot)
+
+    @app.get(
+        "/api/v1/positions/{order_id}/candles",
+        response_model=PositionCandlesResponse,
+    )
+    async def get_position_candles(
+        order_id: str,
+        request: Request,
+        interval: str = Query(default="15m"),
+        limit: int = Query(default=60, ge=10, le=120),
+    ) -> PositionCandlesResponse:
+        verify_dashboard_token(request, cfg.access_token)
+        if interval not in ALLOWED_INTERVAL_MS:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid interval. Supported intervals: 5m, 15m, 1h",
+            )
+        pos = await asyncio.to_thread(reader.get_position_for_chart, order_id)
+        if pos is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Position not found for order_id={order_id}",
+            )
+        pm_points = (
+            await asyncio.to_thread(
+                reader.read_pm_price_points,
+                str(pos["symbol"]),
+                str(pos["direction"]),
+                limit,
+            )
+            if pos["venue"] != "HYPERLIQUID"
+            else []
+        )
+        return await asyncio.to_thread(
+            candle_cache.build_position_candles,
+            pos,
+            pm_points,
+            interval=interval,
+            limit=limit,
+        )
 
     @app.get("/api/v1/stream")
     async def stream_telemetry(request: Request) -> StreamingResponse:

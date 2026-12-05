@@ -79,6 +79,12 @@ class Settings(BaseSettings):
         default=Decimal("0.35"),
         alias="MAX_MARGIN_ALLOCATION_PER_TRADE_PCT",
     )
+    max_portfolio_open_risk_pct: Decimal = Field(
+        default=Decimal("0.045"),
+        gt=Decimal("0"),
+        lt=Decimal("1"),
+        alias="MAX_PORTFOLIO_OPEN_RISK_PCT",
+    )
     max_concurrent_open_positions: int = Field(
         default=3,
         alias="MAX_CONCURRENT_OPEN_POSITIONS",
@@ -87,6 +93,11 @@ class Settings(BaseSettings):
         default=90,
         ge=5,
         alias="ANOMALY_COOLDOWN_MINUTES",
+    )
+    pm_stale_cooldown_minutes: int = Field(
+        default=240,
+        ge=30,
+        alias="PM_STALE_COOLDOWN_MINUTES",
     )
     extreme_breakout_min_cooldown_minutes: int = Field(
         default=30,
@@ -144,6 +155,12 @@ class Settings(BaseSettings):
         gt=Decimal("0"),
         alias="HL_SL_ATR_MULTIPLIER",
     )
+    hl_max_sl_distance_pct: Decimal = Field(
+        default=Decimal("0.040"),
+        gt=Decimal("0"),
+        lt=Decimal("1"),
+        alias="HL_MAX_SL_DISTANCE_PCT",
+    )
     tp_sl_ratio: Decimal = Field(
         default=Decimal("2.0"),
         gt=Decimal("0"),
@@ -155,12 +172,12 @@ class Settings(BaseSettings):
         alias="TP_SL_RATIO_MEAN_REV",
     )
     trailing_be_multiplier: Decimal = Field(
-        default=Decimal("1.80"),
+        default=Decimal("1.25"),
         gt=Decimal("0"),
         alias="TRAILING_BE_MULTIPLIER",
     )
     trailing_be_multiplier_mean_rev: Decimal = Field(
-        default=Decimal("1.25"),
+        default=Decimal("1.00"),
         gt=Decimal("0"),
         alias="TRAILING_BE_MULTIPLIER_MEAN_REV",
     )
@@ -168,6 +185,28 @@ class Settings(BaseSettings):
         default=18,
         ge=1,
         alias="HL_MAX_HOLD_HOURS_STAGNANT",
+    )
+    max_chase_drift_r: Decimal = Field(
+        default=Decimal("0.30"),
+        gt=Decimal("0"),
+        alias="MAX_CHASE_DRIFT_R",
+    )
+    max_chase_drift_pct: Decimal = Field(
+        default=Decimal("0.006"),
+        gt=Decimal("0"),
+        lt=Decimal("1"),
+        alias="MAX_CHASE_DRIFT_PCT",
+    )
+    tier3_brier_unlock_threshold: float = Field(
+        default=0.22,
+        gt=0.0,
+        lt=1.0,
+        alias="TIER3_BRIER_UNLOCK_THRESHOLD",
+    )
+    tier3_min_trades_unlock: int = Field(
+        default=20,
+        ge=1,
+        alias="TIER3_MIN_TRADES_UNLOCK",
     )
     polymarket_private_key: SecretStr = Field(
         default=SecretStr(""),
@@ -192,6 +231,17 @@ class Settings(BaseSettings):
         gt=Decimal("0"),
         lt=Decimal("1"),
         alias="POLYMARKET_MIN_EDGE",
+    )
+    pm_max_entry_price: Decimal = Field(
+        default=Decimal("0.58"),
+        gt=Decimal("0"),
+        lt=Decimal("1"),
+        alias="PM_MAX_ENTRY_PRICE",
+    )
+    pm_min_rr_ratio: Decimal = Field(
+        default=Decimal("0.45"),
+        ge=Decimal("0"),
+        alias="PM_MIN_RR_RATIO",
     )
     custom_dns_doh_url: str = Field(
         default="https://cloudflare-dns.com/dns-query",

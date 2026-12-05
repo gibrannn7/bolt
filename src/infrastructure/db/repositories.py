@@ -18,6 +18,7 @@ from src.domain.dtos import (
     TradeRecordDTO,
 )
 from src.domain.enums import (
+    CLOSED_ORDER_STATUSES,
     ExecutionMode,
     OrderStatus,
     SignalDirection,
@@ -1162,9 +1163,10 @@ class AnomalyRepository:
         venue: Optional[VenueType] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Returns the most recent Gate 2 evaluation timestamp and trigger 15m candle close
-        timestamp for `symbol_or_market_id` (optionally scoped by `venue`) so Pre-Gate-2
-        can enforce both hard extreme-breakout cooldowns and same-candle anti-duplicate locks.
+        Returns the most recent Gate 2 evaluation timestamp, trigger 15m candle close
+        timestamp, and whether the rejection was a Step 2A stale/short-circuit veto
+        so Pre-Gate-2 can enforce extreme-breakout locks, same-candle locks, and
+        adaptive 240m stale-freshness cooldowns on Polymarket.
         """
         async with self._client.session() as conn:
             if venue is not None:
@@ -1172,7 +1174,10 @@ class AnomalyRepository:
                     """
                     SELECT
                         COALESCE(v.evaluated_at_utc, a.timestamp_utc) AS eval_ts,
-                        a.trigger_candle_close_ts_ms
+                        a.trigger_candle_close_ts_ms,
+                        v.primary_catalyst_summary,
+                        v.raw_json_response,
+                        v.red_team_veto
                     FROM anomalies a
                     INNER JOIN ai_verifications v ON a.anomaly_id = v.anomaly_id
                     WHERE a.venue = ?
@@ -1187,7 +1192,10 @@ class AnomalyRepository:
                     """
                     SELECT
                         COALESCE(v.evaluated_at_utc, a.timestamp_utc) AS eval_ts,
-                        a.trigger_candle_close_ts_ms
+                        a.trigger_candle_close_ts_ms,
+                        v.primary_catalyst_summary,
+                        v.raw_json_response,
+                        v.red_team_veto
                     FROM anomalies a
                     INNER JOIN ai_verifications v ON a.anomaly_id = v.anomaly_id
                     WHERE a.symbol_or_market_id = ?
@@ -1200,6 +1208,13 @@ class AnomalyRepository:
             await cursor.close()
             if row is None or not row["eval_ts"]:
                 return None
+            raw_json = str(row["raw_json_response"] or "")
+            summary_txt = str(row["primary_catalyst_summary"] or "")
+            is_short_circuit = (
+                '"step2a-short-circuit"' in raw_json
+                or "step2a-short-circuit" in raw_json.lower()
+                or "step 2a hard-veto short-circuit" in summary_txt.lower()
+            )
             return {
                 "evaluated_at_utc": parse_utc_iso(str(row["eval_ts"])),
                 "trigger_candle_close_ts_ms": (
@@ -1207,6 +1222,8 @@ class AnomalyRepository:
                     if row["trigger_candle_close_ts_ms"] is not None
                     else None
                 ),
+                "is_step2a_short_circuit": is_short_circuit,
+                "red_team_veto": bool(int(row["red_team_veto"] or 0)),
             }
 
     @staticmethod
@@ -1601,6 +1618,13 @@ class TradeRepository:
             trade.cloid,
             str(trade.filled_units) if trade.filled_units is not None else None,
             trade.strategy_type.value,
+            str(trade.initial_stop_loss_price)
+            if trade.initial_stop_loss_price is not None
+            else str(trade.stop_loss_price),
+            int(trade.ratchet_stage),
+            trade.macro_theme,
+            float(trade.quote_drift_pct) if trade.quote_drift_pct is not None else None,
+            int(trade.total_exec_delay_ms) if trade.total_exec_delay_ms is not None else None,
         )
         sql = """
             INSERT OR REPLACE INTO trades (
@@ -1637,8 +1661,13 @@ class TradeRepository:
                 tp_order_id,
                 cloid,
                 filled_units,
-                strategy_type
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                strategy_type,
+                initial_stop_loss_price,
+                ratchet_stage,
+                macro_theme,
+                quote_drift_pct,
+                total_exec_delay_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         if conn is not None:
             await conn.execute(sql, params)
@@ -1685,6 +1714,7 @@ class TradeRepository:
         new_stop_loss: Decimal,
         trailing_be_activated: Optional[bool] = None,
         sl_order_id: Optional[str] = None,
+        ratchet_stage: Optional[int] = None,
     ) -> None:
         async with self._client.session() as conn:
             sets = ["stop_loss_price = ?"]
@@ -1695,6 +1725,9 @@ class TradeRepository:
             if sl_order_id is not None:
                 sets.append("sl_order_id = ?")
                 params.append(sl_order_id)
+            if ratchet_stage is not None:
+                sets.append("ratchet_stage = ?")
+                params.append(int(ratchet_stage))
             params.append(order_id)
             await conn.execute(
                 f"UPDATE trades SET {', '.join(sets)} WHERE order_id = ?",
@@ -1810,12 +1843,9 @@ class TradeRepository:
         after_closed_at_utc_iso: Optional[str] = None,
         since_utc_iso: Optional[str] = None,
     ) -> List[TradeRecordDTO]:
-        clauses = ["status IN (?, ?, ?)"]
-        params: List[Any] = [
-            OrderStatus.CLOSED_TP.value,
-            OrderStatus.CLOSED_SL.value,
-            OrderStatus.CLOSED_MANUAL.value,
-        ]
+        placeholders = ", ".join("?" for _ in CLOSED_ORDER_STATUSES)
+        clauses = [f"status IN ({placeholders})"]
+        params: List[Any] = [s.value for s in CLOSED_ORDER_STATUSES]
         if after_closed_at_utc_iso is not None:
             clauses.append("closed_at_utc > ?")
             params.append(normalize_iso_cutoff(after_closed_at_utc_iso))
@@ -1848,14 +1878,11 @@ class TradeRepository:
         and current consecutive loss streak for Step 2A episodic post-mortem memory.
         """
         safe_limit = max(1, int(limit))
-        closed_statuses = (
-            OrderStatus.CLOSED_TP.value,
-            OrderStatus.CLOSED_SL.value,
-            OrderStatus.CLOSED_MANUAL.value,
-        )
+        closed_statuses = tuple(s.value for s in CLOSED_ORDER_STATUSES)
+        placeholders = ", ".join("?" for _ in closed_statuses)
         async with self._client.session() as conn:
             cursor = await conn.execute(
-                """
+                f"""
                 SELECT
                     t.symbol_or_market_id,
                     t.venue,
@@ -1869,7 +1896,7 @@ class TradeRepository:
                     a.funding_rate_hourly
                 FROM trades t
                 LEFT JOIN anomalies a ON a.anomaly_id = t.anomaly_id
-                WHERE t.status IN (?, ?, ?)
+                WHERE t.status IN ({placeholders})
                 ORDER BY t.closed_at_utc DESC, t.rowid DESC
                 LIMIT ?
                 """,
@@ -1879,10 +1906,10 @@ class TradeRepository:
             await cursor.close()
 
             stats_cur = await conn.execute(
-                """
-                SELECT realized_pnl_usd
+                f"""
+                SELECT status, realized_pnl_usd
                 FROM trades
-                WHERE status IN (?, ?, ?)
+                WHERE status IN ({placeholders})
                 ORDER BY closed_at_utc DESC, rowid DESC
                 LIMIT 50
                 """,
@@ -1926,10 +1953,16 @@ class TradeRepository:
 
         total_closed = len(stats_rows)
         wins = 0
+        breakevens = 0
         consecutive_losses = 0
         streak_open = True
         for srow in stats_rows:
+            st_val = str(srow["status"] or "")
             pnl = safe_decimal(srow["realized_pnl_usd"], Decimal("0"))
+            if st_val == OrderStatus.CLOSED_BE.value:
+                breakevens += 1
+                streak_open = False
+                continue
             if pnl > Decimal("0"):
                 wins += 1
                 streak_open = False
@@ -1939,12 +1972,14 @@ class TradeRepository:
             else:
                 streak_open = False
 
+        decisive = max(0, total_closed - breakevens)
         win_rate_pct = (
-            round((wins / total_closed) * 100.0, 2) if total_closed > 0 else None
+            round((wins / decisive) * 100.0, 2) if decisive > 0 else None
         )
         return {
             "total_closed": total_closed,
             "wins": wins,
+            "breakevens": breakevens,
             "win_rate_pct": win_rate_pct,
             "consecutive_losses": consecutive_losses,
             "recent_trades": recent_trades,
@@ -1955,15 +1990,15 @@ class TradeRepository:
         since_utc_iso: str,
         until_utc_iso: Optional[str] = None,
     ) -> List[TradeRecordDTO]:
+        closed_vals = [s.value for s in CLOSED_ORDER_STATUSES]
+        placeholders = ", ".join("?" for _ in closed_vals)
         clauses = [
-            "status IN (?, ?, ?)",
+            f"status IN ({placeholders})",
             "closed_at_utc IS NOT NULL",
             "closed_at_utc >= ?",
         ]
         params: List[Any] = [
-            OrderStatus.CLOSED_TP.value,
-            OrderStatus.CLOSED_SL.value,
-            OrderStatus.CLOSED_MANUAL.value,
+            *closed_vals,
             normalize_iso_cutoff(since_utc_iso),
         ]
         if until_utc_iso is not None:
@@ -1983,23 +2018,35 @@ class TradeRepository:
             await cursor.close()
             return [self._row_to_dto(r) for r in rows]
 
+    async def count_closed_trades(self, exclude_be: bool = False) -> int:
+        statuses = [
+            s.value
+            for s in CLOSED_ORDER_STATUSES
+            if not (exclude_be and s == OrderStatus.CLOSED_BE)
+        ]
+        placeholders = ", ".join("?" for _ in statuses)
+        async with self._client.session() as conn:
+            cursor = await conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM trades WHERE status IN ({placeholders})",
+                tuple(statuses),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            return int(row["cnt"]) if row and row["cnt"] is not None else 0
 
     async def get_rolling_24h_realized_pnl(self, since_utc_iso: str) -> Decimal:
         cutoff = normalize_iso_cutoff(since_utc_iso)
+        closed_vals = [s.value for s in CLOSED_ORDER_STATUSES]
+        placeholders = ", ".join("?" for _ in closed_vals)
         async with self._client.session() as conn:
             cursor = await conn.execute(
-                """
+                f"""
                 SELECT realized_pnl_usd FROM trades
-                WHERE status IN (?, ?, ?)
+                WHERE status IN ({placeholders})
                   AND closed_at_utc IS NOT NULL
                   AND closed_at_utc >= ?
                 """,
-                (
-                    OrderStatus.CLOSED_TP.value,
-                    OrderStatus.CLOSED_SL.value,
-                    OrderStatus.CLOSED_MANUAL.value,
-                    cutoff,
-                ),
+                (*closed_vals, cutoff),
             )
             rows = await cursor.fetchall()
             await cursor.close()
@@ -2088,6 +2135,25 @@ class TradeRepository:
                 StrategyType(str(r["strategy_type"]))
                 if r.get("strategy_type")
                 else StrategyType.MOMENTUM_BREAKOUT
+            ),
+            initial_stop_loss_price=(
+                safe_decimal(r["initial_stop_loss_price"])
+                if r.get("initial_stop_loss_price") is not None
+                else None
+            ),
+            ratchet_stage=int(r.get("ratchet_stage") or 0),
+            macro_theme=(
+                str(r["macro_theme"]) if r.get("macro_theme") is not None else None
+            ),
+            quote_drift_pct=(
+                float(r["quote_drift_pct"])
+                if r.get("quote_drift_pct") is not None
+                else None
+            ),
+            total_exec_delay_ms=(
+                int(r["total_exec_delay_ms"])
+                if r.get("total_exec_delay_ms") is not None
+                else None
             ),
         )
 
@@ -2313,6 +2379,27 @@ class BrierRepository:
             return await _apply(conn)
         async with self._client.transaction() as c:
             return await _apply(c)
+
+    async def mark_neutral_breakeven(
+        self,
+        prediction_id: str,
+        conn: Optional[aiosqlite.Connection] = None,
+    ) -> None:
+        """
+        Marks a closed breakeven (`CLOSED_BE`) prediction as neutral (`actual_outcome = NULL`,
+        `brier_score_component = NULL`) so breakeven scratches do not penalize Brier calibration.
+        """
+        sql = """
+            UPDATE brier_tracking
+            SET actual_outcome = NULL,
+                brier_score_component = NULL
+            WHERE prediction_id = ?
+        """
+        if conn is not None:
+            await conn.execute(sql, (prediction_id,))
+            return
+        async with self._client.transaction() as c:
+            await c.execute(sql, (prediction_id,))
 
     async def get_mean_brier_score(self) -> Optional[float]:
         return await self.get_mean_brier_score_in_window()

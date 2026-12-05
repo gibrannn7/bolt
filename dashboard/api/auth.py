@@ -20,6 +20,7 @@ DEFAULT_WATCHLIST_SYMBOLS: Tuple[str, ...] = (
     "DOGE",
 )
 DEFAULT_HL_WS_URL: str = "wss://api.hyperliquid.xyz/ws"
+DEFAULT_HL_INFO_URL: str = "https://api.hyperliquid.xyz/info"
 
 
 class TokenQueryRedactingFilter(logging.Filter):
@@ -105,6 +106,8 @@ class DashboardConfig:
     default_initial_equity_usd: float = 100.0
     default_execution_mode: str = "PAPER"
     hl_ws_url: str = DEFAULT_HL_WS_URL
+    hl_info_url: str = DEFAULT_HL_INFO_URL
+    max_portfolio_open_risk_pct: float = 0.045
     watchlist_symbols: Tuple[str, ...] = DEFAULT_WATCHLIST_SYMBOLS
 
     @classmethod
@@ -116,6 +119,8 @@ class DashboardConfig:
         access_token: Optional[str] = None,
         cors_origins: Optional[List[str]] = None,
         hl_ws_url: Optional[str] = None,
+        hl_info_url: Optional[str] = None,
+        max_portfolio_open_risk_pct: Optional[float] = None,
         watchlist_symbols: Optional[Tuple[str, ...]] = None,
     ) -> "DashboardConfig":
         db_path = (
@@ -145,6 +150,16 @@ class DashboardConfig:
             else os.environ.get("DASHBOARD_HL_WS_URL", DEFAULT_HL_WS_URL)
         ).strip() or DEFAULT_HL_WS_URL
 
+        info_url = (
+            hl_info_url
+            if hl_info_url is not None
+            else (
+                os.environ.get("DASHBOARD_HL_INFO_URL")
+                or os.environ.get("HYPERLIQUID_INFO_URL")
+                or DEFAULT_HL_INFO_URL
+            )
+        ).strip() or DEFAULT_HL_INFO_URL
+
         if watchlist_symbols is not None:
             wl = tuple(s.strip() for s in watchlist_symbols if s.strip()) or DEFAULT_WATCHLIST_SYMBOLS
         else:
@@ -159,9 +174,15 @@ class DashboardConfig:
 
         def _safe_float(key: str, fallback: float) -> float:
             try:
-                return max(0.01, float(os.environ.get(key, str(fallback))))
+                return max(0.001, float(os.environ.get(key, str(fallback))))
             except ValueError:
                 return fallback
+
+        resolved_max_risk_pct = (
+            float(max_portfolio_open_risk_pct)
+            if max_portfolio_open_risk_pct is not None
+            else _safe_float("MAX_PORTFOLIO_OPEN_RISK_PCT", 0.045)
+        )
 
         return cls(
             sqlite_db_path=db_path,
@@ -173,6 +194,8 @@ class DashboardConfig:
             default_initial_equity_usd=_safe_float("PAPER_INITIAL_EQUITY_USD", 100.0),
             default_execution_mode=os.environ.get("EXECUTION_MODE", "PAPER").strip().upper() or "PAPER",
             hl_ws_url=ws_url,
+            hl_info_url=info_url,
+            max_portfolio_open_risk_pct=resolved_max_risk_pct,
             watchlist_symbols=wl,
         )
 

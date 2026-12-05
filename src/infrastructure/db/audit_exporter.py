@@ -69,6 +69,10 @@ AUDIT_CSV_COLUMNS: List[str] = [
     "max_adverse_excursion_pct",
     "realized_pnl_usd",
     "close_reason",
+    "ratchet_stage",
+    "macro_theme",
+    "quote_drift_pct",
+    "total_exec_delay_ms",
     "opened_at_utc",
     "closed_at_utc",
     "predicted_prob",
@@ -187,6 +191,18 @@ async def export_audit_report_csv(
             v_col_cur = await conn.execute("PRAGMA table_info(ai_verifications)")
             verif_cols = {str(r["name"]) for r in await v_col_cur.fetchall()}
             await v_col_cur.close()
+            t_col_cur = await conn.execute("PRAGMA table_info(trades)")
+            trade_cols = {str(r["name"]) for r in await t_col_cur.fetchall()}
+            await t_col_cur.close()
+            v22_trade_selects = ",\n                ".join(
+                f"t.{col}" if col in trade_cols else f"NULL AS {col}"
+                for col in (
+                    "ratchet_stage",
+                    "macro_theme",
+                    "quote_drift_pct",
+                    "total_exec_delay_ms",
+                )
+            )
             v11_selects = ",\n                ".join(
                 f"a.{col}" if col in anom_cols else f"NULL AS {col}"
                 for col in (
@@ -264,6 +280,7 @@ async def export_audit_report_csv(
                 t.max_favorable_excursion_pct,
                 t.max_adverse_excursion_pct,
                 t.close_reason,
+                {v22_trade_selects},
                 t.opened_at_utc,
                 t.closed_at_utc,
                 b.predicted_prob,
@@ -386,6 +403,10 @@ async def export_audit_report_csv(
                         "max_adverse_excursion_pct": r.get("max_adverse_excursion_pct") if r.get("max_adverse_excursion_pct") is not None else "",
                         "realized_pnl_usd": r.get("realized_pnl_usd") or "",
                         "close_reason": sanitize_csv_text(r.get("close_reason")),
+                        "ratchet_stage": r.get("ratchet_stage") if r.get("ratchet_stage") is not None else "",
+                        "macro_theme": sanitize_csv_text(r.get("macro_theme")),
+                        "quote_drift_pct": r.get("quote_drift_pct") if r.get("quote_drift_pct") is not None else "",
+                        "total_exec_delay_ms": r.get("total_exec_delay_ms") if r.get("total_exec_delay_ms") is not None else "",
                         "opened_at_utc": r.get("opened_at_utc") or "",
                         "closed_at_utc": r.get("closed_at_utc") or "",
                         "predicted_prob": r.get("predicted_prob") if r.get("predicted_prob") is not None else "",

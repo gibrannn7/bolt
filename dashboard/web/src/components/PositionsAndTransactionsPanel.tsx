@@ -19,6 +19,7 @@ interface PositionsAndTransactionsPanelProps {
   openPositions: OpenPositionItem[];
   recentTransactions: TransactionItem[];
   livePrices: Record<string, LivePriceEntry>;
+  onSelectPosition?: (pos: OpenPositionItem) => void;
 }
 
 function computeRangeGeometry(pos: OpenPositionItem) {
@@ -40,7 +41,7 @@ function computeRangeGeometry(pos: OpenPositionItem) {
 
 export const PositionsAndTransactionsPanel: React.FC<
   PositionsAndTransactionsPanelProps
-> = ({ openPositions, recentTransactions, livePrices }) => {
+> = ({ openPositions, recentTransactions, livePrices, onSelectPosition }) => {
   return (
     <section className="bg-[#111419] border border-[#222832] rounded-[3px] flex flex-col">
       {/* Open Positions Header */}
@@ -93,8 +94,30 @@ export const PositionsAndTransactionsPanel: React.FC<
                 ? "bg-[#EF4444]"
                 : "bg-[#E6EDF3]";
 
+              const ratchetStage = pos.ratchet_stage ?? (pos.trailing_be_activated ? 1 : 0);
+
               return (
-                <div key={pos.order_id} className="p-3.5 space-y-2 bg-[#0A0C0F]/40">
+                <div
+                  key={pos.order_id}
+                  role={onSelectPosition ? "button" : undefined}
+                  tabIndex={onSelectPosition ? 0 : undefined}
+                  onClick={onSelectPosition ? () => onSelectPosition(pos) : undefined}
+                  onKeyDown={
+                    onSelectPosition
+                      ? (e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            onSelectPosition(pos);
+                          }
+                        }
+                      : undefined
+                  }
+                  className={`p-3.5 space-y-2 bg-[#0A0C0F]/40 ${
+                    onSelectPosition
+                      ? "hover:bg-[#161B22]/70 transition-colors cursor-pointer group focus:outline-none focus:bg-[#161B22]"
+                      : ""
+                  }`}
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 font-mono text-xs flex-wrap">
                       <span
@@ -115,9 +138,31 @@ export const PositionsAndTransactionsPanel: React.FC<
                       <span className="px-1.5 py-0.25 text-[9px] border border-[#222832] bg-[#161B22] text-[#848D97] rounded-[2px]">
                         {pos.conviction_tier}
                       </span>
-                      {pos.trailing_be_activated && (
-                        <span className="px-1.5 py-0.25 text-[9px] border border-[#10B981]/50 bg-[#10B981]/10 text-[#10B981] rounded-[2px]">
+                      {ratchetStage >= 2 ? (
+                        <span className="px-1.5 py-0.25 text-[9px] border border-[#10B981]/60 bg-[#10B981]/15 text-[#10B981] rounded-[2px]">
+                          RATCHET S2
+                        </span>
+                      ) : ratchetStage === 1 ? (
+                        <span className="px-1.5 py-0.25 text-[9px] border border-[#D97706]/60 bg-[#D97706]/10 text-[#D97706] rounded-[2px]">
                           BE LOCKED
+                        </span>
+                      ) : null}
+                      {onSelectPosition && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.25 text-[9px] border border-[#222832] group-hover:border-[#10B981]/70 bg-[#111419] text-[#848D97] group-hover:text-[#10B981] rounded-[2px] transition-colors">
+                          <svg
+                            viewBox="0 0 12 10"
+                            className="w-2.5 h-2.5"
+                            fill="none"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M2 8V4M6 8V1.5M10 8V3"
+                              stroke="currentColor"
+                              strokeWidth="1.4"
+                              strokeLinecap="square"
+                            />
+                          </svg>
+                          CHART
                         </span>
                       )}
                     </div>

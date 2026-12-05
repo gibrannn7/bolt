@@ -370,7 +370,7 @@ def test_v20_ev_conviction_tiers_and_gate3_dynamic_risk_sizing() -> None:
         current_price=Decimal("100.00"),
         rvol_ratio=2.6,
         oi_delta_1h_pct=0.04,
-        atr_14=Decimal("2.00"),  # Delta SL = 1.8 * 2.00 = 3.60 -> clean sizing well above $10 floor
+        atr_14=Decimal("1.50"),  # Delta SL = 2.4 * 1.50 = 3.60 (3.6% <= 4.0% v2.2 volatility cap)
         bid_ask_spread=Decimal("0.01"),
         proposed_direction=SignalDirection.LONG,
     )
@@ -386,7 +386,7 @@ def test_v20_ev_conviction_tiers_and_gate3_dynamic_risk_sizing() -> None:
     risk_engine = Gate3RiskEngine()
     equity = Decimal("1000.00")
 
-    # Tier 3 (1.25x = $25 risk): win_prob=0.61 -> ev_r=+0.76, trap=0.08 (<0.15), score=70 (>=68)
+    # Tier 3: locked at 1.50% ($15) until N >= 20 & Brier < 0.22; unlocked = 1.875% ($18.75)
     v3 = Gate2AIVerifier.score_gemini_decision(
         anom,
         clean_cat,
@@ -399,11 +399,16 @@ def test_v20_ev_conviction_tiers_and_gate3_dynamic_risk_sizing() -> None:
     )
     assert v3.conviction_tier == "TIER_3_HIGH"
     assert v3.risk_multiplier == Decimal("1.25")
-    ord3 = risk_engine.size_hyperliquid_order(anom, v3, equity)
+    ord3_locked = risk_engine.size_hyperliquid_order(anom, v3, equity)
+    assert ord3_locked is not None
+    assert ord3_locked.risk_amount_usd == pytest.approx(Decimal("15.00"), abs=Decimal("0.50"))
+    ord3 = risk_engine.size_hyperliquid_order(
+        anom, v3, equity, closed_trades_count=20, rolling_mean_brier=0.18
+    )
     assert ord3 is not None
-    assert ord3.risk_amount_usd == pytest.approx(Decimal("25.00"), abs=Decimal("0.50"))
+    assert ord3.risk_amount_usd == pytest.approx(Decimal("18.75"), abs=Decimal("0.50"))
 
-    # Tier 2 (1.00x = $20 risk): win_prob=0.55 -> ev_r=+0.58, trap=0.18 (<0.25), score=64 (>=62)
+    # Tier 2 (1.50% = $15 risk): win_prob=0.55 -> ev_r=+0.58, trap=0.18 (<0.25), score=64 (>=62)
     v2 = Gate2AIVerifier.score_gemini_decision(
         anom,
         clean_cat,
@@ -418,9 +423,9 @@ def test_v20_ev_conviction_tiers_and_gate3_dynamic_risk_sizing() -> None:
     assert v2.risk_multiplier == Decimal("1.00")
     ord2 = risk_engine.size_hyperliquid_order(anom, v2, equity)
     assert ord2 is not None
-    assert ord2.risk_amount_usd == pytest.approx(Decimal("20.00"), abs=Decimal("0.50"))
+    assert ord2.risk_amount_usd == pytest.approx(Decimal("15.00"), abs=Decimal("0.50"))
 
-    # Tier 1 (0.50x = $10 risk): win_prob=0.49 -> ev_r=+0.40, trap=0.28 (<0.35), score=58 (>=55)
+    # Tier 1 (1.00% = $10 risk): win_prob=0.49 -> ev_r=+0.40, trap=0.28 (<0.35), score=58 (>=55)
     v1 = Gate2AIVerifier.score_gemini_decision(
         anom,
         clean_cat,
@@ -537,7 +542,7 @@ async def test_v20_polymarket_vanity_filter_6pct_edge_and_structural_arb_zero_ai
     assert pm_anom.strategy_type == StrategyType.POLY_EVENT_SNIPER
 
     risk_engine = Gate3RiskEngine(polymarket_min_edge=Decimal("0.06"))
-    pm_verif_7c = AIVerificationResultDTO(
+    pm_verif_high_rr = AIVerificationResultDTO(
         anomaly_id=pm_anom.anomaly_id,
         primary_catalyst_summary="BLS consensus shift",
         source_timestamps_verified=True,
@@ -545,16 +550,16 @@ async def test_v20_polymarket_vanity_filter_6pct_edge_and_structural_arb_zero_ai
         red_team_flaws_detected=[],
         red_team_veto=False,
         red_team_penalty=4,
-        estimated_win_probability=0.52,  # +0.07 edge over 0.45 market!
+        estimated_win_probability=0.66,  # +0.21 edge over 0.45 market -> R:R >= 0.45!
         final_confidence_score=70,
-        ev_r=0.1556,
-        conviction_tier="TIER_1_HALF",
-        risk_multiplier=Decimal("0.50"),
+        ev_r=0.4667,
+        conviction_tier="TIER_2_FULL",
+        risk_multiplier=Decimal("1.00"),
     )
-    pm_ord = risk_engine.size_polymarket_order(pm_anom, pm_verif_7c, Decimal("100.00"))
+    pm_ord = risk_engine.size_polymarket_order(pm_anom, pm_verif_high_rr, Decimal("200.00"))
     assert pm_ord is not None
     assert pm_ord.direction == SignalDirection.BUY_YES
-    assert pm_ord.position_size_usd <= Decimal("5.00")
+    assert pm_ord.position_size_usd <= Decimal("6.00")
 
     # Mode 1 POLY_STRUCTURAL_ARB: ask_yes + ask_no = 0.970 (< 0.985), depth = $120 (>= $50)
     arb_cand = PolymarketCandidateDTO(
@@ -842,7 +847,7 @@ async def test_v20_multi_regime_hl_engines_and_18h_stagnation_time_stop(
     mr_order = risk_engine.size_hyperliquid_order(mr_anom, mr_verif, Decimal("500.00"))
     assert mr_order is not None
     assert mr_order.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
-    assert mr_order.trailing_be_multiplier == Decimal("1.25")
+    assert mr_order.trailing_be_multiplier == Decimal("1.00")
     # TP must be capped at the closer of 1.6R or daily_vwap_price
     delta_sl = abs(mr_order.entry_price_limit - mr_order.stop_loss_price)
     tp_16r = mr_order.entry_price_limit - Decimal("1.6") * delta_sl

@@ -1,3 +1,9 @@
+export interface BtcRegimeOverview {
+  state: "SEVERE_BEAR" | "NEUTRAL" | "SEVERE_BULL" | string;
+  btc_6h_chg_pct: number | null;
+  btc_24h_chg_pct: number | null;
+}
+
 export interface SummaryMetrics {
   equity_usd: number;
   starting_equity_usd: number;
@@ -12,11 +18,16 @@ export interface SummaryMetrics {
   total_closed_trades: number;
   wins: number;
   losses: number;
+  closed_be_count?: number;
+  closed_tp_trail_count?: number;
   win_rate_pct: number;
   profit_factor: number | null;
   mean_brier_score: number | null;
   ai_calls_24h_used: number;
   ai_calls_24h_cap: number;
+  portfolio_open_risk_usd?: number;
+  portfolio_max_risk_usd?: number;
+  btc_regime?: BtcRegimeOverview;
   circuit_breaker_active: boolean;
   circuit_breaker_reason: string;
   circuit_breaker_until_utc: string | null;
@@ -78,6 +89,7 @@ export interface OpenPositionItem {
   execution_mode: string;
   entry_price: number;
   stop_loss_price: number;
+  initial_stop_loss_price?: number | null;
   take_profit_price: number;
   position_size_usd: number;
   position_size_units: number;
@@ -86,6 +98,7 @@ export interface OpenPositionItem {
   mfe_pct: number;
   mae_pct: number;
   trailing_be_activated: boolean;
+  ratchet_stage?: number;
   conviction_tier: string;
   risk_multiplier: number;
   opened_at_utc: string;
@@ -216,3 +229,36 @@ export type MarketWsMessage =
   | MarketSnapshotMessage
   | MarketTickMessage
   | MarketFeedStatusMessage;
+
+export interface CandlePoint {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+}
+
+export type ChartInterval = "5m" | "15m" | "1h";
+
+export interface PositionCandlesResponse {
+  order_id: string;
+  venue: string;
+  symbol: string;
+  direction: string;
+  strategy: string;
+  chart_mode: "CANDLES" | "BINARY_BRACKET" | string;
+  interval: ChartInterval | string;
+  cached: boolean;
+  entry_price: number;
+  stop_loss_price: number;
+  initial_stop_loss_price: number;
+  take_profit_price: number;
+  ratchet_step1_price: number | null;
+  ratchet_step2_price: number | null;
+  ratchet_step1_trigger_r: number | null;
+  ratchet_step2_trigger_r: number | null;
+  ratchet_stage: number;
+  opened_at_utc: string;
+  candles: CandlePoint[];
+}

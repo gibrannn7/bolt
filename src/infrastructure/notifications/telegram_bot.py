@@ -285,9 +285,12 @@ class TelegramBotC2:
         ledger: Optional[AccountLedgerDTO] = None,
     ) -> str:
         total_closed = len(closed_trades)
-        wins = [t for t in closed_trades if t.realized_pnl_usd > Decimal("0")]
-        losses = [t for t in closed_trades if t.realized_pnl_usd < Decimal("0")]
-        win_rate_pct = (len(wins) / total_closed * 100.0) if total_closed > 0 else 0.0
+        be_trades = [t for t in closed_trades if t.status.value == "CLOSED_BE"]
+        decisive_trades = [t for t in closed_trades if t.status.value != "CLOSED_BE"]
+        wins = [t for t in decisive_trades if t.realized_pnl_usd > Decimal("0")]
+        losses = [t for t in decisive_trades if t.realized_pnl_usd < Decimal("0")]
+        decisive_count = len(wins) + len(losses)
+        win_rate_pct = (len(wins) / decisive_count * 100.0) if decisive_count > 0 else 0.0
         gross_wins = sum((t.realized_pnl_usd for t in wins), Decimal("0"))
         gross_losses = abs(sum((t.realized_pnl_usd for t in losses), Decimal("0")))
         if gross_losses > Decimal("0"):
@@ -299,10 +302,11 @@ class TelegramBotC2:
         net_pnl = sum((t.realized_pnl_usd for t in closed_trades), Decimal("0"))
         total_fees = sum((t.fees_paid_usd for t in closed_trades), Decimal("0"))
         brier_str = f"{mean_brier_score:.4f}" if mean_brier_score is not None else "N/A"
+        wlb_str = f"{len(wins)}W/{len(losses)}L/{len(be_trades)}BE"
         lines = [
             f"[INFO] BOLT {period_label.upper()} PERFORMANCE DIGEST",
             f"Period (UTC): {period_range}",
-            f"Total Closed Trades: {total_closed} | Win Rate: {win_rate_pct:.1f}% | Profit Factor: {pf_str}",
+            f"Total Closed Trades: {total_closed} ({wlb_str}) | Win Rate: {win_rate_pct:.1f}% | Profit Factor: {pf_str}",
             f"Net PnL: ${net_pnl:+.4f} | Total Fees: ${total_fees:.6f}",
             f"Mean Brier Score: {brier_str} | Paid AI Calls Used: {ai_calls_used}",
             (

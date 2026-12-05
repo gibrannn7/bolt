@@ -156,14 +156,23 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
     assert settings.hl_min_rvol == Decimal("2.2")
     assert settings.hl_min_oi_delta_1h == Decimal("0.018")
     assert settings.hl_sl_atr_multiplier == Decimal("2.4")
+    assert settings.hl_max_sl_distance_pct == Decimal("0.040")
+    assert settings.max_portfolio_open_risk_pct == Decimal("0.045")
     assert settings.extreme_breakout_min_cooldown_minutes == 30
     assert settings.tp_sl_ratio == Decimal("2.0")
     assert settings.tp_sl_ratio_mean_rev == Decimal("1.6")
-    assert settings.trailing_be_multiplier == Decimal("1.80")
-    assert settings.trailing_be_multiplier_mean_rev == Decimal("1.25")
+    assert settings.trailing_be_multiplier == Decimal("1.25")
+    assert settings.trailing_be_multiplier_mean_rev == Decimal("1.00")
     assert settings.hl_max_hold_hours_stagnant == 18
+    assert settings.max_chase_drift_r == Decimal("0.30")
+    assert settings.max_chase_drift_pct == Decimal("0.006")
+    assert settings.tier3_brier_unlock_threshold == pytest.approx(0.22)
+    assert settings.tier3_min_trades_unlock == 20
     assert settings.polymarket_min_shares == Decimal("5.0")
     assert settings.polymarket_min_edge == Decimal("0.06")
+    assert settings.pm_max_entry_price == Decimal("0.58")
+    assert settings.pm_min_rr_ratio == Decimal("0.45")
+    assert settings.pm_stale_cooldown_minutes == 240
     assert settings.hyperliquid_allocation_pct == pytest.approx(0.70)
     assert settings.polymarket_allocation_pct == pytest.approx(0.30)
     assert isinstance(settings.hyperliquid_private_key, SecretStr)

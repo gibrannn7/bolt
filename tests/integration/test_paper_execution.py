@@ -102,20 +102,24 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
                 funding_rate_hourly=0.00001,
                 vwap_distance_pct=0.03,
                 btc_1h_return_pct=0.01,
-                atr_14=Decimal("1.00"),
+                atr_14=Decimal("0.40"),
                 bid_ask_spread=Decimal("0.01"),
                 proposed_direction=SignalDirection.LONG,
             )
 
+            async def _mock_live_quote(_order: object) -> Decimal:
+                return Decimal("25.00")
+
+            orchestrator.fetch_live_price_for_order = _mock_live_quote  # type: ignore[method-assign]
             approved_order = await orchestrator.process_anomaly_through_funnel(anomaly)
             assert approved_order is not None
             assert approved_order.symbol_or_market_id == "HYPE"
-            assert approved_order.stop_loss_price == Decimal("22.6")
-            assert approved_order.take_profit_price == Decimal("29.8")
-            # BOLT v2.0 TIER_3_HIGH (1.25x risk = $2.50 / (2.4 * 1.0) = 1.04 units -> $26.00 notional)
+            assert approved_order.stop_loss_price == Decimal("24.04")
+            assert approved_order.take_profit_price == Decimal("26.92")
+            # BOLT v2.2 TIER_3_HIGH locked at 1.50% ($1.50 / 0.96 = 1.56 units -> $39.00 notional) while N < 20
             assert approved_order.conviction_tier == "TIER_3_HIGH"
-            assert approved_order.risk_multiplier == Decimal("1.25")
-            assert approved_order.position_size_usd == Decimal("26.00")
+            assert approved_order.risk_multiplier == Decimal("1.00")
+            assert approved_order.position_size_usd == Decimal("39.00")
 
             open_trades = await orchestrator.trade_repo.list_open_trades()
             assert len(open_trades) == 1
@@ -128,21 +132,22 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
                 now_utc=now_utc + timedelta(minutes=5),
             )
 
-            # Price advances by >= +1.80 * Delta_SL (+4.32 -> $29.32) to $29.40 -> moves SL to breakeven
+            # Price advances by >= +1.25 * Delta_SL (+1.20 -> $26.20) to $26.25 -> moves SL to Step 1 BE
             updated = await orchestrator.portfolio.reconcile_open_positions(
-                live_prices={"HYPE": Decimal("29.40")},
+                live_prices={"HYPE": Decimal("26.25")},
                 now_utc=now_utc + timedelta(minutes=15),
             )
             assert len(updated) == 1
             assert updated[0].status == OrderStatus.OPEN
             assert updated[0].stop_loss_price > Decimal("25.00")
             assert updated[0].trailing_be_activated is True
-            assert updated[0].max_favorable_excursion_pct == pytest.approx(17.6)
+            assert updated[0].ratchet_stage == 1
+            assert updated[0].max_favorable_excursion_pct == pytest.approx(5.0)
             assert updated[0].max_adverse_excursion_pct == pytest.approx(2.0)
 
-            # Price reaches Take-Profit ($30.50 >= $29.80)
+            # Price reaches Take-Profit ($27.10 >= $26.92)
             closed = await orchestrator.portfolio.reconcile_open_positions(
-                live_prices={"HYPE": Decimal("30.50")},
+                live_prices={"HYPE": Decimal("27.10")},
                 now_utc=now_utc + timedelta(minutes=30),
             )
             assert len(closed) == 1
@@ -150,7 +155,7 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
             assert closed[0].close_reason == "TAKE_PROFIT_HIT"
             assert closed[0].realized_pnl_usd > Decimal("0")
             assert closed[0].fees_paid_usd > Decimal("0")
-            assert closed[0].max_favorable_excursion_pct >= 21.6
+            assert closed[0].max_favorable_excursion_pct >= 8.0
 
             settled_ledger = await orchestrator.ledger_repo.get_ledger()
             assert settled_ledger.locked_margin_usd == Decimal("0.000000")
@@ -259,7 +264,7 @@ async def test_polymarket_buy_no_reconciliation_and_gap_sl_accounting(
                 hours_to_resolution=18.0,
                 market_volume_usd=Decimal("90000"),
                 bid_ask_spread=Decimal("0.01"),
-                proposed_direction=SignalDirection.BUY_YES,
+                proposed_direction=SignalDirection.BUY_NO,
             )
             order = await orchestrator.process_anomaly_through_funnel(pm_anom)
             assert order is not None
@@ -429,7 +434,7 @@ async def test_telegram_c2_strict_authorization_semi_auto_and_polling(
                 funding_rate_hourly=0.00001,
                 vwap_distance_pct=0.02,
                 btc_1h_return_pct=0.01,
-                atr_14=Decimal("2.0"),
+                atr_14=Decimal("1.5"),
                 bid_ask_spread=Decimal("0.01"),
                 proposed_direction=SignalDirection.LONG,
             )
@@ -707,6 +712,7 @@ async def test_unrealized_pnl_triggers_rule2_and_graceful_stop_and_paper_overrid
         EXECUTION_MODE=ExecutionMode.PAPER,
         PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
         SQLITE_DB_PATH=str(db_path),
+        HL_MAX_SL_DISTANCE_PCT=Decimal("0.25"),
         XAI_API_KEY="MOCK",
     )
 
@@ -749,7 +755,7 @@ async def test_unrealized_pnl_triggers_rule2_and_graceful_stop_and_paper_overrid
             funding_rate_hourly=0.00001,
             vwap_distance_pct=0.02,
             btc_1h_return_pct=0.01,
-            atr_14=Decimal("8.0"),  # Wide SL = 100 - 14.4 = 85.6, so $90 does NOT hit SL yet!
+            atr_14=Decimal("6.0"),  # Wide SL = 100 - 14.4 = 85.6, so $90 does NOT hit SL yet!
             bid_ask_spread=Decimal("0.01"),
             proposed_direction=SignalDirection.LONG,
         )
@@ -874,7 +880,7 @@ async def test_v112_reconcile_funnel_lock_and_pending_margin_reservation(
             funding_rate_hourly=0.00001,
             vwap_distance_pct=0.02,
             btc_1h_return_pct=0.01,
-            atr_14=Decimal("2.0"),
+            atr_14=Decimal("1.5"),
             bid_ask_spread=Decimal("0.01"),
             proposed_direction=SignalDirection.LONG,
         )

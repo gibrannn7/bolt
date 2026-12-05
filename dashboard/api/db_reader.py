@@ -11,12 +11,16 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from dashboard.api.auth import DashboardConfig
 from dashboard.api.schemas import (
+    BtcRegimeOverview,
+    CandlePoint,
+    CircuitBreakerOverview,
     DecisionItem,
     EquityPoint,
     Funnel24hMetrics,
     HealthResponse,
     LeaderboardEntry,
     OpenPositionItem,
+    OverviewResponse,
     SnapshotResponse,
     StrategyBreakdownEntry,
     SummaryMetrics,
@@ -34,8 +38,15 @@ _ALLOWED_TABLES: Set[str] = {
     "ai_verifications",
     "brier_tracking",
     "funnel_metrics",
+    "pm_market_snapshots",
 }
-_CLOSED_STATUSES: Tuple[str, ...] = ("CLOSED_TP", "CLOSED_SL", "CLOSED_MANUAL")
+_CLOSED_STATUSES: Tuple[str, ...] = (
+    "CLOSED_TP",
+    "CLOSED_TP_TRAIL",
+    "CLOSED_BE",
+    "CLOSED_SL",
+    "CLOSED_MANUAL",
+)
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -379,6 +390,136 @@ class ReadOnlyTelemetryReader:
         except Exception:
             return f"nodb|{last_evt}|{hb_bucket}"
 
+    def read_latest_btc_regime(
+        self,
+        events: Optional[Sequence[TelemetryEventItem]] = None,
+    ) -> BtcRegimeOverview:
+        source = events if events is not None else self.read_recent_events(limit=200)
+        for ev in reversed(source):
+            if ev.stage == "REGIME_STATUS":
+                m = ev.metrics or {}
+                raw_state = str(m.get("state") or ev.outcome or "NEUTRAL").upper()
+                if raw_state not in ("SEVERE_BEAR", "NEUTRAL", "SEVERE_BULL"):
+                    raw_state = "NEUTRAL"
+                return BtcRegimeOverview(
+                    state=raw_state,
+                    btc_6h_chg_pct=_safe_opt_float(m.get("btc_6h_chg_pct")),
+                    btc_24h_chg_pct=_safe_opt_float(m.get("btc_24h_chg_pct")),
+                )
+        return BtcRegimeOverview(state="NEUTRAL")
+
+    def get_position_for_chart(self, order_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            conn = self.open_readonly_connection()
+        except Exception:
+            return None
+        try:
+            trade_cols = self._get_table_columns(conn, "trades")
+            if "order_id" not in trade_cols:
+                return None
+            t_select = ", ".join(
+                [
+                    self._sel(trade_cols, "order_id"),
+                    self._sel(trade_cols, "venue", default_sql="'HYPERLIQUID'"),
+                    self._sel(trade_cols, "symbol_or_market_id", default_sql="'UNKNOWN'"),
+                    self._sel(trade_cols, "direction", default_sql="'LONG'"),
+                    self._sel(trade_cols, "strategy_type", default_sql="'MOMENTUM_BREAKOUT'"),
+                    self._sel(trade_cols, "entry_price", default_sql="0.0"),
+                    self._sel(trade_cols, "stop_loss_price", default_sql="0.0"),
+                    self._sel(trade_cols, "initial_stop_loss_price"),
+                    self._sel(trade_cols, "take_profit_price", default_sql="0.0"),
+                    self._sel(trade_cols, "initial_atr_14"),
+                    self._sel(trade_cols, "trailing_be_activated", default_sql="0"),
+                    self._sel(trade_cols, "ratchet_stage", default_sql="0"),
+                    self._sel(trade_cols, "opened_at_utc", default_sql="''"),
+                ]
+            )
+            row = conn.execute(
+                f"SELECT {t_select} FROM trades WHERE order_id = ?",
+                (order_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            ratchet_stage = _safe_int(row["ratchet_stage"], 0)
+            if ratchet_stage == 0 and bool(_safe_int(row["trailing_be_activated"], 0)):
+                ratchet_stage = 1
+            return {
+                "order_id": str(row["order_id"]),
+                "venue": str(row["venue"] or "HYPERLIQUID"),
+                "symbol": str(row["symbol_or_market_id"] or "UNKNOWN"),
+                "direction": str(row["direction"] or "LONG"),
+                "strategy": str(row["strategy_type"] or "MOMENTUM_BREAKOUT"),
+                "entry_price": _safe_float(row["entry_price"]),
+                "stop_loss_price": _safe_float(row["stop_loss_price"]),
+                "initial_stop_loss_price": _safe_opt_float(row["initial_stop_loss_price"]),
+                "take_profit_price": _safe_float(row["take_profit_price"]),
+                "initial_atr_14": _safe_opt_float(row["initial_atr_14"]),
+                "ratchet_stage": ratchet_stage,
+                "opened_at_utc": str(row["opened_at_utc"] or ""),
+            }
+        except Exception as exc:
+            logger.debug("[DEBUG] get_position_for_chart failed for %s: %s", order_id, exc)
+            return None
+        finally:
+            conn.close()
+
+    def read_pm_price_points(
+        self,
+        market_id: str,
+        direction: str = "BUY_YES",
+        limit: int = 60,
+    ) -> List[CandlePoint]:
+        try:
+            conn = self.open_readonly_connection()
+        except Exception:
+            return []
+        try:
+            snap_cols = self._get_table_columns(conn, "pm_market_snapshots")
+            if not {"market_id", "timestamp_epoch_ms", "yes_midpoint"}.issubset(snap_cols):
+                return []
+            rows = conn.execute(
+                "SELECT timestamp_epoch_ms, yes_midpoint FROM pm_market_snapshots "
+                "WHERE market_id = ? ORDER BY timestamp_epoch_ms DESC LIMIT ?",
+                (market_id, max(10, min(120, int(limit)))),
+            ).fetchall()
+            pts: List[CandlePoint] = []
+            for r in reversed(rows):
+                t_ms = _safe_int(r["timestamp_epoch_ms"], 0)
+                yes_px = _safe_float(r["yes_midpoint"], 0.0)
+                if t_ms <= 0 or not (0.0 < yes_px < 1.0):
+                    continue
+                px = round(1.0 - yes_px, 4) if direction.upper() == "BUY_NO" else round(yes_px, 4)
+                pts.append(CandlePoint(t=t_ms, o=px, h=px, l=px, c=px, v=0.0))
+            return pts
+        except Exception:
+            return []
+        finally:
+            conn.close()
+
+    def build_overview(self, now_utc: Optional[datetime] = None) -> OverviewResponse:
+        snap = self.build_snapshot(now_utc=now_utc)
+        s = snap.summary
+        return OverviewResponse(
+            schema_version=snap.schema_version,
+            generated_at_utc=snap.generated_at_utc,
+            db_connected=snap.db_connected,
+            circuit_breaker=CircuitBreakerOverview(
+                active=s.circuit_breaker_active,
+                reason=s.circuit_breaker_reason or None,
+                resume_at_utc=s.circuit_breaker_until_utc,
+            ),
+            btc_regime=s.btc_regime,
+            portfolio_open_risk_usd=s.portfolio_open_risk_usd,
+            portfolio_max_risk_usd=s.portfolio_max_risk_usd,
+            closed_be_count=s.closed_be_count,
+            closed_tp_trail_count=s.closed_tp_trail_count,
+            wins=s.wins,
+            losses=s.losses,
+            total_closed_trades=s.total_closed_trades,
+            win_rate_pct=s.win_rate_pct,
+            equity_usd=s.equity_usd,
+        )
+
     def build_snapshot(self, now_utc: Optional[datetime] = None) -> SnapshotResponse:
         ref_now = now_utc or datetime.now(timezone.utc)
         if ref_now.tzinfo is None:
@@ -387,7 +528,9 @@ class ReadOnlyTelemetryReader:
             ref_now = ref_now.astimezone(timezone.utc)
 
         engine_alive, hb_age, _ = self.read_heartbeat(now_epoch=ref_now.timestamp())
-        recent_events = self.read_recent_events(limit=60)
+        all_tail_events = self.read_recent_events(limit=200)
+        recent_events = all_tail_events[-60:]
+        btc_regime = self.read_latest_btc_regime(all_tail_events)
 
         try:
             conn = self.open_readonly_connection()
@@ -411,11 +554,18 @@ class ReadOnlyTelemetryReader:
                     total_closed_trades=0,
                     wins=0,
                     losses=0,
+                    closed_be_count=0,
+                    closed_tp_trail_count=0,
                     win_rate_pct=0.0,
                     profit_factor=None,
                     mean_brier_score=None,
                     ai_calls_24h_used=0,
                     ai_calls_24h_cap=self._config.max_daily_ai_calls,
+                    portfolio_open_risk_usd=0.0,
+                    portfolio_max_risk_usd=round(
+                        start_eq * self._config.max_portfolio_open_risk_pct, 2
+                    ),
+                    btc_regime=btc_regime,
                     circuit_breaker_active=False,
                     execution_mode=self._config.default_execution_mode,
                     engine_alive=engine_alive,
@@ -516,6 +666,7 @@ class ReadOnlyTelemetryReader:
                         self._sel(trade_cols, "entry_price", default_sql="0.0", prefix="t."),
                         self._sel(trade_cols, "exit_price", prefix="t."),
                         self._sel(trade_cols, "stop_loss_price", default_sql="0.0", prefix="t."),
+                        self._sel(trade_cols, "initial_stop_loss_price", prefix="t."),
                         self._sel(trade_cols, "take_profit_price", default_sql="0.0", prefix="t."),
                         self._sel(trade_cols, "position_size_usd", default_sql="0.0", prefix="t."),
                         self._sel(trade_cols, "position_size_units", default_sql="0.0", prefix="t."),
@@ -528,6 +679,7 @@ class ReadOnlyTelemetryReader:
                         self._sel(trade_cols, "opened_at_utc", default_sql="''", prefix="t."),
                         self._sel(trade_cols, "closed_at_utc", prefix="t."),
                         self._sel(trade_cols, "trailing_be_activated", default_sql="0", prefix="t."),
+                        self._sel(trade_cols, "ratchet_stage", default_sql="0", prefix="t."),
                         self._sel(trade_cols, "margin_locked_usd", default_sql="0.0", prefix="t."),
                         self._sel(trade_cols, "strategy_type", default_sql="'MOMENTUM_BREAKOUT'", prefix="t."),
                         tier_expr,
@@ -561,6 +713,10 @@ class ReadOnlyTelemetryReader:
                     if margin_usd <= 0.0 and size_usd > 0.0:
                         margin_usd = size_usd / 2.0 if venue_val == "HYPERLIQUID" else size_usd
                     leverage = round(size_usd / margin_usd, 2) if margin_usd > 0.0 else 1.0
+                    trailing_flag = bool(_safe_int(row["trailing_be_activated"]))
+                    r_stage = _safe_int(row["ratchet_stage"], 0)
+                    if r_stage == 0 and trailing_flag:
+                        r_stage = 1
                     open_positions.append(
                         OpenPositionItem(
                             order_id=str(row["order_id"]),
@@ -572,6 +728,7 @@ class ReadOnlyTelemetryReader:
                             execution_mode=mode_val or execution_mode,
                             entry_price=_safe_float(row["entry_price"]),
                             stop_loss_price=_safe_float(row["stop_loss_price"]),
+                            initial_stop_loss_price=_safe_opt_float(row["initial_stop_loss_price"]),
                             take_profit_price=_safe_float(row["take_profit_price"]),
                             position_size_usd=round(size_usd, 2),
                             position_size_units=_safe_float(row["position_size_units"]),
@@ -579,7 +736,8 @@ class ReadOnlyTelemetryReader:
                             leverage=leverage,
                             mfe_pct=round(_safe_float(row["max_favorable_excursion_pct"]), 2),
                             mae_pct=round(_safe_float(row["max_adverse_excursion_pct"]), 2),
-                            trailing_be_activated=bool(_safe_int(row["trailing_be_activated"])),
+                            trailing_be_activated=trailing_flag,
+                            ratchet_stage=r_stage,
                             conviction_tier=str(row["conviction_tier"] or "TIER_2_FULL"),
                             risk_multiplier=_safe_float(row["risk_multiplier"], 1.0),
                             opened_at_utc=str(row["opened_at_utc"] or ""),
@@ -596,6 +754,8 @@ class ReadOnlyTelemetryReader:
             # 4. Performance Metrics, Equity Curve, Leaderboards & Strategy Breakdown
             wins = 0
             losses = 0
+            closed_be_count = 0
+            closed_tp_trail_count = 0
             gross_profit = 0.0
             gross_loss = 0.0
             sum_closed_pnl = 0.0
@@ -604,9 +764,21 @@ class ReadOnlyTelemetryReader:
             strat_stats: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
             for row in closed_rows:
+                row_status = str(row["status"] or "")
                 pnl = _safe_float(row["realized_pnl_usd"])
                 sum_closed_pnl += pnl
-                if pnl > 0.0:
+                if row_status == "CLOSED_BE":
+                    closed_be_count += 1
+                    if pnl > 0.0:
+                        gross_profit += pnl
+                    elif pnl < 0.0:
+                        gross_loss += abs(pnl)
+                elif row_status == "CLOSED_TP_TRAIL":
+                    closed_tp_trail_count += 1
+                    wins += 1
+                    if pnl > 0.0:
+                        gross_profit += pnl
+                elif pnl > 0.0:
                     wins += 1
                     gross_profit += pnl
                 elif pnl < 0.0:
@@ -664,13 +836,43 @@ class ReadOnlyTelemetryReader:
                 stb["pnl"] += pnl
 
             total_closed = len(closed_rows)
-            win_rate_pct = round((wins / total_closed) * 100.0, 2) if total_closed > 0 else 0.0
+            decisive_trades = wins + losses
+            win_rate_pct = (
+                round((wins / decisive_trades) * 100.0, 2)
+                if decisive_trades > 0
+                else 0.0
+            )
             if gross_loss > 0.0:
                 profit_factor: Optional[float] = round(gross_profit / gross_loss, 2)
             elif gross_profit > 0.0:
                 profit_factor = 99.99
             else:
                 profit_factor = None
+
+            # Open portfolio dollar risk (matches Gate 3 4.5% risk budget; ratcheted BE trades = $0 risk)
+            portfolio_open_risk_usd = 0.0
+            for pos in open_positions:
+                if pos.venue == "HYPERLIQUID":
+                    is_long = pos.direction == "LONG"
+                    if pos.ratchet_stage >= 1 or pos.trailing_be_activated:
+                        if (is_long and pos.stop_loss_price >= pos.entry_price) or (
+                            not is_long and pos.stop_loss_price <= pos.entry_price
+                        ):
+                            continue
+                    portfolio_open_risk_usd += (
+                        abs(pos.entry_price - pos.stop_loss_price) * pos.position_size_units
+                    )
+                else:
+                    if pos.stop_loss_price > 0.0 and pos.position_size_units > 0.0:
+                        portfolio_open_risk_usd += (
+                            abs(pos.entry_price - pos.stop_loss_price) * pos.position_size_units
+                        )
+                    else:
+                        portfolio_open_risk_usd += pos.position_size_usd
+            portfolio_open_risk_usd = round(portfolio_open_risk_usd, 2)
+            portfolio_max_risk_usd = round(
+                equity_usd * self._config.max_portfolio_open_risk_pct, 2
+            )
 
             cum_net_pnl = cum_pnl_ledger if cum_pnl_ledger is not None else sum_closed_pnl
             starting_equity = equity_usd - cum_net_pnl
@@ -981,11 +1183,16 @@ class ReadOnlyTelemetryReader:
                 total_closed_trades=total_closed,
                 wins=wins,
                 losses=losses,
+                closed_be_count=closed_be_count,
+                closed_tp_trail_count=closed_tp_trail_count,
                 win_rate_pct=win_rate_pct,
                 profit_factor=profit_factor,
                 mean_brier_score=mean_brier,
                 ai_calls_24h_used=ai_calls_24h,
                 ai_calls_24h_cap=self._config.max_daily_ai_calls,
+                portfolio_open_risk_usd=portfolio_open_risk_usd,
+                portfolio_max_risk_usd=portfolio_max_risk_usd,
+                btc_regime=btc_regime,
                 circuit_breaker_active=cb_active,
                 circuit_breaker_reason=cb_reason,
                 circuit_breaker_until_utc=cb_until,

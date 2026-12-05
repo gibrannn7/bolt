@@ -725,7 +725,7 @@ async def test_engine_pipeline_emits_telemetry_events_end_to_end(tmp_path: Path)
             current_price=Decimal("100.00"),
             rvol_ratio=3.1,
             oi_delta_1h_pct=0.05,
-            atr_14=Decimal("2.00"),
+            atr_14=Decimal("1.50"),
             bid_ask_spread=Decimal("0.01"),
             proposed_direction=SignalDirection.LONG,
             strategy_type=StrategyType.MOMENTUM_BREAKOUT,

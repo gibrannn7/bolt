@@ -262,6 +262,7 @@ class TradeRepositoryProtocol(Protocol):
         new_stop_loss: Decimal,
         trailing_be_activated: Optional[bool] = None,
         sl_order_id: Optional[str] = None,
+        ratchet_stage: Optional[int] = None,
     ) -> None: ...
 
     async def update_excursions(
@@ -310,6 +311,8 @@ class TradeRepositoryProtocol(Protocol):
 
     async def get_rolling_24h_realized_pnl(self, since_utc_iso: str) -> Decimal: ...
 
+    async def count_closed_trades(self, exclude_be: bool = False) -> int: ...
+
     async def cancel_all_open_trades(
         self,
         closed_at_utc_iso: str,
@@ -331,6 +334,12 @@ class BrierRepositoryProtocol(Protocol):
         actual_outcome: int,
         conn: Optional[Any] = None,
     ) -> Optional[BrierTrackingDTO]: ...
+
+    async def mark_neutral_breakeven(
+        self,
+        prediction_id: str,
+        conn: Optional[Any] = None,
+    ) -> None: ...
 
     async def get_mean_brier_score(self) -> Optional[float]: ...
 

@@ -8,6 +8,7 @@ import {
   setStoredToken,
 } from "./lib/api";
 import type {
+  OpenPositionItem,
   SnapshotResponse,
   StreamConnectionState,
   TelemetryEventItem,
@@ -18,9 +19,21 @@ import { DecisionPipeline } from "./components/DecisionPipeline";
 import { EquityAndStrategyPanel } from "./components/EquityAndStrategyPanel";
 import { PnlLeaderboardPanel } from "./components/PnlLeaderboardPanel";
 import { PositionsAndTransactionsPanel } from "./components/PositionsAndTransactionsPanel";
+import { PositionChartDrawer } from "./components/PositionChartDrawer";
 import { DecisionFeedPanel } from "./components/DecisionFeedPanel";
 import { TokenGate } from "./components/TokenGate";
 import { useLiveMarketPrices } from "./hooks/useLiveMarketPrices";
+
+function formatCountdownHms(targetIso: string | null, nowMs: number): string {
+  if (!targetIso) return "--:--:--";
+  const targetMs = Date.parse(targetIso);
+  if (Number.isNaN(targetMs)) return "--:--:--";
+  const remSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
+  const hh = String(Math.floor(remSec / 3600)).padStart(2, "0");
+  const mm = String(Math.floor((remSec % 3600) / 60)).padStart(2, "0");
+  const ss = String(remSec % 60).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
 
 export const App: React.FC = () => {
   const [token, setToken] = useState<string>(() => getStoredToken());
@@ -35,6 +48,10 @@ export const App: React.FC = () => {
   const [streamState, setStreamState] =
     useState<StreamConnectionState>("OFFLINE");
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [selectedPositionId, setSelectedPositionId] = useState<string | null>(
+    null
+  );
+  const [cbNowMs, setCbNowMs] = useState<number>(() => Date.now());
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -155,13 +172,13 @@ export const App: React.FC = () => {
     };
   }, [token, loadSnapshot]);
 
-  const handleUnlock = async (enteredToken: string) => {
+  const handleUnlock = async (enteredToken: string, remember: boolean) => {
     setUnlocking(true);
     setAuthError(null);
     const ok = await loadSnapshot(enteredToken);
     setUnlocking(false);
     if (ok) {
-      setStoredToken(enteredToken);
+      setStoredToken(enteredToken, remember);
       setToken(enteredToken);
     }
   };
@@ -175,10 +192,26 @@ export const App: React.FC = () => {
     setToken("");
     setSnapshot(null);
     setEvents([]);
+    setSelectedPositionId(null);
     setAuthRequired(true);
     setAuthError(null);
     setStreamState("OFFLINE");
   }, []);
+
+  // 1-second tick strictly while Circuit Breaker banner is active
+  const cbActive = Boolean(snapshot?.summary.circuit_breaker_active);
+  useEffect(() => {
+    if (!cbActive) return;
+    setCbNowMs(Date.now());
+    const id = window.setInterval(() => setCbNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [cbActive]);
+
+  const activeDrawerPosition: OpenPositionItem | null =
+    selectedPositionId && snapshot
+      ? snapshot.open_positions.find((p) => p.order_id === selectedPositionId) ??
+        null
+      : null;
 
   const {
     prices: livePrices,
@@ -206,7 +239,7 @@ export const App: React.FC = () => {
       <div className="min-h-screen bg-[#0A0C0F] text-[#E6EDF3] flex items-center justify-center p-4">
         <div className="w-full max-w-md bg-[#111419] border border-[#222832] rounded-[3px] p-5 space-y-2 font-mono text-xs">
           <div className="text-[#10B981] font-semibold tracking-wider">
-            BOLT // v2.1.1 TELEMETRY
+            BOLT // v2.2 TELEMETRY
           </div>
           {loadError ? (
             <div className="text-[#EF4444]">
@@ -242,6 +275,39 @@ export const App: React.FC = () => {
         openPositions={snapshot.open_positions}
         feedStatus={wsFeedStatus}
       />
+
+      {snapshot.summary.circuit_breaker_active && (
+        <div className="bg-[#EF4444]/10 border-b border-[#EF4444]/50">
+          <div className="max-w-[1600px] mx-auto px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+            <div className="flex items-center gap-2 text-[#EF4444]">
+              <span className="inline-block w-2 h-2 rounded-full bg-[#EF4444]" />
+              <span className="font-semibold uppercase tracking-wider">
+                CIRCUIT BREAKER ACTIVE
+              </span>
+              {snapshot.summary.circuit_breaker_reason && (
+                <span className="text-[#E6EDF3]">
+                  // {snapshot.summary.circuit_breaker_reason}
+                </span>
+              )}
+            </div>
+            <div className="text-[#EF4444]">
+              RESUME IN{" "}
+              <span className="font-semibold text-[#E6EDF3]">
+                {formatCountdownHms(
+                  snapshot.summary.circuit_breaker_until_utc,
+                  cbNowMs
+                )}
+              </span>
+              {snapshot.summary.circuit_breaker_until_utc && (
+                <span className="text-[#848D97]">
+                  {" "}
+                  ({snapshot.summary.circuit_breaker_until_utc})
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       <main className="flex-1 max-w-[1600px] w-full mx-auto px-3 sm:px-5 py-3.5 space-y-3.5">
         {!snapshot.db_connected && (
@@ -284,6 +350,7 @@ export const App: React.FC = () => {
               openPositions={snapshot.open_positions}
               recentTransactions={snapshot.recent_transactions}
               livePrices={livePrices}
+              onSelectPosition={(pos) => setSelectedPositionId(pos.order_id)}
             />
           </div>
           <div className="lg:col-span-5">
@@ -298,11 +365,21 @@ export const App: React.FC = () => {
       <footer className="border-t border-[#222832] bg-[#111419] px-3 sm:px-5 py-2">
         <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[#484F58] tabular-nums">
           <span>
-            BOLT v2.1.1 // READ-ONLY TELEMETRY SIDECAR // SCHEMA v{snapshot.schema_version}
+            BOLT v2.2 // READ-ONLY TELEMETRY SIDECAR // SCHEMA v{snapshot.schema_version}
           </span>
           <span>SNAPSHOT UTC: {snapshot.generated_at_utc}</span>
         </div>
       </footer>
+
+      {activeDrawerPosition && (
+        <PositionChartDrawer
+          position={activeDrawerPosition}
+          token={token}
+          livePrices={livePrices}
+          onClose={() => setSelectedPositionId(null)}
+          onUnauthorized={handleLock}
+        />
+      )}
     </div>
   );
 };

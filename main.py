@@ -23,7 +23,7 @@ from src.domain.dtos import (
     RiskStateDTO,
     TradeRecordDTO,
 )
-from src.domain.enums import ExecutionMode, VenueType
+from src.domain.enums import ExecutionMode, StrategyType, VenueType
 from src.infrastructure.db.audit_exporter import export_audit_report_csv
 from src.infrastructure.db.repositories import (
     AIVerificationRepository,
@@ -128,6 +128,9 @@ class BoltEngineOrchestrator:
         self._initialized: bool = False
         self._shutdown_done: bool = False
         self._funnel_lock = asyncio.Lock()
+        self._quota_lock = asyncio.Lock()
+        self._gate2_semaphore = asyncio.Semaphore(3)
+        self._in_flight_ai_calls: int = 0
         self._latest_live_prices: Dict[str, Decimal] = {}
         self._latest_pm_token_prices: Dict[str, Decimal] = {}
         self._empty_reconcile_ticks: int = 0
@@ -191,6 +194,7 @@ class BoltEngineOrchestrator:
             trade_repo=self.trade_repo,
             ledger_repo=self.ledger_repo,
             risk_state_repo=self.risk_state_repo,
+            brier_repo=self.brier_repo,
             starting_daily_equity_usd=self.settings.paper_initial_equity_usd,
             hl_min_order_usd=self.settings.hl_min_order_usd,
             polymarket_min_shares=self.settings.polymarket_min_shares,
@@ -200,6 +204,14 @@ class BoltEngineOrchestrator:
             hyperliquid_allocation_pct=Decimal(str(self.settings.hyperliquid_allocation_pct)),
             polymarket_allocation_pct=Decimal(str(self.settings.polymarket_allocation_pct)),
             hl_sl_atr_multiplier=self.settings.hl_sl_atr_multiplier,
+            hl_max_sl_distance_pct=self.settings.hl_max_sl_distance_pct,
+            max_portfolio_open_risk_pct=self.settings.max_portfolio_open_risk_pct,
+            pm_max_entry_price=self.settings.pm_max_entry_price,
+            pm_min_rr_ratio=self.settings.pm_min_rr_ratio,
+            max_chase_drift_r=self.settings.max_chase_drift_r,
+            max_chase_drift_pct=self.settings.max_chase_drift_pct,
+            tier3_brier_unlock_threshold=self.settings.tier3_brier_unlock_threshold,
+            tier3_min_trades_unlock=self.settings.tier3_min_trades_unlock,
             tp_sl_ratio=self.settings.tp_sl_ratio,
             tp_sl_ratio_mean_rev=self.settings.tp_sl_ratio_mean_rev,
             trailing_be_multiplier=self.settings.trailing_be_multiplier,
@@ -470,17 +482,118 @@ class BoltEngineOrchestrator:
             )
         return None
 
+    async def _fetch_execution_quote_price(
+        self,
+        order: ApprovedOrderDTO,
+    ) -> Optional[Decimal]:
+        """
+        Fetches a fresh post-Gate-2 execution quote for realistic PAPER fills and
+        Max-Chase Guard verification. Runs automatically whenever live AI verification
+        is enabled (non-fallback mode) or when `fetch_live_price_for_order` is injected.
+        """
+        custom_fetcher = "fetch_live_price_for_order" in self.__dict__
+        if not custom_fetcher and self.gate2.is_fallback_quant_only_mode():
+            return None
+        return await self.fetch_live_price_for_order(order)
+
+    async def _finalize_and_execute_order(
+        self,
+        anomaly: MarketAnomalyDTO,
+        verification: AIVerificationResultDTO,
+        account_equity_usd: Optional[Decimal] = None,
+        exec_start_mono: Optional[float] = None,
+        execution_quote_price: Optional[Decimal] = None,
+    ) -> Optional[ApprovedOrderDTO]:
+        approved_order = await self.gate3.evaluate_and_size(
+            anomaly=anomaly,
+            verification=verification,
+            account_equity_usd=account_equity_usd,
+            btc_regime=self.gate1.latest_btc_regime,
+        )
+        if approved_order is None:
+            return None
+
+        total_exec_delay_ms = (
+            max(0, int((time.monotonic() - exec_start_mono) * 1000))
+            if exec_start_mono is not None
+            else 0
+        )
+
+        # BOLT v2.2 Post-Gate-2 Live Re-Quote & Max-Chase Guard
+        live_quote = (
+            execution_quote_price
+            if execution_quote_price is not None
+            else await self._fetch_execution_quote_price(approved_order)
+        )
+        if live_quote is not None:
+            rebased_order, chase_reason = self.gate3.evaluate_chase_drift_and_rebase(
+                anomaly=anomaly,
+                order=approved_order,
+                execution_quote_price=live_quote,
+                total_exec_delay_ms=total_exec_delay_ms,
+            )
+            if rebased_order is None:
+                logger.warning(
+                    "[VETO] %s on %s (%s)",
+                    chase_reason,
+                    anomaly.symbol_or_market_id,
+                    anomaly.venue.value,
+                )
+                if self.telemetry_bus is not None:
+                    self.telemetry_bus.emit(
+                        venue=anomaly.venue.value,
+                        symbol=anomaly.symbol_or_market_id,
+                        strategy=anomaly.strategy_type.value,
+                        stage="GATE3_RISK",
+                        outcome="DROP",
+                        direction=approved_order.direction.value,
+                        reason=chase_reason,
+                        metrics={
+                            "drop_code": "STALE_PRICE",
+                            "live_quote": live_quote,
+                            "anomaly_price": anomaly.current_price,
+                            "total_exec_delay_ms": total_exec_delay_ms,
+                        },
+                        ts_utc=anomaly.timestamp_utc,
+                    )
+                return None
+            approved_order = rebased_order
+        else:
+            approved_order = approved_order.model_copy(
+                update={"total_exec_delay_ms": total_exec_delay_ms}
+            )
+
+        if self.settings.execution_mode == ExecutionMode.SEMI_AUTO:
+            await self.telegram_c2.queue_semi_auto_order(
+                anomaly=anomaly,
+                verification=verification,
+                order=approved_order,
+            )
+        else:
+            await self.portfolio.execute_approved_order(
+                order=approved_order,
+                verification=verification,
+            )
+            await self._record_funnel_metrics(
+                now_utc=anomaly.timestamp_utc,
+                trades_opened=1,
+            )
+        return approved_order
+
     async def process_anomaly_through_funnel(
         self,
         anomaly: MarketAnomalyDTO,
         account_equity_usd: Optional[Decimal] = None,
         bypass_pre_gate2_shield: bool = False,
+        execution_quote_price: Optional[Decimal] = None,
     ) -> Optional[ApprovedOrderDTO]:
+        exec_start_mono = time.monotonic()
         if not bypass_pre_gate2_shield:
             allowed = await self.portfolio.filter_anomalies_pre_gate2(
                 anomalies=[anomaly],
                 risk_engine=self.gate3,
                 now_utc=anomaly.timestamp_utc,
+                btc_regime=self.gate1.latest_btc_regime,
             )
             if not allowed:
                 await self._record_funnel_metrics(
@@ -502,30 +615,13 @@ class BoltEngineOrchestrator:
             gate2_approved=1,
         )
 
-        approved_order = await self.gate3.evaluate_and_size(
+        return await self._finalize_and_execute_order(
             anomaly=anomaly,
             verification=verification,
             account_equity_usd=account_equity_usd,
+            exec_start_mono=exec_start_mono,
+            execution_quote_price=execution_quote_price,
         )
-        if approved_order is None:
-            return None
-
-        if self.settings.execution_mode == ExecutionMode.SEMI_AUTO:
-            await self.telegram_c2.queue_semi_auto_order(
-                anomaly=anomaly,
-                verification=verification,
-                order=approved_order,
-            )
-        else:
-            await self.portfolio.execute_approved_order(
-                order=approved_order,
-                verification=verification,
-            )
-            await self._record_funnel_metrics(
-                now_utc=anomaly.timestamp_utc,
-                trades_opened=1,
-            )
-        return approved_order
 
     async def process_anomalies_batch(
         self,
@@ -533,27 +629,103 @@ class BoltEngineOrchestrator:
     ) -> list[ApprovedOrderDTO]:
         if not anomalies:
             return []
+
+        batch_now_utc = anomalies[0].timestamp_utc
+        reserved_paid_slots = 0
+
+        # Step 1: Atomic 4-Layer Pre-Gate-2 Cost Shield & Quota Reservation
         async with self._funnel_lock:
-            batch_now_utc = anomalies[0].timestamp_utc
-            shielded = await self.portfolio.filter_anomalies_pre_gate2(
-                anomalies=anomalies,
-                risk_engine=self.gate3,
-                now_utc=batch_now_utc,
-            )
-            blocked_count = max(0, len(anomalies) - len(shielded))
-            if blocked_count > 0:
-                await self._record_funnel_metrics(
+            async with self._quota_lock:
+                shielded = await self.portfolio.filter_anomalies_pre_gate2(
+                    anomalies=anomalies,
+                    risk_engine=self.gate3,
                     now_utc=batch_now_utc,
-                    pre_gate2_shield_blocked=blocked_count,
+                    btc_regime=self.gate1.latest_btc_regime,
                 )
-            approved_orders: list[ApprovedOrderDTO] = []
-            for idx, anomaly in enumerate(shielded):
-                order = await self.process_anomaly_through_funnel(
-                    anomaly, bypass_pre_gate2_shield=(idx == 0)
+                zero_ai = [
+                    a for a in shielded if a.strategy_type == StrategyType.POLY_STRUCTURAL_ARB
+                ]
+                paid_ai = [
+                    a for a in shielded if a.strategy_type != StrategyType.POLY_STRUCTURAL_ARB
+                ]
+                if paid_ai and self._in_flight_ai_calls > 0:
+                    since_24h_iso = (batch_now_utc - timedelta(hours=24)).isoformat()
+                    calls_24h = await self.verification_repo.count_rolling_24h_ai_calls(
+                        since_utc_iso=since_24h_iso,
+                        exclude_fallback_quant_only=True,
+                    )
+                    headroom = max(
+                        0,
+                        int(self.settings.max_daily_ai_calls)
+                        - calls_24h
+                        - self._in_flight_ai_calls,
+                    )
+                    if len(paid_ai) > headroom:
+                        paid_ai = paid_ai[:headroom]
+                shielded = zero_ai + paid_ai
+                reserved_paid_slots = len(paid_ai)
+                self._in_flight_ai_calls += reserved_paid_slots
+
+                blocked_count = max(0, len(anomalies) - len(shielded))
+                if blocked_count > 0:
+                    await self._record_funnel_metrics(
+                        now_utc=batch_now_utc,
+                        pre_gate2_shield_blocked=blocked_count,
+                    )
+
+        if not shielded:
+            return []
+
+        # Step 2: Parallel Gate-2 AI Verification bounded by Semaphore(3)
+        async def _eval_candidate(
+            cand: MarketAnomalyDTO,
+        ) -> Tuple[MarketAnomalyDTO, Optional[AIVerificationResultDTO], bool, float]:
+            t0 = time.monotonic()
+            async with self._gate2_semaphore:
+                try:
+                    verif, passed = await self.gate2.verify_anomaly(cand)
+                    return cand, verif, passed, t0
+                except Exception as exc:
+                    logger.error(
+                        "[ERROR] Parallel Gate 2 verification failed for %s: %s",
+                        cand.symbol_or_market_id,
+                        exc,
+                    )
+                    return cand, None, False, t0
+
+        try:
+            eval_results = await asyncio.gather(
+                *[_eval_candidate(cand) for cand in shielded]
+            )
+        finally:
+            if reserved_paid_slots > 0:
+                async with self._quota_lock:
+                    self._in_flight_ai_calls = max(
+                        0, self._in_flight_ai_calls - reserved_paid_slots
+                    )
+
+        # Step 3: Serialized Gate 3 Risk, Correlation Lock, Live Re-Quote & Atomic Execution
+        approved_orders: list[ApprovedOrderDTO] = []
+        async with self._funnel_lock:
+            for cand, verification, passed_gate2, exec_start_mono in eval_results:
+                if verification is None or not passed_gate2:
+                    await self._record_funnel_metrics(
+                        now_utc=cand.timestamp_utc,
+                        gate2_vetoed=1,
+                    )
+                    continue
+                await self._record_funnel_metrics(
+                    now_utc=cand.timestamp_utc,
+                    gate2_approved=1,
+                )
+                order = await self._finalize_and_execute_order(
+                    anomaly=cand,
+                    verification=verification,
+                    exec_start_mono=exec_start_mono,
                 )
                 if order is not None:
                     approved_orders.append(order)
-            return approved_orders
+        return approved_orders
 
     async def run_single_scan_cycle(self) -> int:
         hl_anomalies = await self.gate1.scan_hyperliquid()

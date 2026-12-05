@@ -10,10 +10,12 @@ from src.domain.dtos import (
     AccountLedgerDTO,
     ApprovedOrderDTO,
     BrierTrackingDTO,
+    BtcMacroRegimeDTO,
     MarketAnomalyDTO,
     TradeRecordDTO,
 )
 from src.domain.enums import (
+    BtcRegimeState,
     ExecutionMode,
     OrderStatus,
     SignalDirection,
@@ -256,14 +258,18 @@ class PortfolioManager:
         anomalies: Sequence[MarketAnomalyDTO],
         risk_engine: Optional[Gate3RiskEngine] = None,
         now_utc: Optional[datetime] = None,
+        btc_regime: Optional[BtcMacroRegimeDTO] = None,
     ) -> List[MarketAnomalyDTO]:
         """
         Enforces the 4-Layer Pre-Gate-2 Cost & Margin Shield in pure Python ($0 cost)
         before ANY Gate 1 anomaly is allowed to invoke Gate 2 AI models:
-        1. Layer 1 — Circuit Breaker, Max Concurrent Slots, Duplicate Symbol, 70/30 Venue Cap & Margin Guard
-        2. Layer 2 — Per-Symbol Cooldown (ANOMALY_COOLDOWN_MINUTES = 180)
-        3. Layer 3 — Normalized Top-K Ranking per Scan Cycle (MAX_GATE2_CALLS_PER_SCAN = 2)
-        4. Layer 4 — Hard Daily AI Budget Cap (MAX_DAILY_AI_CALLS = 12, counting failed attempts)
+        1. Layer 1 — Circuit Breaker, Max Concurrent Slots, Duplicate Symbol, BTC Macro Regime
+           Counter-Trend Block, HL Volatility Cliff Guard (`HL_MAX_SL_DISTANCE_PCT`),
+           Polymarket Max Entry Price & Min R:R Ceiling Guard, 70/30 Venue Cap & Margin Guard
+        2. Layer 2 — Per-Symbol Cooldown (`ANOMALY_COOLDOWN_MINUTES = 90m`, or adaptive
+           `PM_STALE_COOLDOWN_MINUTES = 240m` after `step2a-short-circuit` freshness rejections)
+        3. Layer 3 — Normalized Top-K Ranking per Scan Cycle (`MAX_GATE2_CALLS_PER_SCAN = 2`)
+        4. Layer 4 — Hard Daily AI Budget Cap (`MAX_DAILY_AI_CALLS = 18`, counting failed attempts)
         """
         if not anomalies:
             return []
@@ -323,6 +329,123 @@ class PortfolioManager:
                 )
                 self._emit_shield_event(anom, "DROP", "Position or pending approval already open", ref_now)
                 continue
+
+            # BOLT v2.2: Pre-Gate-2 Adaptive BTC Macro Regime Filter ($0 AI cost)
+            if anom.venue == VenueType.HYPERLIQUID and btc_regime is not None:
+                is_counter_bear = (
+                    btc_regime.state == BtcRegimeState.SEVERE_BEAR
+                    and anom.proposed_direction == SignalDirection.LONG
+                )
+                is_counter_bull = (
+                    btc_regime.state == BtcRegimeState.SEVERE_BULL
+                    and anom.proposed_direction == SignalDirection.SHORT
+                )
+                if (is_counter_bear or is_counter_bull) and (
+                    anom.strategy_type == StrategyType.MOMENTUM_BREAKOUT
+                ):
+                    logger.info(
+                        "[INFO] Pre-Gate-2 Shield: Skipping %s %s (REGIME_COUNTER_TREND_BLOCK in %s).",
+                        anom.symbol_or_market_id,
+                        anom.proposed_direction.value,
+                        btc_regime.state.value,
+                    )
+                    self._emit_shield_event(
+                        anom,
+                        "DROP",
+                        f"REGIME_COUNTER_TREND_BLOCK ({btc_regime.state.value})",
+                        ref_now,
+                        extra_metrics={"btc_regime": btc_regime.state.value},
+                    )
+                    continue
+
+            # BOLT v2.2: Pre-Gate-2 Hyperliquid Volatility Cliff Guard ($0 AI cost)
+            if (
+                anom.venue == VenueType.HYPERLIQUID
+                and anom.atr_14 is not None
+                and anom.atr_14.is_finite()
+                and anom.atr_14 > Decimal("0")
+                and anom.current_price.is_finite()
+                and anom.current_price > Decimal("0")
+            ):
+                est_sl_dist_pct = (
+                    self._settings.hl_sl_atr_multiplier * anom.atr_14
+                ) / anom.current_price
+                if est_sl_dist_pct > self._settings.hl_max_sl_distance_pct:
+                    logger.info(
+                        "[INFO] Pre-Gate-2 Shield: Skipping %s (WIDE_SL_VOLATILITY_REJECT: %.2f%% > %.2f%%).",
+                        anom.symbol_or_market_id,
+                        float(est_sl_dist_pct) * 100.0,
+                        float(self._settings.hl_max_sl_distance_pct) * 100.0,
+                    )
+                    self._emit_shield_event(
+                        anom,
+                        "DROP",
+                        (
+                            f"WIDE_SL_VOLATILITY_REJECT ({float(est_sl_dist_pct) * 100.0:.2f}% "
+                            f"> {float(self._settings.hl_max_sl_distance_pct) * 100.0:.2f}%)"
+                        ),
+                        ref_now,
+                        extra_metrics={"sl_distance_pct": round(float(est_sl_dist_pct) * 100.0, 2)},
+                    )
+                    continue
+
+            # BOLT v2.2: Pre-Gate-2 Polymarket Max Entry Price & Implied R:R Ceiling Guard ($0 AI cost)
+            if (
+                anom.venue == VenueType.POLYMARKET
+                and anom.strategy_type != StrategyType.POLY_STRUCTURAL_ARB
+                and anom.current_price.is_finite()
+                and Decimal("0") < anom.current_price < Decimal("1")
+            ):
+                cand_entry = (
+                    (Decimal("1") - anom.current_price)
+                    if anom.proposed_direction == SignalDirection.BUY_NO
+                    else anom.current_price
+                )
+                if cand_entry > self._settings.pm_max_entry_price:
+                    logger.info(
+                        "[INFO] Pre-Gate-2 Shield: Skipping PM %s (PM_MAX_ENTRY_PRICE_REJECT: %s > %s).",
+                        anom.symbol_or_market_id,
+                        cand_entry,
+                        self._settings.pm_max_entry_price,
+                    )
+                    self._emit_shield_event(
+                        anom,
+                        "DROP",
+                        f"PM_MAX_ENTRY_PRICE_REJECT ({cand_entry} > {self._settings.pm_max_entry_price})",
+                        ref_now,
+                        extra_metrics={"entry_price": cand_entry},
+                    )
+                    continue
+                pm_tick = (
+                    anom.tick_size
+                    if Decimal("0") < anom.tick_size < Decimal("1")
+                    else Decimal("0.01")
+                )
+                est_sl = max(pm_tick, cand_entry * Decimal("0.25"))
+                est_risk = cand_entry - est_sl
+                if est_risk > Decimal("0"):
+                    max_tp = min(
+                        Decimal("0.98"),
+                        cand_entry
+                        + Decimal("0.85") * max(Decimal("0"), Decimal("0.98") - cand_entry),
+                    )
+                    max_rr = (max_tp - cand_entry) / est_risk
+                    if max_rr < self._settings.pm_min_rr_ratio:
+                        logger.info(
+                            "[INFO] Pre-Gate-2 Shield: Skipping PM %s (PM_MIN_RR_REJECT: max_rr=%.2f < %.2f).",
+                            anom.symbol_or_market_id,
+                            float(max_rr),
+                            float(self._settings.pm_min_rr_ratio),
+                        )
+                        self._emit_shield_event(
+                            anom,
+                            "DROP",
+                            f"PM_MIN_RR_REJECT (max_rr={float(max_rr):.2f} < {float(self._settings.pm_min_rr_ratio):.2f})",
+                            ref_now,
+                            extra_metrics={"max_rr": round(float(max_rr), 3)},
+                        )
+                        continue
+
             if avail_margin is not None:
                 min_req = (
                     self._settings.hl_min_order_usd
@@ -418,7 +541,18 @@ class PortfolioManager:
                                 ref_now,
                             )
                             continue
-                        if age_min < routine_cooldown_min:
+                        eff_routine_cooldown_min = routine_cooldown_min
+                        is_stale_pm_short_circuit = (
+                            anom.venue == VenueType.POLYMARKET
+                            and bool(last_meta.get("is_step2a_short_circuit"))
+                        )
+                        if is_stale_pm_short_circuit:
+                            eff_routine_cooldown_min = max(
+                                routine_cooldown_min,
+                                float(self._settings.pm_stale_cooldown_minutes),
+                            )
+
+                        if age_min < eff_routine_cooldown_min:
                             if self.is_extreme_hyperliquid_breakout(anom):
                                 logger.info(
                                     "[INFO] Pre-Gate-2 Shield: Extreme HL breakout %s (RVOL=%.2fx, |OI_1h|=%.2f%%, age=%.1fm >= %dm) bypassing %dm cooldown window.",
@@ -427,19 +561,24 @@ class PortfolioManager:
                                     abs(anom.oi_delta_1h_pct or 0.0) * 100.0,
                                     age_min,
                                     int(extreme_min_cooldown_min),
-                                    int(routine_cooldown_min),
+                                    int(eff_routine_cooldown_min),
                                 )
                             else:
+                                cooldown_label = (
+                                    f"PM stale-news {int(eff_routine_cooldown_min)}m cooldown (step2a-short-circuit)"
+                                    if is_stale_pm_short_circuit
+                                    else f"Per-symbol {int(eff_routine_cooldown_min)}m cooldown"
+                                )
                                 logger.info(
-                                    "[INFO] Pre-Gate-2 Shield: Skipping %s (within %dm cooldown window: age=%.1fm).",
+                                    "[INFO] Pre-Gate-2 Shield: Skipping %s (%s: age=%.1fm).",
                                     anom.symbol_or_market_id,
-                                    int(routine_cooldown_min),
+                                    cooldown_label,
                                     age_min,
                                 )
                                 self._emit_shield_event(
                                     anom,
                                     "DROP",
-                                    f"Per-symbol {int(routine_cooldown_min)}m cooldown (age={age_min:.0f}m)",
+                                    f"{cooldown_label} (age={age_min:.0f}m)",
                                     ref_now,
                                 )
                                 continue
@@ -812,6 +951,7 @@ class PortfolioManager:
             entry_price=actual_entry_px,
             exit_price=None,
             stop_loss_price=order.stop_loss_price,
+            initial_stop_loss_price=order.stop_loss_price,
             take_profit_price=order.take_profit_price,
             position_size_usd=actual_notional,
             position_size_units=actual_units,
@@ -826,6 +966,10 @@ class PortfolioManager:
             target_token_id=order.target_token_id,
             initial_atr_14=order.initial_atr_14,
             trailing_be_activated=False,
+            ratchet_stage=0,
+            macro_theme=order.macro_theme,
+            quote_drift_pct=order.quote_drift_pct,
+            total_exec_delay_ms=order.total_exec_delay_ms,
             margin_locked_usd=margin_to_lock,
             sz_decimals=order.sz_decimals,
             tick_size=order.tick_size,
@@ -878,7 +1022,7 @@ class PortfolioManager:
                 await self._brier_repo.record_prediction(brier_dto)
 
         logger.info(
-            "[ORDER] Recorded open trade %s (%s %s mode=%s) size_usd=%s entry=%s sl=%s tp=%s entry_fee=%s",
+            "[ORDER] Recorded open trade %s (%s %s mode=%s) size_usd=%s entry=%s sl=%s tp=%s entry_fee=%s drift_pct=%s delay_ms=%s",
             trade_record.order_id,
             trade_record.venue.value,
             trade_record.symbol_or_market_id,
@@ -888,6 +1032,8 @@ class PortfolioManager:
             trade_record.stop_loss_price,
             trade_record.take_profit_price,
             entry_fee_usd,
+            trade_record.quote_drift_pct,
+            trade_record.total_exec_delay_ms,
         )
         if self._telemetry_bus is not None:
             self._telemetry_bus.emit(
@@ -905,6 +1051,8 @@ class PortfolioManager:
                     "take_profit": trade_record.take_profit_price,
                     "size_usd": trade_record.position_size_usd,
                     "entry_fee_usd": entry_fee_usd,
+                    "quote_drift_pct": trade_record.quote_drift_pct,
+                    "total_exec_delay_ms": trade_record.total_exec_delay_ms,
                 },
                 ts_utc=ref_now,
             )
@@ -967,7 +1115,8 @@ class PortfolioManager:
             if trade.margin_locked_usd > Decimal("0")
             else self.compute_locked_margin_usd(trade.venue, trade.position_size_usd)
         )
-        outcome = 1 if net_realized_pnl > Decimal("0") else 0
+        is_neutral_be = status == OrderStatus.CLOSED_BE
+        outcome = 1 if (status == OrderStatus.CLOSED_TP_TRAIL or net_realized_pnl > Decimal("0")) else 0
 
         shared_client = self._get_shared_sqlite_client()
         updated_ledger: Optional[AccountLedgerDTO] = None
@@ -994,11 +1143,18 @@ class PortfolioManager:
                         conn=conn,
                     )
                 if self._brier_repo is not None:
-                    await self._brier_repo.resolve_prediction(
-                        prediction_id=f"brier-{trade.order_id}",
-                        actual_outcome=outcome,
-                        conn=conn,
-                    )
+                    if is_neutral_be:
+                        if hasattr(self._brier_repo, "mark_neutral_breakeven"):
+                            await self._brier_repo.mark_neutral_breakeven(
+                                prediction_id=f"brier-{trade.order_id}",
+                                conn=conn,
+                            )
+                    else:
+                        await self._brier_repo.resolve_prediction(
+                            prediction_id=f"brier-{trade.order_id}",
+                            actual_outcome=outcome,
+                            conn=conn,
+                        )
         else:
             await self._trade_repo.close_trade(
                 order_id=trade.order_id,
@@ -1019,10 +1175,16 @@ class PortfolioManager:
                     now_utc=ref_now,
                 )
             if self._brier_repo is not None:
-                await self._brier_repo.resolve_prediction(
-                    prediction_id=f"brier-{trade.order_id}",
-                    actual_outcome=outcome,
-                )
+                if is_neutral_be:
+                    if hasattr(self._brier_repo, "mark_neutral_breakeven"):
+                        await self._brier_repo.mark_neutral_breakeven(
+                            prediction_id=f"brier-{trade.order_id}",
+                        )
+                else:
+                    await self._brier_repo.resolve_prediction(
+                        prediction_id=f"brier-{trade.order_id}",
+                        actual_outcome=outcome,
+                    )
 
         closed_record = await self._trade_repo.get_trade(trade.order_id)
         if self._telemetry_bus is not None:
@@ -1441,6 +1603,73 @@ class PortfolioManager:
             "fill_count": len(candidates),
         }
 
+    def _classify_sl_exit(
+        self,
+        trade: TradeRecordDTO,
+        exit_px: Decimal,
+        est_net_pnl_usd: Optional[Decimal] = None,
+    ) -> tuple[OrderStatus, str]:
+        """
+        BOLT v2.2 clean exit classification for Hyperliquid & Polymarket stop exits:
+        - After Ratchet Step 2 (`ratchet_stage >= 2`) with net profit > 0 ->
+          `CLOSED_TP_TRAIL` (`TRAILING_PROFIT_LOCK_HIT`, counted as a win in Brier & stats).
+        - After Ratchet Step 1 (`ratchet_stage == 1` or `trailing_be_activated` with
+          exit at/better than entry, or `abs(net_pnl) <= max(0.15, 0.20 * init_risk)`
+          and exit at/better than entry) -> `CLOSED_BE` (`TRAILING_BE_HIT`, excluded from
+          Brier penalty & win-rate denominator).
+        - Otherwise -> `CLOSED_SL` (`STOP_LOSS_HIT`).
+        """
+        if trade.venue != VenueType.HYPERLIQUID:
+            return OrderStatus.CLOSED_SL, "STOP_LOSS_HIT"
+
+        units = (
+            trade.filled_units
+            if trade.filled_units is not None and trade.filled_units > Decimal("0")
+            else trade.position_size_units
+        )
+        if (
+            trade.initial_stop_loss_price is not None
+            and trade.initial_stop_loss_price > Decimal("0")
+        ):
+            init_r_dist = abs(trade.entry_price - trade.initial_stop_loss_price)
+        elif trade.initial_atr_14 is not None and trade.initial_atr_14 > Decimal("0"):
+            init_r_dist = self._settings.hl_sl_atr_multiplier * trade.initial_atr_14
+        else:
+            init_r_dist = abs(trade.entry_price - trade.stop_loss_price)
+        init_risk_usd = init_r_dist * units
+
+        if est_net_pnl_usd is not None:
+            proj_net_pnl = est_net_pnl_usd
+        else:
+            gross_pnl = self.compute_position_pnl_usd(trade, exit_px)
+            exit_fee = self.compute_taker_fee_usd(trade.venue, exit_px * units)
+            slip = (
+                Decimal("0.000000")
+                if trade.execution_mode != ExecutionMode.PAPER
+                else trade.slippage_est_usd
+            )
+            proj_net_pnl = gross_pnl - (trade.fees_paid_usd + exit_fee) - slip
+
+        if trade.direction == SignalDirection.LONG:
+            exit_at_or_better = exit_px >= trade.entry_price
+        elif trade.direction == SignalDirection.SHORT:
+            exit_at_or_better = exit_px <= trade.entry_price
+        else:
+            exit_at_or_better = False
+
+        if trade.ratchet_stage >= 2 and proj_net_pnl > Decimal("0"):
+            return OrderStatus.CLOSED_TP_TRAIL, "TRAILING_PROFIT_LOCK_HIT"
+
+        be_tol_usd = max(Decimal("0.15"), Decimal("0.20") * init_risk_usd)
+        if (
+            trade.ratchet_stage == 1
+            or (trade.trailing_be_activated and trade.ratchet_stage < 2 and exit_at_or_better)
+            or (exit_at_or_better and abs(proj_net_pnl) <= be_tol_usd)
+        ):
+            return OrderStatus.CLOSED_BE, "TRAILING_BE_HIT"
+
+        return OrderStatus.CLOSED_SL, "STOP_LOSS_HIT"
+
     async def reconcile_open_positions(
         self,
         live_prices: Dict[str, Decimal],
@@ -1541,7 +1770,27 @@ class PortfolioManager:
                         if fill_pnl is not None
                         else self.compute_position_pnl_usd(trade, fill_px)
                     )
-                    if est_pnl > Decimal("0"):
+                    sl_dist_to_fill = abs(fill_px - trade.stop_loss_price)
+                    tp_dist_to_fill = abs(fill_px - trade.take_profit_price)
+                    if trade.ratchet_stage >= 2 and est_pnl > Decimal("0") and sl_dist_to_fill < tp_dist_to_fill:
+                        reconcile_status = OrderStatus.CLOSED_TP_TRAIL
+                        reconcile_reason = "TRAILING_PROFIT_LOCK_HIT"
+                    elif (
+                        trade.ratchet_stage == 1 or trade.trailing_be_activated
+                    ) and sl_dist_to_fill <= tp_dist_to_fill:
+                        be_cls_status, be_cls_reason = self._classify_sl_exit(
+                            trade, fill_px, est_net_pnl_usd=est_pnl
+                        )
+                        if be_cls_status == OrderStatus.CLOSED_BE:
+                            reconcile_status = OrderStatus.CLOSED_BE
+                            reconcile_reason = be_cls_reason
+                        elif est_pnl > Decimal("0"):
+                            reconcile_status = OrderStatus.CLOSED_TP
+                            reconcile_reason = "EXCHANGE_TP_OR_PROFIT_FILL"
+                        else:
+                            reconcile_status = OrderStatus.CLOSED_SL
+                            reconcile_reason = "EXCHANGE_SL_OR_LOSS_FILL"
+                    elif est_pnl > Decimal("0"):
                         reconcile_status = OrderStatus.CLOSED_TP
                         reconcile_reason = "EXCHANGE_TP_OR_PROFIT_FILL"
                     else:
@@ -1820,11 +2069,14 @@ class PortfolioManager:
                             )
                             continue
 
-                close_reason = close_reason_override or (
-                    "TAKE_PROFIT_HIT"
-                    if hit_status == OrderStatus.CLOSED_TP
-                    else "STOP_LOSS_HIT"
-                )
+                if close_reason_override is not None:
+                    close_reason = close_reason_override
+                elif hit_status == OrderStatus.CLOSED_TP:
+                    close_reason = "TAKE_PROFIT_HIT"
+                elif hit_status == OrderStatus.CLOSED_SL:
+                    hit_status, close_reason = self._classify_sl_exit(trade, exit_px)
+                else:
+                    close_reason = "STOP_LOSS_HIT"
                 updated_trade = await self._close_trade_atomically(
                     trade=trade,
                     status=hit_status,
@@ -1851,42 +2103,54 @@ class PortfolioManager:
                     )
                 continue
 
-            # 5. Check trailing stop to breakeven for Hyperliquid trades (only once per trade)
+            # 5. BOLT v2.2 Two-Stage Stepped Ratchet SL for Hyperliquid trades (strict monotonicity)
+            effective_ratchet_stage = max(
+                int(trade.ratchet_stage), 1 if trade.trailing_be_activated else 0
+            )
             if (
                 trade.venue == VenueType.HYPERLIQUID
                 and current_px is not None
-                and not trade.trailing_be_activated
+                and effective_ratchet_stage < 2
             ):
-                if atr_by_symbol and trade.symbol_or_market_id in atr_by_symbol:
-                    atr_val = atr_by_symbol[trade.symbol_or_market_id]
+                if (
+                    trade.initial_stop_loss_price is not None
+                    and trade.initial_stop_loss_price > Decimal("0")
+                ):
+                    initial_r_dist = abs(trade.entry_price - trade.initial_stop_loss_price)
+                elif atr_by_symbol and trade.symbol_or_market_id in atr_by_symbol:
+                    initial_r_dist = (
+                        self._settings.hl_sl_atr_multiplier
+                        * atr_by_symbol[trade.symbol_or_market_id]
+                    )
                 elif trade.initial_atr_14 is not None and trade.initial_atr_14 > Decimal("0"):
-                    atr_val = trade.initial_atr_14
+                    initial_r_dist = self._settings.hl_sl_atr_multiplier * trade.initial_atr_14
                 else:
-                    initial_dist = abs(trade.entry_price - trade.stop_loss_price)
-                    atr_val = initial_dist / self._settings.hl_sl_atr_multiplier
+                    initial_r_dist = abs(trade.entry_price - trade.stop_loss_price)
 
-                if atr_val > Decimal("0"):
+                if initial_r_dist > Decimal("0"):
                     roundtrip_fee_rate = (
                         self._settings.hl_taker_fee_bps * Decimal("2")
                     ) / Decimal("10000")
-                    be_mult = (
+                    step1_mult = (
                         self._settings.trailing_be_multiplier_mean_rev
                         if trade.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
                         else self._settings.trailing_be_multiplier
                     )
-                    new_sl = Gate3RiskEngine.compute_trailing_stop_breakeven(
+                    ratchet_res = Gate3RiskEngine.compute_stepped_ratchet_stop(
                         entry_price=trade.entry_price,
                         current_price=current_px,
                         current_stop_loss=trade.stop_loss_price,
-                        atr_14=atr_val,
+                        initial_r_distance=initial_r_dist,
                         direction=trade.direction,
+                        strategy_type=trade.strategy_type,
+                        current_ratchet_stage=effective_ratchet_stage,
                         fee_rate=roundtrip_fee_rate,
-                        sz_decimals=trade.sz_decimals,
-                        trailing_be_multiplier=be_mult,
                         slippage_buffer=Gate3RiskEngine.TRAILING_BE_SLIPPAGE_BUFFER,
-                        atr_stop_multiplier=self._settings.hl_sl_atr_multiplier,
+                        sz_decimals=trade.sz_decimals,
+                        step1_trigger_r=step1_mult,
                     )
-                    if new_sl is not None:
+                    if ratchet_res is not None:
+                        new_sl, new_stage = ratchet_res
                         new_sl_oid: Optional[str] = None
                         if is_live_trade and self._hl_client is not None:
                             try:
@@ -1909,7 +2173,7 @@ class PortfolioManager:
                                     new_sl_oid = str(rep["sl_order_id"])
                             except Exception as exc:
                                 logger.error(
-                                    "[ERROR] Live Hyperliquid trailing SL replacement failed for %s: %s",
+                                    "[ERROR] Live Hyperliquid stepped ratchet SL replacement failed for %s: %s",
                                     trade.order_id,
                                     exc,
                                 )
@@ -1920,13 +2184,17 @@ class PortfolioManager:
                             new_sl,
                             trailing_be_activated=True,
                             sl_order_id=new_sl_oid,
+                            ratchet_stage=new_stage,
                         )
                         updated_trade = await self._trade_repo.get_trade(trade.order_id)
                         if updated_trade is not None:
                             closed_or_updated.append(updated_trade)
                         logger.info(
-                            "[ORDER] Trailing stop moved to breakeven for %s: new_sl=%s sl_oid=%s",
+                            "[ORDER] Stepped ratchet SL stage=%d for %s (%s): old_sl=%s -> new_sl=%s sl_oid=%s",
+                            new_stage,
                             trade.order_id,
+                            trade.symbol_or_market_id,
+                            trade.stop_loss_price,
                             new_sl,
                             new_sl_oid,
                         )

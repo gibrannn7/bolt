@@ -44,7 +44,7 @@ def _make_hl_anomaly(
         funding_rate_hourly=0.000012,
         vwap_distance_pct=0.021,
         btc_1h_return_pct=0.008,
-        atr_14=Decimal("2.0"),
+        atr_14=Decimal("1.5"),
         bid_ask_spread=Decimal("0.01"),
         proposed_direction=SignalDirection.LONG,
         spot_perp_basis_pct=0.14,
@@ -69,7 +69,7 @@ def _make_pm_anomaly(
         no_token_id=f"no-{market_id}",
         tick_size=Decimal("0.01"),
         sz_decimals_or_tick=Decimal("0.01"),
-        current_price=Decimal("0.42"),
+        current_price=Decimal("0.30"),
         rvol_ratio=2.7,
         hours_to_resolution=18.5,
         market_volume_usd=Decimal("125000"),
@@ -694,8 +694,8 @@ async def test_v113_initial_digest_timestamps_and_batch_shield_deduplication(
         a2 = _make_hl_anomaly("anom-batch-2", symbol="ETH", ts=batch_ts + timedelta(minutes=5))
         a3 = _make_hl_anomaly("anom-batch-3", symbol="SUI", ts=batch_ts + timedelta(minutes=5))
         await orch.process_anomalies_batch([a2, a3])
-        # Batch shield (1) + idx=0 bypassed (0) + idx=1 re-checked (1) = 2 calls total!
-        assert len(shield_calls) == 2
+        # BOLT v2.2 atomic shield runs ONCE per batch before parallel Gate 2 fan-out!
+        assert len(shield_calls) == 1
         assert shield_calls[0] == a2.timestamp_utc
     finally:
         await orch.shutdown()

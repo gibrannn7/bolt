@@ -90,6 +90,37 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       ? Math.min(100, (summary.ai_calls_24h_used / summary.ai_calls_24h_cap) * 100)
       : 0;
 
+  const regimeState = summary.btc_regime?.state ?? "NEUTRAL";
+  const regimeShort =
+    regimeState === "SEVERE_BEAR"
+      ? "BEAR"
+      : regimeState === "SEVERE_BULL"
+      ? "BULL"
+      : "NEUTRAL";
+  const regimeBadgeClass =
+    regimeState === "SEVERE_BEAR"
+      ? "border-[#EF4444]/60 text-[#EF4444] bg-[#EF4444]/10"
+      : regimeState === "SEVERE_BULL"
+      ? "border-[#10B981]/60 text-[#10B981] bg-[#10B981]/10"
+      : "border-[#30363D] text-[#848D97] bg-[#0A0C0F]";
+  const regimeTitle =
+    summary.btc_regime?.btc_6h_chg_pct !== null &&
+    summary.btc_regime?.btc_6h_chg_pct !== undefined
+      ? `BTC Regime ${regimeState} | 6H: ${summary.btc_regime.btc_6h_chg_pct.toFixed(2)}% | 24H: ${(summary.btc_regime.btc_24h_chg_pct ?? 0).toFixed(2)}%`
+      : `BTC Macro Regime: ${regimeState}`;
+
+  const openRiskUsd = summary.portfolio_open_risk_usd ?? 0;
+  const maxRiskUsd = summary.portfolio_max_risk_usd ?? 4.5;
+  const riskRatio = maxRiskUsd > 0 ? openRiskUsd / maxRiskUsd : 0;
+  const riskBadgeClass =
+    riskRatio >= 0.9
+      ? "border-[#EF4444]/60 text-[#EF4444] bg-[#EF4444]/10"
+      : riskRatio >= 0.65
+      ? "border-[#D97706]/60 text-[#D97706] bg-[#D97706]/10"
+      : "border-[#30363D] text-[#E6EDF3] bg-[#0A0C0F]";
+
+  const closedBeCount = summary.closed_be_count ?? 0;
+
   return (
     <header className="bg-[#111419] border-b border-[#222832]">
       {/* Top Status Bar */}
@@ -98,7 +129,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <div className="flex items-center gap-2">
             <span className="inline-block w-1.5 h-4 bg-[#10B981] rounded-[1px]" />
             <span className="font-mono text-xs sm:text-sm font-semibold tracking-wider text-[#E6EDF3]">
-              BOLT // v2.1.1 TELEMETRY
+              BOLT // v2.2 TELEMETRY
             </span>
           </div>
           <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-[#30363D] bg-[#0A0C0F] text-[#848D97] rounded-[2px]">
@@ -108,6 +139,18 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border rounded-[2px] ${modeBadgeClass}`}
           >
             {summary.execution_mode}
+          </span>
+          <span
+            title={regimeTitle}
+            className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border rounded-[2px] tabular-nums ${regimeBadgeClass}`}
+          >
+            REGIME: {regimeShort}
+          </span>
+          <span
+            title={`Portfolio Open Risk Budget (4.5% equity cap)`}
+            className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border rounded-[2px] tabular-nums ${riskBadgeClass}`}
+          >
+            RISK: {formatUsd(openRiskUsd)} / {formatUsd(maxRiskUsd)}
           </span>
           {summary.circuit_breaker_active && (
             <span
@@ -207,12 +250,12 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             WIN RATE
           </div>
           <div className="mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums text-[#E6EDF3]">
-            {summary.total_closed_trades > 0
+            {summary.wins + summary.losses > 0
               ? `${summary.win_rate_pct.toFixed(1)}%`
               : "--"}
           </div>
           <div className="text-[10px] font-mono tabular-nums text-[#848D97]">
-            {summary.wins}W / {summary.losses}L ({summary.total_closed_trades})
+            {summary.wins}W / {summary.losses}L / {closedBeCount}BE
           </div>
         </div>
 

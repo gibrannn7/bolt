@@ -15,6 +15,22 @@ class HealthResponse(BaseModel):
     auth_required: bool = False
 
 
+class CircuitBreakerOverview(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    active: bool = False
+    reason: Optional[str] = None
+    resume_at_utc: Optional[str] = None
+
+
+class BtcRegimeOverview(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    state: str = "NEUTRAL"
+    btc_6h_chg_pct: Optional[float] = None
+    btc_24h_chg_pct: Optional[float] = None
+
+
 class SummaryMetrics(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -31,11 +47,16 @@ class SummaryMetrics(BaseModel):
     total_closed_trades: int
     wins: int
     losses: int
+    closed_be_count: int = 0
+    closed_tp_trail_count: int = 0
     win_rate_pct: float
     profit_factor: Optional[float] = None
     mean_brier_score: Optional[float] = None
     ai_calls_24h_used: int
     ai_calls_24h_cap: int
+    portfolio_open_risk_usd: float = 0.0
+    portfolio_max_risk_usd: float = 4.5
+    btc_regime: BtcRegimeOverview = Field(default_factory=BtcRegimeOverview)
     circuit_breaker_active: bool
     circuit_breaker_reason: str = ""
     circuit_breaker_until_utc: Optional[str] = None
@@ -107,6 +128,7 @@ class OpenPositionItem(BaseModel):
     execution_mode: str
     entry_price: float
     stop_loss_price: float
+    initial_stop_loss_price: Optional[float] = None
     take_profit_price: float
     position_size_usd: float
     position_size_units: float
@@ -115,6 +137,7 @@ class OpenPositionItem(BaseModel):
     mfe_pct: float
     mae_pct: float
     trailing_be_activated: bool
+    ratchet_stage: int = 0
     conviction_tier: str = "TIER_2_FULL"
     risk_multiplier: float = 1.0
     opened_at_utc: str
@@ -205,3 +228,57 @@ class SnapshotResponse(BaseModel):
     recent_transactions: List[TransactionItem]
     recent_decisions: List[DecisionItem]
     recent_events: List[TelemetryEventItem]
+
+
+class OverviewResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: str = "1.0"
+    generated_at_utc: str
+    db_connected: bool
+    circuit_breaker: CircuitBreakerOverview
+    btc_regime: BtcRegimeOverview
+    portfolio_open_risk_usd: float
+    portfolio_max_risk_usd: float
+    closed_be_count: int
+    closed_tp_trail_count: int
+    wins: int
+    losses: int
+    total_closed_trades: int
+    win_rate_pct: float
+    equity_usd: float
+
+
+class CandlePoint(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    t: int
+    o: float
+    h: float
+    l: float
+    c: float
+    v: float = 0.0
+
+
+class PositionCandlesResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    order_id: str
+    venue: str
+    symbol: str
+    direction: str
+    strategy: str
+    chart_mode: str = "CANDLES"
+    interval: str = "15m"
+    cached: bool = False
+    entry_price: float
+    stop_loss_price: float
+    initial_stop_loss_price: float
+    take_profit_price: float
+    ratchet_step1_price: Optional[float] = None
+    ratchet_step2_price: Optional[float] = None
+    ratchet_step1_trigger_r: Optional[float] = None
+    ratchet_step2_trigger_r: Optional[float] = None
+    ratchet_stage: int = 0
+    opened_at_utc: str
+    candles: List[CandlePoint] = Field(default_factory=list)

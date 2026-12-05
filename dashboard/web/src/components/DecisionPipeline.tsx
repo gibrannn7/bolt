@@ -185,6 +185,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
   }, []);
 
   const fireBeam = useCallback((ev: TelemetryEventItem) => {
+    if (ev.stage === "REGIME_STATUS") return;
     const mapped = mapEventToBeam(ev);
     const seq = ++beamSeqRef.current;
     const beamId = `beam-${seq}-${ev.event_id}`;
@@ -221,8 +222,9 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
 
   // Build replayable cycle trace (prefers recent_events; falls back to recent_decisions if JSONL is empty)
   const replayTrace = useMemo<TelemetryEventItem[]>(() => {
-    if (events.length > 0) {
-      return events.slice(-12);
+    const pipelineEvents = events.filter((e) => e.stage !== "REGIME_STATUS");
+    if (pipelineEvents.length > 0) {
+      return pipelineEvents.slice(-12);
     }
     if (recentDecisions.length > 0) {
       return recentDecisions
@@ -346,6 +348,41 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
   const gate1PassCount = funnel24h.hl_passed_gate1 + funnel24h.pm_passed_gate1;
   const shieldDropCount = funnel24h.pre_gate2_shield_blocked;
   const gate2Total = funnel24h.gate2_approved + funnel24h.gate2_vetoed;
+
+  const gate3Stats = useMemo(() => {
+    let passCount = 0;
+    let dropCount = 0;
+    const reasonCounts: Record<string, number> = {};
+    for (const ev of events) {
+      if (ev.stage !== "GATE3_RISK") continue;
+      if (ev.outcome === "PASS" || ev.outcome === "EXECUTE") {
+        passCount += 1;
+      } else if (ev.outcome === "DROP" || ev.outcome === "VETO") {
+        dropCount += 1;
+        const metricCode =
+          typeof ev.metrics?.drop_code === "string" && ev.metrics.drop_code.trim()
+            ? ev.metrics.drop_code.trim().toUpperCase()
+            : "";
+        const reasonPrefix = ev.reason.includes(":")
+          ? ev.reason.split(":")[0].trim().toUpperCase()
+          : "";
+        const code = metricCode || reasonPrefix || "DROP";
+        reasonCounts[code] = (reasonCounts[code] || 0) + 1;
+      }
+    }
+    if (passCount === 0 && funnel24h.trades_opened > 0) {
+      passCount = funnel24h.trades_opened;
+    }
+    const topCodes = Object.entries(reasonCounts)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+      .map(([code]) => code);
+    return {
+      passCount,
+      dropCount,
+      topCodesLabel: topCodes.length > 0 ? topCodes.join(" / ") : "4.5% CAP / 2.4ATR",
+    };
+  }, [events, funnel24h.trades_opened]);
 
   const rejectionPills = useMemo(() => {
     const drops = events
@@ -823,20 +860,23 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             <text
               x="840"
               y="117"
-              fill="#848D97"
-              fontSize="9.5"
+              fill={gate3Stats.dropCount > 0 ? "#D97706" : "#848D97"}
+              fontSize="9"
               fontFamily="JetBrains Mono, monospace"
             >
-              2.4ATR / KELLY / CB
+              {gate3Stats.topCodesLabel.slice(0, 19)}
             </text>
             <text
               x="840"
               y="132"
-              fill="#848D97"
+              fill="#E6EDF3"
               fontSize="10"
               fontFamily="JetBrains Mono, monospace"
             >
-              TIERS 0.5-1.25x
+              <tspan fill="#10B981">{gate3Stats.passCount}P</tspan>
+              <tspan fill="#484F58"> / </tspan>
+              <tspan fill="#EF4444">{gate3Stats.dropCount}D</tspan>
+              <tspan fill="#848D97"> ({gate3Stats.passCount + gate3Stats.dropCount})</tspan>
             </text>
           </g>
 
@@ -958,8 +998,8 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             id: "GATE3" as NodeId,
             kicker: "STAGE 04",
             title: "GATE 3 EV RISK",
-            stat: "2.4x ATR / KELLY",
-            accent: "text-[#848D97]",
+            stat: `${gate3Stats.passCount} PASS / ${gate3Stats.dropCount} DROP`,
+            accent: gate3Stats.dropCount > 0 ? "text-[#D97706]" : "text-[#E6EDF3]",
           },
           {
             id: "EXECUTION" as NodeId,

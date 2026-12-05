@@ -10,13 +10,14 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
 from src.domain.dtos import (
+    BtcMacroRegimeDTO,
     CandleDTO,
     HyperliquidAssetContextDTO,
     MarketAnomalyDTO,
     PolymarketCandidateDTO,
     PolymarketSnapshotDTO,
 )
-from src.domain.enums import SignalDirection, StrategyType, VenueType
+from src.domain.enums import BtcRegimeState, SignalDirection, StrategyType, VenueType
 from src.domain.interfaces import (
     HyperliquidVenueAdapter,
     PolymarketSnapshotRepositoryProtocol,
@@ -35,20 +36,40 @@ _HTF_LOOKBACK_MS: int = 60 * 3_600_000  # 60h = 240 closed 15m bars for EMA-200 
 _PM_SPORTS_NOISE_RE = re.compile(
     r"(?i)(?:"
     r"\bvs\."
+    r"|\bcounter[- ]?strike\b"
     r"|\bcs2\b"
+    r"|\bcsgo\b"
     r"|\bdota\b"
     r"|\bleague\s+of\s+legends\b"
     r"|\bvalorant\b"
+    r"|\boverwatch\b"
+    r"|\brocket\s+league\b"
+    r"|\be-?sports?\b"
+    r"|\bbo3\b"
+    r"|\bbo5\b"
     r"|\bnba\b"
     r"|\bnfl\b"
     r"|\bnhl\b"
     r"|\bmlb\b"
+    r"|\bncaa\b"
+    r"|\bfifa\b"
+    r"|\bworld\s+cup\b"
+    r"|\bsuper\s+bowl\b"
     r"|\bpremier\s+league\b"
     r"|\bla\s+liga\b"
     r"|\bchampions\s+league\b"
+    r"|\bserie\s+a\b"
+    r"|\bbundesliga\b"
     r"|\bufc\b"
+    r"|\bmma\b"
+    r"|\bboxing\b"
     r"|\btennis\b"
+    r"|\bgolf\b"
+    r"|\bformula\s+1\b"
+    r"|\bf1\b"
+    r"|\bnascar\b"
     r"|\btweets?\b"
+    r"|\bmentions?\b"
     r"|\belon\s+musk\b"
     r"|\bpost\s+\d+\b"
     r"|\bfollowers\b"
@@ -61,7 +82,9 @@ _PM_SPORTS_NOISE_RE = re.compile(
     r"|\boscars?\b"
     r"|\bgrammys?\b"
     r"|\bemmys?\b"
+    r"|\bgolden\s+globes?\b"
     r"|\bmrbeast\b"
+    r"|\btaylor\s+swift\b"
     r")"
 )
 
@@ -548,6 +571,123 @@ def evaluate_btc_macro_regime(
     return True
 
 
+_FOUR_HOUR_MS: int = 4 * 3_600_000
+
+
+def aggregate_1h_to_4h_candles(candles_1h: Sequence[CandleDTO]) -> List[CandleDTO]:
+    """
+    Deterministically aggregates ordered 1h candles into UTC-aligned 4h candles
+    so BTC 6h/24h changes and 4h EMA20/EMA50 can be computed from a single 1h API call.
+    """
+    if not candles_1h:
+        return []
+    ordered = sorted(candles_1h, key=lambda c: c.timestamp_open_ms)
+    buckets: Dict[int, List[CandleDTO]] = {}
+    for c in ordered:
+        b_open = (c.timestamp_open_ms // _FOUR_HOUR_MS) * _FOUR_HOUR_MS
+        buckets.setdefault(b_open, []).append(c)
+
+    out: List[CandleDTO] = []
+    for b_open in sorted(buckets.keys()):
+        grp = buckets[b_open]
+        out.append(
+            CandleDTO(
+                timestamp_open_ms=b_open,
+                timestamp_close_ms=b_open + _FOUR_HOUR_MS,
+                symbol=grp[0].symbol,
+                interval="4h",
+                open=grp[0].open,
+                high=max(c.high for c in grp),
+                low=min(c.low for c in grp),
+                close=grp[-1].close,
+                volume=sum((c.volume for c in grp), Decimal("0")),
+                num_trades=sum(c.num_trades for c in grp),
+            )
+        )
+    return out
+
+
+def compute_btc_macro_regime(
+    candles_1h: Optional[Sequence[CandleDTO]] = None,
+    candles_4h: Optional[Sequence[CandleDTO]] = None,
+    now_utc: Optional[datetime] = None,
+) -> BtcMacroRegimeDTO:
+    """
+    BOLT v2.2 Adaptive BTC Higher-Timeframe Regime Classifier:
+    - Computes BTC EMA20_4H, EMA50_4H, 6H change (%), and 24H change (%).
+    - SEVERE_BEAR: BTC < EMA20_4H AND (btc_6h_chg <= -3.0% OR btc_24h_chg <= -5.0%)
+    - SEVERE_BULL: BTC > EMA20_4H AND (btc_6h_chg >= +3.0% OR btc_24h_chg >= +5.0%)
+    - NEUTRAL: all other conditions.
+    """
+    ref_now = now_utc or datetime.now(timezone.utc)
+    bars_1h = sorted(candles_1h, key=lambda c: c.timestamp_open_ms) if candles_1h else []
+    bars_4h = (
+        sorted(candles_4h, key=lambda c: c.timestamp_open_ms)
+        if candles_4h
+        else aggregate_1h_to_4h_candles(bars_1h)
+    )
+
+    if not bars_4h and not bars_1h:
+        return BtcMacroRegimeDTO(state=BtcRegimeState.NEUTRAL, updated_at_utc=ref_now)
+
+    btc_px = bars_1h[-1].close if bars_1h else bars_4h[-1].close
+    if not btc_px.is_finite() or btc_px <= Decimal("0"):
+        return BtcMacroRegimeDTO(state=BtcRegimeState.NEUTRAL, updated_at_utc=ref_now)
+
+    closes_4h = [c.close for c in bars_4h] if bars_4h else [c.close for c in bars_1h]
+    ema20_arr = calculate_ema_series(closes_4h, 20)
+    ema50_arr = calculate_ema_series(closes_4h, 50)
+    ema20_val = float(ema20_arr[-1]) if ema20_arr.size > 0 else float(btc_px)
+    ema50_val = float(ema50_arr[-1]) if ema50_arr.size > 0 else float(btc_px)
+
+    btc_6h_chg_pct: Optional[float] = None
+    btc_24h_chg_pct: Optional[float] = None
+    if len(bars_1h) >= 7:
+        p6 = float(bars_1h[-7].close)
+        if p6 > 0.0:
+            btc_6h_chg_pct = round(((float(btc_px) - p6) / p6) * 100.0, 3)
+    elif len(bars_4h) >= 3:
+        p8 = float(bars_4h[-3].close)
+        if p8 > 0.0:
+            btc_6h_chg_pct = round(((float(btc_px) - p8) / p8) * 100.0, 3)
+
+    if len(bars_1h) >= 25:
+        p24 = float(bars_1h[-25].close)
+        if p24 > 0.0:
+            btc_24h_chg_pct = round(((float(btc_px) - p24) / p24) * 100.0, 3)
+    elif len(bars_4h) >= 7:
+        p24 = float(bars_4h[-7].close)
+        if p24 > 0.0:
+            btc_24h_chg_pct = round(((float(btc_px) - p24) / p24) * 100.0, 3)
+
+    btc_px_f = float(btc_px)
+    bear_move = (
+        (btc_6h_chg_pct is not None and btc_6h_chg_pct <= -3.0)
+        or (btc_24h_chg_pct is not None and btc_24h_chg_pct <= -5.0)
+    )
+    bull_move = (
+        (btc_6h_chg_pct is not None and btc_6h_chg_pct >= 3.0)
+        or (btc_24h_chg_pct is not None and btc_24h_chg_pct >= 5.0)
+    )
+
+    if btc_px_f < ema20_val and bear_move:
+        state = BtcRegimeState.SEVERE_BEAR
+    elif btc_px_f > ema20_val and bull_move:
+        state = BtcRegimeState.SEVERE_BULL
+    else:
+        state = BtcRegimeState.NEUTRAL
+
+    return BtcMacroRegimeDTO(
+        state=state,
+        btc_price=btc_px,
+        ema20_4h=Decimal(f"{ema20_val:.4f}"),
+        ema50_4h=Decimal(f"{ema50_val:.4f}"),
+        btc_6h_chg_pct=btc_6h_chg_pct,
+        btc_24h_chg_pct=btc_24h_chg_pct,
+        updated_at_utc=ref_now,
+    )
+
+
 class Gate1QuantFilter:
     """
     Gate 1 Deterministic Multi-Regime Quant & Microstructure Filter (BOLT v2.0):
@@ -780,6 +920,82 @@ class Gate1QuantFilter:
         )
         self.last_hl_scanned_count: int = 0
         self.last_pm_scanned_count: int = 0
+        self.latest_btc_regime: BtcMacroRegimeDTO = BtcMacroRegimeDTO()
+        self._btc_regime_cached_mono: float = 0.0
+        self._btc_regime_cache_ttl_sec: float = 240.0
+
+    async def fetch_btc_macro_regime(
+        self,
+        now_ms: Optional[int] = None,
+        force: bool = False,
+    ) -> BtcMacroRegimeDTO:
+        """
+        Fetches BTC 1h candles (1 cached API call per 5-minute scan cycle), derives
+        4h EMA20/EMA50 + 6h/24h returns, classifies SEVERE_BEAR / NEUTRAL / SEVERE_BULL,
+        and emits a `REGIME_STATUS` telemetry event.
+        """
+        now_mono = time.monotonic()
+        if (
+            not force
+            and self._btc_regime_cached_mono > 0.0
+            and (now_mono - self._btc_regime_cached_mono) < self._btc_regime_cache_ttl_sec
+        ):
+            return self.latest_btc_regime
+
+        if self._hl_client is None:
+            return self.latest_btc_regime
+
+        ref_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        try:
+            async with self._candle_semaphore:
+                btc_1h_candles = await self._hl_client.fetch_candles(
+                    coin="BTC",
+                    interval="1h",
+                    start_time_ms=ref_ms - 220 * 3_600_000,
+                    end_time_ms=ref_ms,
+                )
+        except Exception as exc:
+            logger.warning(
+                "[WARN] BTC HTF macro regime 1h fetch failed (keeping %s): %s",
+                self.latest_btc_regime.state.value,
+                exc,
+            )
+            return self.latest_btc_regime
+
+        if not btc_1h_candles:
+            return self.latest_btc_regime
+
+        regime = compute_btc_macro_regime(
+            candles_1h=btc_1h_candles,
+            now_utc=datetime.fromtimestamp(ref_ms / 1000.0, tz=timezone.utc),
+        )
+        self.latest_btc_regime = regime
+        self._btc_regime_cached_mono = now_mono
+
+        if self._telemetry_bus is not None:
+            c6 = regime.btc_6h_chg_pct
+            c24 = regime.btc_24h_chg_pct
+            c6_str = f"{c6:+.2f}%" if c6 is not None else "NA"
+            c24_str = f"{c24:+.2f}%" if c24 is not None else "NA"
+            self._telemetry_bus.emit(
+                venue=VenueType.HYPERLIQUID.value,
+                symbol="BTC",
+                strategy="MACRO_REGIME",
+                stage="REGIME_STATUS",
+                outcome="PASS",
+                direction="NONE",
+                reason=f"BTC regime={regime.state.value} 6h={c6_str} 24h={c24_str}",
+                metrics={
+                    "state": regime.state.value,
+                    "btc_price": regime.btc_price,
+                    "ema20_4h": regime.ema20_4h,
+                    "ema50_4h": regime.ema50_4h,
+                    "btc_6h_chg_pct": c6,
+                    "btc_24h_chg_pct": c24,
+                },
+                ts_utc=regime.updated_at_utc,
+            )
+        return regime
 
     def compute_asset_microstructure_metrics(
         self,
@@ -1558,6 +1774,7 @@ class Gate1QuantFilter:
             )
             return []
         btc_1h_ret = calculate_1h_return_pct(btc_candles)
+        await self.fetch_btc_macro_regime(now_ms=now_ms, force=True)
 
         liquid_assets = [
             a for a in assets if a.day_ntl_vlm >= self.MIN_HL_24H_VOLUME_USD
