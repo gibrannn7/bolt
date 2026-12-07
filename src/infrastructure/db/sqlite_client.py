@@ -229,6 +229,15 @@ CREATE TABLE IF NOT EXISTS macro_radar_state (
     source_model TEXT NOT NULL DEFAULT 'DEFAULT',
     updated_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ai_radar_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    called_at_utc TEXT NOT NULL,
+    source_model TEXT NOT NULL DEFAULT 'deepseek-flash',
+    status TEXT NOT NULL DEFAULT 'COMPLETED'
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_radar_calls_ts ON ai_radar_calls(called_at_utc);
 """
 
 

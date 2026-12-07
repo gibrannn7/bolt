@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 _FIFTEEN_MIN_MS: int = 900_000
 _MIN_FORMING_ELAPSED_MS: int = 180_000
 _ONE_DAY_MS: int = 86_400_000
-_HTF_LOOKBACK_MS: int = 72 * 3_600_000  # 72h = 288 closed 15m bars (72 1H + 18 4H bars)
+_HTF_LOOKBACK_MS: int = 100 * 3_600_000  # 100h = 400 closed 15m bars (100 1H + 25 4H bars for full 4H EMA20+slope)
 
 _PM_SPORTS_NOISE_RE = re.compile(
     r"(?i)(?:"
@@ -850,6 +850,9 @@ class Gate1QuantFilter:
     MIN_HL_24H_VOLUME_USD: Decimal = Decimal("2000000")
     MIN_RVOL_RATIO: float = 2.2
     MIN_OI_DELTA_1H_PCT: float = 0.018
+    MIN_OI_DELTA_1H_STRUCTURE_FLOOR_PCT: float = -0.015
+    MIN_PREFILTER_OI_DELTA_1H_PCT: float = 0.012
+    DEFAULT_PREFILTER_TOP_LIQUID_COINS: int = 30
     MIN_OI_DELTA_15M_EXHAUSTION_PCT: float = -0.03
     MIN_CLOSED_CANDLES: int = 21
     EARLY_UTC_SESSION_MIN_BARS: int = 8
@@ -924,7 +927,9 @@ class Gate1QuantFilter:
         """
         Engine A (`MOMENTUM_BREAKOUT`) deterministic 0-100 composite quant score:
         - RVOL strength (0-35 pts): 1.6x -> 18 pts, 4.0x+ -> 35 pts
-        - 1h OI expansion (0-30 pts): +1.8% -> 14 pts, +8.0%+ -> 30 pts (cold-start None -> 17 pts)
+        - 1h OI expansion (0-30 pts): 0.0% / None -> 17 pts (exact backtest parity),
+          0.0%..+1.8% -> 17..19 pts, +1.8%..+8.0%+ -> 19..30 pts extra conviction bonus,
+          -1.5%..0.0% -> 15..17 pts, < -1.5% tapers toward 0 pts.
         - Directional close strength (0-25 pts): 0.58 -> 14 pts, 0.95+ -> 25 pts
         - VWAP positioning (0-10 pts): rewards early breakouts closer to VWAP within |z| <= 2.4
         - Squeeze funding bonus (0-15 pts): rewards opposing funding (negative funding on LONG,
@@ -934,8 +939,17 @@ class Gate1QuantFilter:
         rvol_pts = min(35.0, max(0.0, 18.0 + ((rvol_ratio - 1.6) / 2.4) * 17.0))
         if oi_delta_1h_pct is None or not math.isfinite(oi_delta_1h_pct):
             oi_pts = 17.0
+        elif oi_delta_1h_pct >= 0.018:
+            oi_pts = min(30.0, 19.0 + ((oi_delta_1h_pct - 0.018) / 0.062) * 11.0)
+        elif oi_delta_1h_pct >= 0.0:
+            oi_pts = 17.0 + (oi_delta_1h_pct / 0.018) * 2.0
+        elif oi_delta_1h_pct >= cls.MIN_OI_DELTA_1H_STRUCTURE_FLOOR_PCT:
+            oi_pts = 17.0 + (oi_delta_1h_pct / abs(cls.MIN_OI_DELTA_1H_STRUCTURE_FLOOR_PCT)) * 2.0
         else:
-            oi_pts = min(30.0, max(0.0, 14.0 + ((oi_delta_1h_pct - 0.018) / 0.062) * 16.0))
+            oi_pts = max(
+                0.0,
+                15.0 + ((oi_delta_1h_pct - cls.MIN_OI_DELTA_1H_STRUCTURE_FLOOR_PCT) / 0.035) * 15.0,
+            )
         clv_pts = min(25.0, max(0.0, 14.0 + ((directional_clv - 0.58) / 0.37) * 11.0))
 
         if vwap_zscore is not None and math.isfinite(vwap_zscore):
@@ -1042,6 +1056,7 @@ class Gate1QuantFilter:
         hl_min_adx_15m: float = 0.0,
         hl_require_1h_ema_trend: bool = False,
         hl_donchian_breakout_bars: int = 0,
+        hl_prefilter_top_liquid_coins: int = DEFAULT_PREFILTER_TOP_LIQUID_COINS,
         telemetry_bus: Optional[TelemetryEventBusProtocol] = None,
     ) -> None:
         self._hl_client = hyperliquid_client
@@ -1111,6 +1126,8 @@ class Gate1QuantFilter:
         self._hl_min_adx_15m = max(0.0, float(hl_min_adx_15m))
         self._hl_require_1h_ema_trend = bool(hl_require_1h_ema_trend)
         self._hl_donchian_breakout_bars = max(0, int(hl_donchian_breakout_bars))
+        self._hl_prefilter_top_liquid_coins = max(0, int(hl_prefilter_top_liquid_coins))
+        self._last_drop_reasons: Dict[str, str] = {}
         self.last_hl_scanned_count: int = 0
         self.last_pm_scanned_count: int = 0
         self.latest_btc_regime: BtcMacroRegimeDTO = BtcMacroRegimeDTO()
@@ -1316,13 +1333,19 @@ class Gate1QuantFilter:
           reversal directional CLV >= 0.58, and crowded funding in the exhausted direction OR
           stalling/declining OI (<= +2.0%).
         """
+        def _drop(reason: str) -> None:
+            self._last_drop_reasons[asset.coin] = reason
+
         if not asset.day_ntl_vlm.is_finite() or asset.day_ntl_vlm < self.MIN_HL_24H_VOLUME_USD:
+            _drop(f"vol=${float(asset.day_ntl_vlm) / 1e6:.2f}M<$2.0M" if asset.day_ntl_vlm.is_finite() else "vol=NaN")
             return None
         if not math.isfinite(asset.funding_hourly) or not math.isfinite(btc_1h_return_pct):
+            _drop("non_finite_funding_or_btc")
             return None
 
         current_px = asset.mid_px if asset.mid_px > Decimal("0") else asset.mark_px
         if not current_px.is_finite() or current_px <= Decimal("0"):
+            _drop("invalid_price")
             return None
 
         ref_now_ms = (
@@ -1334,8 +1357,11 @@ class Gate1QuantFilter:
             candles_15m, window=20, now_ms=ref_now_ms
         )
         if closed_count < self.MIN_CLOSED_CANDLES or trigger_candle is None:
+            _drop(f"closed_bars={closed_count}<{self.MIN_CLOSED_CANDLES}")
             return None
-        if not math.isfinite(rvol) or rvol < min(self._min_rvol_ratio, self._mean_rev_min_rvol):
+        min_any_rvol = min(self._min_rvol_ratio, self._mean_rev_min_rvol)
+        if not math.isfinite(rvol) or rvol < min_any_rvol:
+            _drop(f"RVOL={rvol:.2f}x<{self._min_rvol_ratio:.1f}x")
             return None
 
         closed_candles = (
@@ -1349,6 +1375,7 @@ class Gate1QuantFilter:
         )
         atr_14 = calculate_atr_14(closed_candles, period=14)
         if atr_14 <= Decimal("0"):
+            _drop("atr14<=0")
             return None
         daily_candles = select_daily_utc_candles(closed_candles)
         utc_closed_bars = count_active_utc_closed_candles(closed_candles, now_ms=ref_now_ms)
@@ -1359,6 +1386,7 @@ class Gate1QuantFilter:
             min_session_bars=self.EARLY_UTC_SESSION_MIN_BARS,
         )
         if daily_vwap <= Decimal("0"):
+            _drop("daily_vwap<=0")
             return None
         vwap_dist = calculate_vwap_distance_pct(current_px, daily_vwap)
         asset_1h_ret = calculate_1h_return_pct(closed_candles)
@@ -1421,13 +1449,24 @@ class Gate1QuantFilter:
         composite_score: Decimal = Decimal("0")
 
         # ------------------------------------------------------------------
-        # ENGINE A: MOMENTUM_BREAKOUT (HTF EMA-50/200 Aligned, Score >= 72)
+        # ENGINE A: MOMENTUM_BREAKOUT (HTF EMA-50/200 + 1H/4H + ADX + Donchian)
         # ------------------------------------------------------------------
         oi_1h_finite = oi_delta_1h_pct is not None and math.isfinite(oi_delta_1h_pct)
-        engine_a_oi_ok = (
-            (oi_1h_finite and float(oi_delta_1h_pct) >= self._min_oi_delta_1h_pct)  # type: ignore[arg-type]
-            or (oi_delta_1h_pct is None and allow_cold_start_oi)
+        use_structure_oi_parity = (
+            self._hl_require_1h_ema_trend and self._hl_donchian_breakout_bars > 0
         )
+        if use_structure_oi_parity:
+            # v3.0.2 Backtest-to-Live Parity: structure/trend/Donchian/ADX guards replace the
+            # rigid +1.8% OI choke; retain -1.5% OI-collapse floor + -3.0% 15m liquidation guard.
+            engine_a_oi_ok = (oi_delta_1h_pct is None) or (
+                oi_1h_finite
+                and float(oi_delta_1h_pct) >= self.MIN_OI_DELTA_1H_STRUCTURE_FLOOR_PCT  # type: ignore[arg-type]
+            )
+        else:
+            engine_a_oi_ok = (
+                (oi_1h_finite and float(oi_delta_1h_pct) >= self._min_oi_delta_1h_pct)  # type: ignore[arg-type]
+                or (oi_delta_1h_pct is None and allow_cold_start_oi)
+            )
         engine_a_liq_ok = (
             oi_delta_15m_pct is None
             or (
@@ -1441,6 +1480,7 @@ class Gate1QuantFilter:
             self._hl_min_adx_15m <= 0.0
             or (adx_14 is not None and adx_14 >= self._hl_min_adx_15m)
         )
+        htf_1h_ready = True
         htf_1h_long_ok = True
         htf_1h_short_ok = True
         if self._hl_require_1h_ema_trend:
@@ -1451,13 +1491,26 @@ class Gate1QuantFilter:
                 htf_1h_long_ok = False
                 htf_1h_short_ok = False
 
-        if (
-            self._enable_engine_a
-            and rvol >= self._min_rvol_ratio
-            and engine_a_oi_ok
-            and engine_a_liq_ok
-            and engine_a_adx_ok
-        ):
+        engine_a_drop_reason: Optional[str] = None
+        if not self._enable_engine_a:
+            engine_a_drop_reason = "engine_a_disabled"
+        elif rvol < self._min_rvol_ratio:
+            engine_a_drop_reason = f"RVOL={rvol:.2f}x<{self._min_rvol_ratio:.1f}x"
+        elif not engine_a_liq_ok:
+            oi15_pct = (oi_delta_15m_pct or 0.0) * 100.0
+            engine_a_drop_reason = f"oi_15m={oi15_pct:+.1f}%<=-3.0%"
+        elif not engine_a_oi_ok:
+            oi_pct = (oi_delta_1h_pct or 0.0) * 100.0 if oi_1h_finite else 0.0
+            floor_pct = (
+                self.MIN_OI_DELTA_1H_STRUCTURE_FLOOR_PCT * 100.0
+                if use_structure_oi_parity
+                else self._min_oi_delta_1h_pct * 100.0
+            )
+            engine_a_drop_reason = f"OI_1h={oi_pct:+.1f}%<{floor_pct:+.1f}%"
+        elif not engine_a_adx_ok:
+            adx_s = f"{adx_14:.1f}" if adx_14 is not None else "NA"
+            engine_a_drop_reason = f"ADX={adx_s}<{self._hl_min_adx_15m:.0f}"
+        else:
             # Check LONG Momentum Breakout (requires HTF close > EMA50 > EMA200, optional 1H/4H EMA & Donchian)
             long_diff_dec = current_px - daily_vwap
             long_vwap_ok = (
@@ -1474,6 +1527,9 @@ class Gate1QuantFilter:
                 SignalDirection.LONG,
                 lookback=self._hl_donchian_breakout_bars,
             )
+            long_score_fail: Optional[Decimal] = None
+            long_clv_fail: Optional[float] = None
+            long_btc_fail = False
             if (
                 htf_long_ok
                 and htf_1h_long_ok
@@ -1488,15 +1544,15 @@ class Gate1QuantFilter:
                     SignalDirection.LONG,
                     min_clv=self._min_clv_ratio,
                 )
-                if (
-                    clv_ok
-                    and clv_val is not None
-                    and evaluate_btc_macro_regime(
-                        btc_1h_return_pct=btc_1h_return_pct,
-                        asset_1h_return_pct=asset_1h_ret,
-                        proposed_direction=SignalDirection.LONG,
-                    )
+                if not clv_ok or clv_val is None:
+                    long_clv_fail = clv_val
+                elif not evaluate_btc_macro_regime(
+                    btc_1h_return_pct=btc_1h_return_pct,
+                    asset_1h_return_pct=asset_1h_ret,
+                    proposed_direction=SignalDirection.LONG,
                 ):
+                    long_btc_fail = True
+                else:
                     score_a = self.compute_momentum_composite_score(
                         rvol_ratio=rvol,
                         oi_delta_1h_pct=oi_delta_1h_pct,
@@ -1511,8 +1567,15 @@ class Gate1QuantFilter:
                         clv_ratio = clv_val
                         strategy_type = StrategyType.MOMENTUM_BREAKOUT
                         composite_score = score_a
+                    else:
+                        long_score_fail = score_a
 
             # Check SHORT Momentum Breakout if not LONG (requires HTF close < EMA50 < EMA200 & falling EMA50)
+            short_score_fail: Optional[Decimal] = None
+            short_clv_fail: Optional[float] = None
+            short_vwap_ok = False
+            short_basis_ok = False
+            short_donch_ok = False
             if direction is None:
                 short_diff_dec = daily_vwap - current_px
                 short_vwap_ok = (
@@ -1543,7 +1606,9 @@ class Gate1QuantFilter:
                         SignalDirection.SHORT,
                         min_clv=self._min_clv_ratio,
                     )
-                    if clv_ok and clv_val is not None:
+                    if not clv_ok or clv_val is None:
+                        short_clv_fail = clv_val
+                    else:
                         score_a = self.compute_momentum_composite_score(
                             rvol_ratio=rvol,
                             oi_delta_1h_pct=oi_delta_1h_pct,
@@ -1558,6 +1623,42 @@ class Gate1QuantFilter:
                             clv_ratio = clv_val
                             strategy_type = StrategyType.MOMENTUM_BREAKOUT
                             composite_score = score_a
+                        else:
+                            short_score_fail = score_a
+
+            if direction is None:
+                # Identify exact first failing Engine A gate along the active trend side
+                if long_score_fail is not None:
+                    engine_a_drop_reason = f"score={float(long_score_fail):.1f}<{float(self._min_momentum_score):.0f}"
+                elif short_score_fail is not None:
+                    engine_a_drop_reason = f"score={float(short_score_fail):.1f}<{float(self._min_momentum_score):.0f}"
+                elif long_btc_fail:
+                    engine_a_drop_reason = f"btc_macro_1h={btc_1h_return_pct * 100.0:+.1f}%"
+                elif long_clv_fail is not None or short_clv_fail is not None:
+                    bad_clv = long_clv_fail if long_clv_fail is not None else short_clv_fail
+                    engine_a_drop_reason = f"CLV={bad_clv:.2f}<{self._min_clv_ratio:.2f}"
+                elif not htf_long_ok and not htf_short_ok:
+                    engine_a_drop_reason = "htf_15m_misaligned"
+                elif self._hl_require_1h_ema_trend and not htf_1h_ready:
+                    engine_a_drop_reason = "htf_1h_not_ready"
+                elif (htf_long_ok and not htf_1h_long_ok) or (htf_short_ok and not htf_1h_short_ok):
+                    engine_a_drop_reason = "htf_1h_misaligned"
+                elif (htf_long_ok and not long_donch_ok) or (htf_short_ok and not short_donch_ok):
+                    engine_a_drop_reason = f"no_donchian_{self._hl_donchian_breakout_bars}"
+                elif (htf_long_ok and not long_vwap_ok) or (htf_short_ok and not short_vwap_ok):
+                    z_s = f"{vwap_zscore:+.2f}" if vwap_zscore is not None else "NA"
+                    engine_a_drop_reason = f"vwap_band(z={z_s})"
+                elif (htf_long_ok and not long_basis_ok) or (htf_short_ok and not short_basis_ok):
+                    b_s = f"{spot_perp_basis_pct:+.2f}%" if spot_perp_basis_pct is not None else "NA"
+                    engine_a_drop_reason = f"basis={b_s}>0.45%"
+                elif (htf_long_ok and asset_1h_ret <= 0.0) or (htf_short_ok and asset_1h_ret >= 0.0):
+                    engine_a_drop_reason = f"ret_1h={asset_1h_ret * 100.0:+.2f}%"
+                elif (htf_long_ok and asset.funding_hourly > self.MAX_LONG_FUNDING_HOURLY) or (
+                    htf_short_ok and asset.funding_hourly < self.MIN_SHORT_FUNDING_HOURLY
+                ):
+                    engine_a_drop_reason = f"funding={asset.funding_hourly * 10000.0:+.2f}bps"
+                else:
+                    engine_a_drop_reason = f"CLV_or_bar_color(RVOL={rvol:.1f}x)"
 
         # ------------------------------------------------------------------
         # ENGINE B: MEAN_REVERSION_SQUEEZE (Closed-Candle RSI-14 Exhaustion)
@@ -1626,7 +1727,9 @@ class Gate1QuantFilter:
                 )
 
         if direction is None:
+            _drop(engine_a_drop_reason or f"RVOL={rvol:.2f}x")
             return None
+        self._last_drop_reasons.pop(asset.coin, None)
 
         if (
             asset.impact_bid_px is not None
@@ -2008,10 +2111,24 @@ class Gate1QuantFilter:
         btc_1h_ret = calculate_1h_return_pct(btc_candles)
         await self.fetch_btc_macro_regime(now_ms=now_ms, force=True)
 
-        liquid_assets = [
-            a for a in assets if a.day_ntl_vlm >= self.MIN_HL_24H_VOLUME_USD
-        ]
+        liquid_assets = sorted(
+            [a for a in assets if a.day_ntl_vlm >= self.MIN_HL_24H_VOLUME_USD],
+            key=lambda a: a.day_ntl_vlm,
+            reverse=True,
+        )
+        top_liquid_coins = {
+            a.coin for a in liquid_assets[: self._hl_prefilter_top_liquid_coins]
+        }
+        use_structure_oi_parity = (
+            self._hl_require_1h_ema_trend and self._hl_donchian_breakout_bars > 0
+        )
+        prefilter_oi_floor = (
+            min(self._min_oi_delta_1h_pct, self.MIN_PREFILTER_OI_DELTA_1H_PCT)
+            if use_structure_oi_parity
+            else self._min_oi_delta_1h_pct
+        )
 
+        self._last_drop_reasons.clear()
         candidates_to_fetch: List[
             tuple[HyperliquidAssetContextDTO, Optional[float], Optional[float], Optional[float]]
         ] = []
@@ -2020,8 +2137,9 @@ class Gate1QuantFilter:
             oi_delta = coin_metrics.get("oi_delta_1h_pct")
             oi_delta_15m = coin_metrics.get("oi_delta_15m_pct")
             funding_1h_delta = coin_metrics.get("funding_rate_1h_delta")
+            is_top_liquid = asset.coin in top_liquid_coins
             engine_a_pre = (
-                (oi_delta is not None and oi_delta >= self._min_oi_delta_1h_pct)
+                (oi_delta is not None and math.isfinite(oi_delta) and oi_delta >= prefilter_oi_floor)
                 or (oi_delta is None and allow_cold_start_oi)
             ) and not (
                 oi_delta_15m is not None
@@ -2045,7 +2163,7 @@ class Gate1QuantFilter:
                     and day_move >= 0.012
                 )
             )
-            if not (engine_a_pre or engine_b_pre):
+            if not (is_top_liquid or engine_a_pre or engine_b_pre):
                 continue
             candidates_to_fetch.append((asset, oi_delta, oi_delta_15m, funding_1h_delta))
 
@@ -2099,10 +2217,14 @@ class Gate1QuantFilter:
             if res is not None:
                 anomalies.append(res)
             elif len(dropped_samples) < 3:
-                oi_pct = (oi_d * 100.0) if (oi_d is not None and math.isfinite(oi_d)) else 0.0
-                dropped_samples.append(
-                    {"symbol": asset.coin, "reason": f"failed HTF/RVOL/CLV/RSI quant filter (OI_1h={oi_pct:+.1f}%)"}
-                )
+                specific_reason = self._last_drop_reasons.get(asset.coin)
+                if specific_reason:
+                    dropped_samples.append({"symbol": asset.coin, "reason": specific_reason})
+                else:
+                    oi_pct = (oi_d * 100.0) if (oi_d is not None and math.isfinite(oi_d)) else 0.0
+                    dropped_samples.append(
+                        {"symbol": asset.coin, "reason": f"quant_drop(OI_1h={oi_pct:+.1f}%)"}
+                    )
 
         if len(dropped_samples) < 3:
             fetched_coins = {a.coin for a, _, _, _ in candidates_to_fetch}

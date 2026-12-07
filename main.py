@@ -205,6 +205,7 @@ class BoltEngineOrchestrator:
             hl_min_adx_15m=self.settings.hl_min_adx_15m,
             hl_require_1h_ema_trend=self.settings.hl_require_1h_ema_trend,
             hl_donchian_breakout_bars=self.settings.hl_donchian_breakout_bars,
+            hl_prefilter_top_liquid_coins=self.settings.hl_prefilter_top_liquid_coins,
             telemetry_bus=self.telemetry_bus,
         )
         self.gate2 = Gate2AIVerifier(

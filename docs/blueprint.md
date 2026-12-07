@@ -1,10 +1,10 @@
 # BOLT: Quant-First All-Weather Hyperliquid Trading Engine
 
-# Architectural & Execution Blueprint (v3.0.1)
+# Architectural & Execution Blueprint (v3.0.2)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
-BOLT v3.0.1 is a walk-forward validated, capital-efficient quantitative perpetuals trading engine designed to operate on lean infrastructure (2vCPU / 2GB RAM Linux VPS, SQLite WAL, Python 3.12+). Active capital and engineering focus run **100% on Hyperliquid DEX Perpetuals** (`ENABLE_POLYMARKET=false` by default, keeping all mature Polymarket modules intact behind the feature flag):
+BOLT v3.0.2 is a walk-forward validated, capital-efficient quantitative perpetuals trading engine designed to operate on lean infrastructure (2vCPU / 2GB RAM Linux VPS, SQLite WAL, Python 3.12+). Active capital and engineering focus run **100% on Hyperliquid DEX Perpetuals** (`ENABLE_POLYMARKET=false` by default, keeping all mature Polymarket modules intact behind the feature flag):
 
 1. **Primary Venue (100% Allocation when `ENABLE_POLYMARKET=false`):** Hyperliquid DEX Perpetuals running calibrated Engine A (`MOMENTUM_BREAKOUT`) and Engine B (`MEAN_REVERSION_SQUEEZE`) by default, with Engine C (`CROSS_SECTIONAL_ROTATION`) preserved behind `ENABLE_ENGINE_C=false` after walk-forward attribution.
 2. **Legacy Secondary Venue (Preserved behind `ENABLE_POLYMARKET=false`):** Polymarket CLOB Short-Horizon Event Sniper & Structural Arbitrage (`70/30` split automatically restored if `ENABLE_POLYMARKET=true`).
@@ -754,3 +754,20 @@ Forensic per-engine attribution on live Hyperliquid historical data (`49.9` days
    - `TradeRepository.count_trades_opened_since(...)` and `Gate3RiskEngine` enforce a hard ceiling of `6` newly opened trades per UTC calendar day (`DAILY_TRADE_CAP`), cutting total trade churn from `10.0/day` down to `2.5/day`.
 5. **Rate-Limit-Polite Live Backtester & Walk-Forward Gate (`scripts/backtest_v3.py`):**
    - Single-semaphore polite `candleSnapshot` + `fundingHistory` loader fetches all 12 coins (including `LTC`) with zero HTTP 429s and outputs Full-Period (`v3.0.1 Maker-First`: `+18.75%`, `PF 1.304`, `Payoff 1.522x`, `Exp +0.161R`, `DD 15.27%`, `Sharpe 2.68`), Walk-Forward (`IS +8.84% / PF 1.252`, `OOS +10.25% / PF 1.416 / DD 10.86%`), and Per-Engine Attribution tables.
+
+### 11.7 BOLT v3.0.2 Backtest-to-Live Gate 1 Parity, AI Radar Resilience & Dashboard UI Polish
+
+Live Tokyo VPS telemetry exposed four live-vs-backtest Gate 1 parity gaps, transient DeepSeek radar empty-content errors, and a desktop Stage 04 SVG text overflow:
+
+1. **1-to-1 Backtest-to-Live Gate 1 Parity (`src/use_cases/gate1_quant_filter.py`):**
+   - Expanded `_HTF_LOOKBACK_MS` from `72h` (`18` 4H bars) to **`100h`** (`400` closed 15m bars = `100` 1H + `25` 4H bars) so `1H EMA50` (`>= 51` bars) and `4H EMA20` + 3-bar slope (`>= 23` bars / `92h`) ALWAYS converge cleanly in one REST call.
+   - Added `HL_PREFILTER_TOP_LIQUID_COINS=30` so the top 30 most liquid Hyperliquid perps by 24h notional volume are always evaluated every 5m cycle (plus any additional liquid perp triggering `OI_1h >= +1.2%` or Engine B pre-filter).
+   - Removed the rigid `OI_1h >= +1.8%` boolean block on Engine A when v3.0.1 structure guards (`HL_REQUIRE_1H_EMA_TREND=true` + `HL_DONCHIAN_BREAKOUT_BARS > 0`) are active, replacing it with an OI-collapse guard (`OI_1h >= -1.5%`) + hard 15m liquidation-flush guard (`OI_15m > -3.0%`).
+   - Recalibrated `compute_momentum_composite_score(...)` OI scoring so `0.0%`..`+1.8%` live OI matches the backtest `oi_delta_1h_pct=None` baseline (`17.0..19.0` pts) while `OI_1h >= +1.8%` adds extra conviction bonus (`19.0..30.0` pts) instead of penalizing healthy breakouts.
+   - Replaced generic `GATE1_SCAN` drop strings with exact first-failing-gate telemetry (`ADX=...`, `no_donchian_20`, `RVOL=...`, `htf_1h_misaligned`, `vwap_band(...)`, `score=...<76`).
+2. **AI Radar Cadence, Retry/Gemini Fallback & 24h Dashboard Quota Sync (`src/use_cases/ai_radar_service.py`, `src/infrastructure/llm/router.py`, `dashboard/api/`):**
+   - Raised default `AI_RADAR_INTERVAL_MINUTES` from `35` to **`60`** (`24` calls/day inside `MAX_DAILY_AI_CALLS=30`).
+   - Added tool-free JSON recovery + 1 fast retry (`1.5s` backoff) on DeepSeek empty content/errors, followed by zero-output-token `gemini-decision-1` (`POST /v1beta/decisions`) fallback before retaining cached state.
+   - Added backward-compatible SQLite table `ai_radar_calls` and synced `/api/v1/snapshot` (`summary.ai_calls_24h_used`) and `/api/v1/overview` (`ai_calls_used_24h`, `ai_calls_24h_used`) to sum `gate2_calls_24h + radar_calls_24h`.
+3. **Stage 04 Pipeline Card Containment (`dashboard/web/src/components/DecisionPipeline.tsx`):**
+   - Expanded desktop Stage 04 (`GATE 3 & BETA CAP`) and Stage 05 node widths, added per-node SVG `<clipPath>` interior masks + `<title>` tooltips, and hardened mobile card/inspector flex containment (`min-w-0`, `overflow-hidden`, `flex-wrap`, `truncate`, `break-words`) so zero text overflows card borders.

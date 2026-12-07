@@ -638,6 +638,109 @@ class XAIResponsesRouter(LLMRouterAdapter):
             )
 
 
+    async def scan_macro_and_hazards_gemini_fallback(
+        self,
+        top_symbols: List[str],
+        now_utc: Optional[datetime] = None,
+        context_summary: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        BOLT v3.0.2 Zero-Output-Token AI Radar Fallback via Google `gemini-decision-1`
+        (`POST /v1beta/decisions`) when DeepSeek returns empty content or transient errors.
+        Returns `None` when `GEMINI_API_KEY` is unset or `MOCK`.
+        """
+        gemini_key = self._settings.get_gemini_api_key().strip()
+        if not gemini_key or gemini_key.upper() == "MOCK":
+            return None
+
+        ref_now = now_utc or datetime.now(timezone.utc)
+        clean_syms = [s.strip().upper() for s in top_symbols[:30] if s and s.strip()]
+        dossier = json.dumps(
+            {
+                "timestamp_utc": ref_now.isoformat(),
+                "monitored_hyperliquid_perps": clean_syms,
+                "context_summary": (context_summary or "Routine hourly macro radar fallback check.")[:600],
+            },
+            sort_keys=True,
+        )
+        payload: Dict[str, Any] = {
+            "model": self._settings.gemini_decision_model,
+            "input": dossier,
+            "questions": {
+                "is_risk_on": {
+                    "type": "noul",
+                    "instructions": (
+                        "Is the macro and crypto risk environment broadly constructive / RISK_ON "
+                        "with no acute systemic stress?"
+                    ),
+                },
+                "is_risk_off_or_panic": {
+                    "type": "noul",
+                    "instructions": (
+                        "Is there an active macro shock, risk-off selloff, or systemic crypto panic "
+                        "warranting defensive risk reduction?"
+                    ),
+                },
+                "volatility_alert": {
+                    "type": "noul",
+                    "instructions": (
+                        "Is a major high-impact macro or crypto volatility shock (FOMC, CPI, NFP, "
+                        "exchange insolvency, stablecoin depeg) active or imminent within 4 hours?"
+                    ),
+                },
+                "macro_regime_score": {
+                    "type": "score",
+                    "instructions": "Rate the overall crypto macro risk appetite from PANIC (0) to STRONG RISK_ON (4).",
+                    "criteria": [
+                        "Acute systemic panic or exchange/stablecoin crisis.",
+                        "Risk-off macro headwinds or broad risk selloff.",
+                        "Neutral two-way trading without acute macro shock.",
+                        "Constructive risk-on crypto environment.",
+                        "Strong broad institutional risk-on trend.",
+                    ],
+                },
+            },
+        }
+        response_json = await self._post_json(
+            url=self._settings.gemini_decisions_url,
+            headers=self._gemini_headers(),
+            payload=payload,
+            provider_label="Google Gemini Decision-1 Radar Fallback",
+        )
+        answers = response_json.get("answers")
+        if not isinstance(answers, dict):
+            answers = response_json
+        p_on = max(0.0, min(1.0, self._extract_numeric_answer(answers, "is_risk_on", default=0.5)))
+        p_off = max(0.0, min(1.0, self._extract_numeric_answer(answers, "is_risk_off_or_panic", default=0.2)))
+        p_vol = max(0.0, min(1.0, self._extract_numeric_answer(answers, "volatility_alert", default=0.15)))
+        rubric_0_100 = self._extract_rubric_score_0_to_100(answers, key="macro_regime_score")
+
+        if p_off >= 0.80 or rubric_0_100 < 30.0:
+            macro_bias = "PANIC"
+            conf = max(0.55, p_off)
+        elif p_off >= 0.58 or rubric_0_100 < 45.0:
+            macro_bias = "RISK_OFF"
+            conf = max(0.55, p_off)
+        elif p_on >= 0.62 and p_off < 0.40 and rubric_0_100 >= 68.0:
+            macro_bias = "RISK_ON"
+            conf = max(0.55, p_on)
+        else:
+            macro_bias = "NEUTRAL"
+            conf = max(0.5, 1.0 - abs(p_on - p_off))
+
+        return {
+            "macro_bias": macro_bias,
+            "volatility_alert": bool(p_vol >= 0.60),
+            "confidence_0_to_1": round(max(0.0, min(1.0, conf)), 3),
+            "summary": (
+                f"Gemini Decision-1 radar fallback ({macro_bias}): "
+                f"p_on={p_on:.2f}, p_off={p_off:.2f}, p_vol={p_vol:.2f}, rubric={rubric_0_100:.1f}"
+            ),
+            "hazards": [],
+            "source_model": f"{self._settings.gemini_decision_model}-fallback",
+        }
+
+
 DEEPSEEK_STEP2A_TOOLS: List[Dict[str, Any]] = [
     {
         "type": "function",
@@ -1191,9 +1294,10 @@ class DeepSeekRouter(XAIResponsesRouter):
             },
         ]
         tool_calls_used = 0
-        max_turns = max_tools + 2
+        max_turns = max_tools + 3
+        force_no_tools = False
         for _ in range(max_turns):
-            include_tools = tool_calls_used < max_tools
+            include_tools = (not force_no_tools) and (tool_calls_used < max_tools)
             payload = self.build_deepseek_step2a_payload(
                 messages=messages,
                 model=self._settings.deepseek_model,
@@ -1233,6 +1337,21 @@ class DeepSeekRouter(XAIResponsesRouter):
                     messages.append(
                         {"role": "tool", "tool_call_id": tc_id, "content": tool_output}
                     )
+                continue
+
+            if not clean_content and include_tools:
+                # DeepSeek-Flash occasionally returns empty content when tools are attached;
+                # request one clean tool-free JSON completion before raising.
+                force_no_tools = True
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Return ONLY the strict JSON object with macro_bias, volatility_alert, "
+                            "confidence_0_to_1, summary, and hazards now."
+                        ),
+                    }
+                )
                 continue
 
             raw_json_str = self._extract_json_object(clean_content)

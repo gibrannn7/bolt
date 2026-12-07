@@ -119,6 +119,8 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
         "HL_MIN_ADX_15M",
         "HL_REQUIRE_1H_EMA_TREND",
         "HL_DONCHIAN_BREAKOUT_BARS",
+        "HL_PREFILTER_TOP_LIQUID_COINS",
+        "AI_RADAR_INTERVAL_MINUTES",
         "ENABLE_ENGINE_C",
         "ENGINE_C_INTERVAL_HOURS",
         "ENGINE_C_MIN_HOLD_HOURS",
@@ -188,7 +190,8 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
     assert settings.hl_min_adx_15m == pytest.approx(25.0)
     assert settings.hl_require_1h_ema_trend is True
     assert settings.hl_donchian_breakout_bars == 20
-    assert settings.ai_radar_interval_minutes == 35
+    assert settings.hl_prefilter_top_liquid_coins == 30
+    assert settings.ai_radar_interval_minutes == 60
     assert settings.extreme_breakout_min_cooldown_minutes == 30
     assert settings.tp_sl_ratio == Decimal("2.0")
     assert settings.tp_sl_ratio_mean_rev == Decimal("1.6")

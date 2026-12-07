@@ -31,19 +31,19 @@ interface ActiveBeam {
   event: TelemetryEventItem;
 }
 
-// Desktop orthogonal/chamfered circuit path geometry (viewBox 0 0 1160 264)
+// Desktop orthogonal/chamfered circuit path geometry (viewBox 0 0 1160 256)
 const DESKTOP_CONDUITS: Record<string, string> = {
-  HL_TO_G1: "M 164 62 H 194 L 208 98 H 236",
-  PM_TO_G1: "M 164 142 H 194 L 208 106 H 236",
-  G1_TO_SHIELD: "M 392 102 H 434",
-  SHIELD_TO_G2: "M 580 102 H 622",
-  G2_TO_G3: "M 786 102 H 828",
-  G3_TO_EXEC: "M 968 102 H 1006",
+  HL_TO_G1: "M 156 62 H 180 L 192 98 H 212",
+  PM_TO_G1: "M 156 142 H 180 L 192 106 H 212",
+  G1_TO_SHIELD: "M 370 102 H 404",
+  SHIELD_TO_G2: "M 556 102 H 590",
+  G2_TO_G3: "M 750 102 H 784",
+  G3_TO_EXEC: "M 948 102 H 982",
   // Rejection Sink Spurs (branching downward to Sink Rail y=208)
-  G1_DROP: "M 314 140 V 208",
-  SHIELD_DROP: "M 507 140 V 208",
-  G2_DROP: "M 704 140 V 208",
-  G3_DROP: "M 898 140 V 208",
+  G1_DROP: "M 291 140 V 208",
+  SHIELD_DROP: "M 480 140 V 208",
+  G2_DROP: "M 670 140 V 208",
+  G3_DROP: "M 866 140 V 208",
 };
 
 function mapEventToBeam(ev: TelemetryEventItem): Omit<ActiveBeam, "id"> {
@@ -516,6 +516,31 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
           role="img"
           aria-label="BOLT live decision pipeline schematic"
         >
+          {/* Strict interior clip paths so node text can never overflow card borders */}
+          <defs>
+            <clipPath id="clip-node-hl">
+              <rect x="20" y="34" width="128" height="56" />
+            </clipPath>
+            <clipPath id="clip-node-pm">
+              <rect x="20" y="114" width="128" height="56" />
+            </clipPath>
+            <clipPath id="clip-node-g1">
+              <rect x="220" y="66" width="142" height="72" />
+            </clipPath>
+            <clipPath id="clip-node-shield">
+              <rect x="412" y="66" width="136" height="72" />
+            </clipPath>
+            <clipPath id="clip-node-g2">
+              <rect x="598" y="66" width="144" height="72" />
+            </clipPath>
+            <clipPath id="clip-node-g3">
+              <rect x="792" y="66" width="148" height="72" />
+            </clipPath>
+            <clipPath id="clip-node-exec">
+              <rect x="990" y="66" width="150" height="72" />
+            </clipPath>
+          </defs>
+
           {/* Base Steel Conduits */}
           <g fill="none" stroke="#30363D" strokeWidth="1.25">
             <path d={DESKTOP_CONDUITS.HL_TO_G1} />
@@ -534,9 +559,9 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             <path d={DESKTOP_CONDUITS.G3_DROP} />
           </g>
           <line
-            x1="236"
+            x1="212"
             y1="208"
-            x2="968"
+            x2="948"
             y2="208"
             stroke="#30363D"
             strokeWidth="1"
@@ -562,12 +587,12 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
 
           {/* Direction Arrowheads on Main Bus */}
           <g fill="#484F58">
-            <polygon points="236,98 229,94 229,102" />
-            <polygon points="236,106 229,102 229,110" />
-            <polygon points="434,102 427,98 427,106" />
-            <polygon points="622,102 615,98 615,106" />
-            <polygon points="828,102 821,98 821,106" />
-            <polygon points="1006,102 999,98 999,106" />
+            <polygon points="212,98 205,94 205,102" />
+            <polygon points="212,106 205,102 205,110" />
+            <polygon points="404,102 397,98 397,106" />
+            <polygon points="590,102 583,98 583,106" />
+            <polygon points="784,102 777,98 777,106" />
+            <polygon points="982,102 975,98 975,106" />
           </g>
 
           {/* NODE 0A: HYPERLIQUID */}
@@ -575,11 +600,12 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             className="cursor-pointer"
             onClick={() => handleSelectNode("SOURCE_HL")}
           >
+            <title>HYPERLIQUID PERPS FEED // {hlEvalCount} SCANNED</title>
             <rect
               key={`hl-${nodeFlash.SOURCE_HL?.seq ?? 0}`}
               x="12"
               y="32"
-              width="152"
+              width="144"
               height="60"
               rx="3"
               fill={selectedNode === "SOURCE_HL" ? "#161B22" : "#0A0C0F"}
@@ -587,36 +613,38 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               strokeWidth="1"
               className={getFlashClass("SOURCE_HL")}
             />
-            <text
-              x="22"
-              y="50"
-              fill="#848D97"
-              fontSize="9"
-              fontFamily="IBM Plex Sans, sans-serif"
-              fontWeight="600"
-              letterSpacing="0.08em"
-            >
-              FEED // PERPS
-            </text>
-            <text
-              x="22"
-              y="67"
-              fill="#E6EDF3"
-              fontSize="11"
-              fontFamily="JetBrains Mono, monospace"
-              fontWeight="600"
-            >
-              HYPERLIQUID
-            </text>
-            <text
-              x="22"
-              y="82"
-              fill="#10B981"
-              fontSize="10"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              {hlEvalCount} SCANNED
-            </text>
+            <g clipPath="url(#clip-node-hl)">
+              <text
+                x="22"
+                y="50"
+                fill="#848D97"
+                fontSize="8.5"
+                fontFamily="IBM Plex Sans, sans-serif"
+                fontWeight="600"
+                letterSpacing="0.06em"
+              >
+                FEED // PERPS
+              </text>
+              <text
+                x="22"
+                y="67"
+                fill="#E6EDF3"
+                fontSize="11"
+                fontFamily="JetBrains Mono, monospace"
+                fontWeight="600"
+              >
+                HYPERLIQUID
+              </text>
+              <text
+                x="22"
+                y="82"
+                fill="#10B981"
+                fontSize="9.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                {hlEvalCount} SCANNED
+              </text>
+            </g>
           </g>
 
           {/* NODE 0B: POLYMARKET */}
@@ -624,11 +652,12 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             className="cursor-pointer"
             onClick={() => handleSelectNode("SOURCE_PM")}
           >
+            <title>POLYMARKET CLOB FEED // {pmEvalCount} MARKETS</title>
             <rect
               key={`pm-${nodeFlash.SOURCE_PM?.seq ?? 0}`}
               x="12"
               y="112"
-              width="152"
+              width="144"
               height="60"
               rx="3"
               fill={selectedNode === "SOURCE_PM" ? "#161B22" : "#0A0C0F"}
@@ -636,36 +665,38 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               strokeWidth="1"
               className={getFlashClass("SOURCE_PM")}
             />
-            <text
-              x="22"
-              y="130"
-              fill="#848D97"
-              fontSize="9"
-              fontFamily="IBM Plex Sans, sans-serif"
-              fontWeight="600"
-              letterSpacing="0.08em"
-            >
-              FEED // CLOB
-            </text>
-            <text
-              x="22"
-              y="147"
-              fill="#E6EDF3"
-              fontSize="11"
-              fontFamily="JetBrains Mono, monospace"
-              fontWeight="600"
-            >
-              POLYMARKET
-            </text>
-            <text
-              x="22"
-              y="162"
-              fill="#10B981"
-              fontSize="10"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              {pmEvalCount} MARKETS
-            </text>
+            <g clipPath="url(#clip-node-pm)">
+              <text
+                x="22"
+                y="130"
+                fill="#848D97"
+                fontSize="8.5"
+                fontFamily="IBM Plex Sans, sans-serif"
+                fontWeight="600"
+                letterSpacing="0.06em"
+              >
+                FEED // CLOB
+              </text>
+              <text
+                x="22"
+                y="147"
+                fill="#E6EDF3"
+                fontSize="11"
+                fontFamily="JetBrains Mono, monospace"
+                fontWeight="600"
+              >
+                POLYMARKET
+              </text>
+              <text
+                x="22"
+                y="162"
+                fill="#10B981"
+                fontSize="9.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                {pmEvalCount} MARKETS
+              </text>
+            </g>
           </g>
 
           {/* NODE 1: GATE 1 QUANT */}
@@ -673,11 +704,12 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             className="cursor-pointer"
             onClick={() => handleSelectNode("GATE1")}
           >
+            <title>STAGE 01 // QUANT GATE 1 (ENG A/B) | ADX25 + DONCH20 + HTF | PASS 24H: {gate1PassCount}</title>
             <rect
               key={`g1-${nodeFlash.GATE1?.seq ?? 0}`}
-              x="236"
+              x="212"
               y="64"
-              width="156"
+              width="158"
               height="76"
               rx="3"
               fill={selectedNode === "GATE1" ? "#161B22" : "#0A0C0F"}
@@ -685,45 +717,47 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               strokeWidth="1"
               className={getFlashClass("GATE1")}
             />
-            <text
-              x="248"
-              y="83"
-              fill="#848D97"
-              fontSize="9"
-              fontFamily="IBM Plex Sans, sans-serif"
-              fontWeight="600"
-              letterSpacing="0.08em"
-            >
-              STAGE 01 // 3-ENGINE QUANT
-            </text>
-            <text
-              x="248"
-              y="101"
-              fill="#E6EDF3"
-              fontSize="11"
-              fontFamily="JetBrains Mono, monospace"
-              fontWeight="600"
-            >
-              GATE 1 (ENG A/B/C)
-            </text>
-            <text
-              x="248"
-              y="117"
-              fill="#848D97"
-              fontSize="9.5"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              EMA + RSI14 + 4H ROT
-            </text>
-            <text
-              x="248"
-              y="132"
-              fill="#10B981"
-              fontSize="10"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              PASS 24H: {gate1PassCount}
-            </text>
+            <g clipPath="url(#clip-node-g1)">
+              <text
+                x="222"
+                y="82"
+                fill="#848D97"
+                fontSize="8.5"
+                fontFamily="IBM Plex Sans, sans-serif"
+                fontWeight="600"
+                letterSpacing="0.06em"
+              >
+                STAGE 01 // QUANT
+              </text>
+              <text
+                x="222"
+                y="100"
+                fill="#E6EDF3"
+                fontSize="10.5"
+                fontFamily="JetBrains Mono, monospace"
+                fontWeight="600"
+              >
+                GATE 1 (ENG A/B)
+              </text>
+              <text
+                x="222"
+                y="116"
+                fill="#848D97"
+                fontSize="8.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                ADX25 + DONCH20 + HTF
+              </text>
+              <text
+                x="222"
+                y="131"
+                fill="#10B981"
+                fontSize="9.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                PASS 24H: {gate1PassCount}
+              </text>
+            </g>
           </g>
 
           {/* NODE 2: PRE-GATE-2 SHIELD */}
@@ -731,11 +765,12 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             className="cursor-pointer"
             onClick={() => handleSelectNode("SHIELD")}
           >
+            <title>STAGE 02 // &lt;1ms GUARD | HAZARD SHIELD | BLACKLIST / COOLDOWN / SLOTS | BLOCKED: {shieldDropCount}</title>
             <rect
               key={`sh-${nodeFlash.SHIELD?.seq ?? 0}`}
-              x="434"
+              x="404"
               y="64"
-              width="146"
+              width="152"
               height="76"
               rx="3"
               fill={selectedNode === "SHIELD" ? "#161B22" : "#0A0C0F"}
@@ -743,45 +778,47 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               strokeWidth="1"
               className={getFlashClass("SHIELD")}
             />
-            <text
-              x="446"
-              y="83"
-              fill="#D97706"
-              fontSize="9"
-              fontFamily="IBM Plex Sans, sans-serif"
-              fontWeight="600"
-              letterSpacing="0.08em"
-            >
-              STAGE 02 // &lt;1ms GUARD
-            </text>
-            <text
-              x="446"
-              y="101"
-              fill="#E6EDF3"
-              fontSize="11"
-              fontFamily="JetBrains Mono, monospace"
-              fontWeight="600"
-            >
-              HAZARD SHIELD
-            </text>
-            <text
-              x="446"
-              y="117"
-              fill="#848D97"
-              fontSize="9.5"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              BLACKLIST / CD / SLOTS
-            </text>
-            <text
-              x="446"
-              y="132"
-              fill="#D97706"
-              fontSize="10"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              BLOCKED: {shieldDropCount}
-            </text>
+            <g clipPath="url(#clip-node-shield)">
+              <text
+                x="414"
+                y="82"
+                fill="#D97706"
+                fontSize="8.5"
+                fontFamily="IBM Plex Sans, sans-serif"
+                fontWeight="600"
+                letterSpacing="0.06em"
+              >
+                STAGE 02 // &lt;1ms GUARD
+              </text>
+              <text
+                x="414"
+                y="100"
+                fill="#E6EDF3"
+                fontSize="10.5"
+                fontFamily="JetBrains Mono, monospace"
+                fontWeight="600"
+              >
+                HAZARD SHIELD
+              </text>
+              <text
+                x="414"
+                y="116"
+                fill="#848D97"
+                fontSize="8.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                BLACKLIST / CD / SLOTS
+              </text>
+              <text
+                x="414"
+                y="131"
+                fill="#D97706"
+                fontSize="9.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                BLOCKED: {shieldDropCount}
+              </text>
+            </g>
           </g>
 
           {/* NODE 3: GATE 2 AI */}
@@ -789,11 +826,12 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             className="cursor-pointer"
             onClick={() => handleSelectNode("GATE2")}
           >
+            <title>STAGE 03 // &lt;1ms CACHE | RADAR &amp; QUANT | {funnel24h.gate2_approved} PASS / {funnel24h.gate2_vetoed} VETO</title>
             <rect
               key={`g2-${nodeFlash.GATE2?.seq ?? 0}`}
-              x="622"
+              x="590"
               y="64"
-              width="164"
+              width="160"
               height="76"
               rx="3"
               fill={selectedNode === "GATE2" ? "#161B22" : "#0A0C0F"}
@@ -801,48 +839,50 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               strokeWidth="1"
               className={getFlashClass("GATE2")}
             />
-            <text
-              x="634"
-              y="83"
-              fill="#848D97"
-              fontSize="9"
-              fontFamily="IBM Plex Sans, sans-serif"
-              fontWeight="600"
-              letterSpacing="0.08em"
-            >
-              STAGE 03 // &lt;1ms CACHE
-            </text>
-            <text
-              x="634"
-              y="101"
-              fill="#E6EDF3"
-              fontSize="11"
-              fontFamily="JetBrains Mono, monospace"
-              fontWeight="600"
-            >
-              RADAR &amp; QUANT
-            </text>
-            <text
-              x="634"
-              y="117"
-              fill="#848D97"
-              fontSize="9.5"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              ASYNC RADAR + SCORE
-            </text>
-            <text
-              x="634"
-              y="132"
-              fill="#E6EDF3"
-              fontSize="10"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              <tspan fill="#10B981">{funnel24h.gate2_approved}P</tspan>
-              <tspan fill="#484F58"> / </tspan>
-              <tspan fill="#EF4444">{funnel24h.gate2_vetoed}V</tspan>
-              <tspan fill="#848D97"> ({gate2Total})</tspan>
-            </text>
+            <g clipPath="url(#clip-node-g2)">
+              <text
+                x="600"
+                y="82"
+                fill="#848D97"
+                fontSize="8.5"
+                fontFamily="IBM Plex Sans, sans-serif"
+                fontWeight="600"
+                letterSpacing="0.06em"
+              >
+                STAGE 03 // &lt;1ms CACHE
+              </text>
+              <text
+                x="600"
+                y="100"
+                fill="#E6EDF3"
+                fontSize="10.5"
+                fontFamily="JetBrains Mono, monospace"
+                fontWeight="600"
+              >
+                RADAR &amp; QUANT
+              </text>
+              <text
+                x="600"
+                y="116"
+                fill="#848D97"
+                fontSize="8.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                ASYNC RADAR + SCORE
+              </text>
+              <text
+                x="600"
+                y="131"
+                fill="#E6EDF3"
+                fontSize="9.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                <tspan fill="#10B981">{funnel24h.gate2_approved}P</tspan>
+                <tspan fill="#484F58"> / </tspan>
+                <tspan fill="#EF4444">{funnel24h.gate2_vetoed}V</tspan>
+                <tspan fill="#848D97"> ({gate2Total})</tspan>
+              </text>
+            </g>
           </g>
 
           {/* NODE 4: GATE 3 RISK */}
@@ -850,11 +890,14 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             className="cursor-pointer"
             onClick={() => handleSelectNode("GATE3")}
           >
+            <title>
+              STAGE 04 // HOUSE-MONEY | GATE 3 &amp; BETA CAP | {gate3Stats.topCodesLabel} | {gate3Stats.passCount}P / {gate3Stats.dropCount}D
+            </title>
             <rect
               key={`g3-${nodeFlash.GATE3?.seq ?? 0}`}
-              x="828"
+              x="784"
               y="64"
-              width="140"
+              width="164"
               height="76"
               rx="3"
               fill={selectedNode === "GATE3" ? "#161B22" : "#0A0C0F"}
@@ -862,48 +905,52 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               strokeWidth="1"
               className={getFlashClass("GATE3")}
             />
-            <text
-              x="840"
-              y="83"
-              fill="#848D97"
-              fontSize="9"
-              fontFamily="IBM Plex Sans, sans-serif"
-              fontWeight="600"
-              letterSpacing="0.08em"
-            >
-              STAGE 04 // HOUSE-MONEY
-            </text>
-            <text
-              x="840"
-              y="101"
-              fill="#E6EDF3"
-              fontSize="11"
-              fontFamily="JetBrains Mono, monospace"
-              fontWeight="600"
-            >
-              GATE 3 &amp; BETA CAP
-            </text>
-            <text
-              x="840"
-              y="117"
-              fill={gate3Stats.dropCount > 0 ? "#D97706" : "#848D97"}
-              fontSize="9"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              {gate3Stats.topCodesLabel.slice(0, 19)}
-            </text>
-            <text
-              x="840"
-              y="132"
-              fill="#E6EDF3"
-              fontSize="10"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              <tspan fill="#10B981">{gate3Stats.passCount}P</tspan>
-              <tspan fill="#484F58"> / </tspan>
-              <tspan fill="#EF4444">{gate3Stats.dropCount}D</tspan>
-              <tspan fill="#848D97"> ({gate3Stats.passCount + gate3Stats.dropCount})</tspan>
-            </text>
+            <g clipPath="url(#clip-node-g3)">
+              <text
+                x="794"
+                y="82"
+                fill="#848D97"
+                fontSize="8.5"
+                fontFamily="IBM Plex Sans, sans-serif"
+                fontWeight="600"
+                letterSpacing="0.06em"
+              >
+                STAGE 04 // HOUSE-MONEY
+              </text>
+              <text
+                x="794"
+                y="100"
+                fill="#E6EDF3"
+                fontSize="10.5"
+                fontFamily="JetBrains Mono, monospace"
+                fontWeight="600"
+              >
+                GATE 3 &amp; BETA CAP
+              </text>
+              <text
+                x="794"
+                y="116"
+                fill={gate3Stats.dropCount > 0 ? "#D97706" : "#848D97"}
+                fontSize="8.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                {gate3Stats.topCodesLabel.length > 22
+                  ? `${gate3Stats.topCodesLabel.slice(0, 21)}...`
+                  : gate3Stats.topCodesLabel}
+              </text>
+              <text
+                x="794"
+                y="131"
+                fill="#E6EDF3"
+                fontSize="9.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                <tspan fill="#10B981">{gate3Stats.passCount}P</tspan>
+                <tspan fill="#484F58"> / </tspan>
+                <tspan fill="#EF4444">{gate3Stats.dropCount}D</tspan>
+                <tspan fill="#848D97"> ({gate3Stats.passCount + gate3Stats.dropCount})</tspan>
+              </text>
+            </g>
           </g>
 
           {/* NODE 5: EXECUTION LEDGER */}
@@ -911,11 +958,15 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             className="cursor-pointer"
             onClick={() => handleSelectNode("EXECUTION")}
           >
+            <title>
+              STAGE 05 // MAKER-FIRST EXEC | OPENED: {funnel24h.trades_opened}
+              {latestExecLatencyMs !== null ? ` (${latestExecLatencyMs}ms)` : ""}
+            </title>
             <rect
               key={`ex-${nodeFlash.EXECUTION?.seq ?? 0}`}
-              x="1006"
+              x="982"
               y="64"
-              width="142"
+              width="166"
               height="76"
               rx="3"
               fill={selectedNode === "EXECUTION" ? "#161B22" : "#0A0C0F"}
@@ -923,51 +974,53 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               strokeWidth="1"
               className={getFlashClass("EXECUTION")}
             />
-            <text
-              x="1018"
-              y="83"
-              fill="#10B981"
-              fontSize="9"
-              fontFamily="IBM Plex Sans, sans-serif"
-              fontWeight="600"
-              letterSpacing="0.08em"
-            >
-              STAGE 05 // MAKER-FIRST
-            </text>
-            <text
-              x="1018"
-              y="101"
-              fill="#E6EDF3"
-              fontSize="11"
-              fontFamily="JetBrains Mono, monospace"
-              fontWeight="600"
-            >
-              MAKER-FIRST EXEC
-            </text>
-            <text
-              x="1018"
-              y="117"
-              fill="#848D97"
-              fontSize="9.5"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              Alo / RUNNER + WAL
-            </text>
-            <text
-              x="1018"
-              y="132"
-              fill="#10B981"
-              fontSize="10"
-              fontFamily="JetBrains Mono, monospace"
-            >
-              OPENED: {funnel24h.trades_opened}
-              {latestExecLatencyMs !== null ? ` (${latestExecLatencyMs}ms)` : ""}
-            </text>
+            <g clipPath="url(#clip-node-exec)">
+              <text
+                x="992"
+                y="82"
+                fill="#10B981"
+                fontSize="8.5"
+                fontFamily="IBM Plex Sans, sans-serif"
+                fontWeight="600"
+                letterSpacing="0.06em"
+              >
+                STAGE 05 // MAKER-FIRST
+              </text>
+              <text
+                x="992"
+                y="100"
+                fill="#E6EDF3"
+                fontSize="10.5"
+                fontFamily="JetBrains Mono, monospace"
+                fontWeight="600"
+              >
+                MAKER-FIRST EXEC
+              </text>
+              <text
+                x="992"
+                y="116"
+                fill="#848D97"
+                fontSize="8.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                Alo / RUNNER + WAL
+              </text>
+              <text
+                x="992"
+                y="131"
+                fill="#10B981"
+                fontSize="9.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                OPENED: {funnel24h.trades_opened}
+                {latestExecLatencyMs !== null ? ` (${latestExecLatencyMs}ms)` : ""}
+              </text>
+            </g>
           </g>
 
           {/* Rejection Sink Rail Label */}
           <text
-            x="236"
+            x="212"
             y="226"
             fill="#EF4444"
             fontSize="9"
@@ -978,7 +1031,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             REJECTION SINK RAIL // DROPPED & VETOED CANDIDATES
           </text>
           <text
-            x="968"
+            x="948"
             y="226"
             textAnchor="end"
             fill="#484F58"
@@ -997,20 +1050,23 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             id: "SOURCE_HL" as NodeId,
             kicker: "FEED // HL + PM",
             title: "MARKET SCANNERS",
+            sub: "TOP 30 LIQUID + OI/FUNDING",
             stat: `HL ${hlEvalCount} | PM ${pmEvalCount}`,
             accent: "text-[#10B981]",
           },
           {
             id: "GATE1" as NodeId,
-            kicker: "STAGE 01 // 3-ENGINE",
-            title: "GATE 1 (ENG A/B/C)",
+            kicker: "STAGE 01 // QUANT",
+            title: "GATE 1 (ENG A/B)",
+            sub: "ADX25 + DONCH20 + 1H/4H HTF",
             stat: `PASS 24H: ${gate1PassCount}`,
             accent: "text-[#10B981]",
           },
           {
             id: "SHIELD" as NodeId,
-            kicker: "STAGE 02 // <1ms",
+            kicker: "STAGE 02 // <1ms GUARD",
             title: "HAZARD SHIELD",
+            sub: "BLACKLIST / CD / SLOTS",
             stat: `BLOCKED: ${shieldDropCount}`,
             accent: "text-[#D97706]",
           },
@@ -1018,21 +1074,24 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
             id: "GATE2" as NodeId,
             kicker: "STAGE 03 // <1ms CACHE",
             title: "RADAR & QUANT",
-            stat: `${funnel24h.gate2_approved} PASS / ${funnel24h.gate2_vetoed} VETO`,
+            sub: "ASYNC RADAR + SCORE",
+            stat: `${funnel24h.gate2_approved}P / ${funnel24h.gate2_vetoed}V`,
             accent: "text-[#E6EDF3]",
           },
           {
             id: "GATE3" as NodeId,
             kicker: "STAGE 04 // HOUSE-MONEY",
-            title: "GATE 3 RISK & BETA CAP",
-            stat: `${gate3Stats.passCount} PASS / ${gate3Stats.dropCount} DROP`,
+            title: "GATE 3 & BETA CAP",
+            sub: gate3Stats.topCodesLabel,
+            stat: `${gate3Stats.passCount}P / ${gate3Stats.dropCount}D`,
             accent: gate3Stats.dropCount > 0 ? "text-[#D97706]" : "text-[#E6EDF3]",
           },
           {
             id: "EXECUTION" as NodeId,
             kicker: "STAGE 05 // MAKER-FIRST",
-            title: "MAKER-FIRST EXECUTION",
-            stat: `OPENED 24H: ${funnel24h.trades_opened}`,
+            title: "MAKER-FIRST EXEC",
+            sub: "Alo / RUNNER + WAL",
+            stat: `OPENED: ${funnel24h.trades_opened}`,
             accent: "text-[#10B981]",
           },
         ].map((node, idx) => {
@@ -1063,17 +1122,27 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               <button
                 type="button"
                 onClick={() => handleSelectNode(node.id)}
-                className={`w-full text-left px-3 py-2 bg-[#0A0C0F] border ${borderColor} rounded-[3px] flex items-center justify-between gap-2 transition-colors`}
+                title={`${node.title} — ${node.sub} (${node.stat})`}
+                className={`w-full min-w-0 overflow-hidden text-left px-3 py-2 bg-[#0A0C0F] border ${borderColor} rounded-[3px] flex flex-wrap items-center justify-between gap-2 transition-colors`}
               >
-                <div>
-                  <div className="text-[9px] font-semibold uppercase tracking-wider text-[#848D97]">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[9px] font-semibold uppercase tracking-wider text-[#848D97] truncate">
                     {node.kicker}
                   </div>
-                  <div className="font-mono text-xs font-semibold text-[#E6EDF3]">
+                  <div className="font-mono text-xs font-semibold text-[#E6EDF3] truncate">
                     {node.title}
                   </div>
+                  <div
+                    title={node.sub}
+                    className="font-mono text-[10px] text-[#848D97] truncate"
+                  >
+                    {node.sub}
+                  </div>
                 </div>
-                <div className={`font-mono text-[11px] tabular-nums ${node.accent}`}>
+                <div
+                  title={node.stat}
+                  className={`font-mono text-[11px] tabular-nums shrink-0 max-w-full truncate ${node.accent}`}
+                >
                   {node.stat}
                 </div>
               </button>
@@ -1140,11 +1209,11 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
           </div>
 
           {selectedEvent && (
-            <div className="p-3 bg-[#0A0C0F] border border-[#222832] rounded-[3px] space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-mono text-xs">
+            <div className="p-3 bg-[#0A0C0F] border border-[#222832] rounded-[3px] space-y-2 min-w-0 overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-xs min-w-0">
                   <span
-                    className={`px-1.5 py-0.5 text-[10px] rounded-[2px] border ${
+                    className={`px-1.5 py-0.5 text-[10px] rounded-[2px] border shrink-0 ${
                       selectedEvent.outcome === "PASS" ||
                       selectedEvent.outcome === "EXECUTE" ||
                       selectedEvent.outcome === "CLOSE"
@@ -1156,24 +1225,24 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
                   >
                     {selectedEvent.outcome}
                   </span>
-                  <span className="font-semibold text-[#E6EDF3]">
+                  <span className="font-semibold text-[#E6EDF3] truncate max-w-[160px]">
                     {selectedEvent.symbol}
                   </span>
                   {selectedEvent.direction !== "NONE" && (
-                    <span className="text-[#848D97]">
+                    <span className="text-[#848D97] shrink-0">
                       {selectedEvent.direction}
                     </span>
                   )}
                   <span className="text-[#484F58]">|</span>
-                  <span className="text-[#848D97]">
+                  <span className="text-[#848D97] truncate">
                     {selectedEvent.stage} / {shortStrategy(selectedEvent.strategy)}
                   </span>
                 </div>
-                <span className="font-mono text-[10px] text-[#848D97] tabular-nums">
+                <span className="font-mono text-[10px] text-[#848D97] tabular-nums shrink-0">
                   {formatShortTime(selectedEvent.ts_utc)}
                 </span>
               </div>
-              <p className="font-mono text-[11px] text-[#E6EDF3]">
+              <p className="font-mono text-[11px] text-[#E6EDF3] break-words">
                 {selectedEvent.reason || "No detail reason attached."}
               </p>
               {Object.keys(selectedEvent.metrics).length > 0 && (
@@ -1183,7 +1252,8 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
                     .map(([k, v]) => (
                       <span
                         key={k}
-                        className="px-2 py-0.5 bg-[#161B22] border border-[#222832] rounded-[2px] font-mono text-[10px] tabular-nums"
+                        title={`${k}: ${String(v)}`}
+                        className="px-2 py-0.5 bg-[#161B22] border border-[#222832] rounded-[2px] font-mono text-[10px] tabular-nums max-w-full truncate"
                       >
                         <span className="text-[#848D97]">{k}: </span>
                         <span className="text-[#E6EDF3]">{String(v)}</span>

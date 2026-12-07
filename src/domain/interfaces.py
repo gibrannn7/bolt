@@ -656,6 +656,14 @@ class LLMRouterAdapter(ABC):
             "source_model": "DEFAULT",
         }
 
+    async def scan_macro_and_hazards_gemini_fallback(
+        self,
+        top_symbols: List[str],
+        now_utc: Optional[datetime] = None,
+        context_summary: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        return None
+
 
 LLMRouterPort = LLMRouterAdapter
 
@@ -683,6 +691,15 @@ class MacroRadarRepositoryProtocol(Protocol):
     async def save_state(self, state: MacroRadarStateDTO) -> None: ...
 
     async def get_latest_state(self) -> Optional[MacroRadarStateDTO]: ...
+
+    async def record_radar_call(
+        self,
+        called_at_utc: Optional[datetime] = None,
+        source_model: str = "deepseek-flash",
+        status: str = "COMPLETED",
+    ) -> None: ...
+
+    async def count_radar_calls_24h(self, since_utc_iso: str) -> int: ...
 
 
 @runtime_checkable

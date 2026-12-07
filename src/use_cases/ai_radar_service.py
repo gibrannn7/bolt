@@ -21,8 +21,10 @@ class AiRadarService:
     BOLT v3.0 Asynchronous AI Hazard & Macro Radar Service.
 
     Runs completely out of the critical trading path (on startup + every
-    `AI_RADAR_INTERVAL_MINUTES`, default 35m) using the existing DeepSeek-Flash
-    client while respecting a strict rolling 24h Cost Shield budget cap.
+    `AI_RADAR_INTERVAL_MINUTES`, default 60m) using the existing DeepSeek-Flash
+    client (with 1 fast 1.5s retry and `gemini-decision-1` fallback on empty
+    completions or transient errors) while respecting a strict rolling 24h
+    Cost Shield budget cap.
 
     Maintains:
     1. `hazard_blacklist` in SQLite + O(1) `<1ms` in-memory lookup cache (`6h-24h` TTL).
@@ -38,6 +40,7 @@ class AiRadarService:
     MIN_TTL_HOURS: int = 6
     MAX_TTL_HOURS: int = 24
     DEFAULT_MAX_DAILY_RADAR_CALLS: int = 48
+    DEFAULT_RETRY_BACKOFF_SEC: float = 1.5
     STALE_MACRO_HOURS: float = 6.0
 
     def __init__(
@@ -46,8 +49,9 @@ class AiRadarService:
         hazard_repo: Optional[HazardBlacklistRepositoryProtocol] = None,
         macro_repo: Optional[MacroRadarRepositoryProtocol] = None,
         telemetry_bus: Optional[TelemetryEventBusProtocol] = None,
-        interval_minutes: int = 35,
+        interval_minutes: int = 60,
         max_daily_radar_calls: int = DEFAULT_MAX_DAILY_RADAR_CALLS,
+        retry_backoff_sec: float = DEFAULT_RETRY_BACKOFF_SEC,
     ) -> None:
         self._llm_router = llm_router
         self._hazard_repo = hazard_repo
@@ -55,6 +59,7 @@ class AiRadarService:
         self._telemetry_bus = telemetry_bus
         self._interval_minutes = max(5, int(interval_minutes))
         self._max_daily_radar_calls = max(1, int(max_daily_radar_calls))
+        self._retry_backoff_sec = max(0.0, float(retry_backoff_sec))
 
         self._blacklist_cache: Dict[str, HazardBlacklistEntryDTO] = {}
         self._macro_state: MacroRadarStateDTO = MacroRadarStateDTO(
@@ -173,15 +178,44 @@ class AiRadarService:
             self._call_timestamps.popleft()
         return len(self._call_timestamps)
 
+    async def _count_calls_24h_effective(self, ref_now: datetime) -> int:
+        mem_cnt = self._count_calls_24h(ref_now)
+        if self._macro_repo is not None and hasattr(self._macro_repo, "count_radar_calls_24h"):
+            try:
+                cutoff_iso = (ref_now - timedelta(hours=24)).isoformat()
+                db_cnt = await self._macro_repo.count_radar_calls_24h(cutoff_iso)
+                return max(mem_cnt, int(db_cnt))
+            except Exception as exc:
+                logger.debug("[DEBUG] Failed reading persisted ai_radar_calls count: %s", exc)
+        return mem_cnt
+
+    async def _record_call_usage(
+        self,
+        ref_now: datetime,
+        source_model: str,
+        status: str,
+    ) -> None:
+        self._call_timestamps.append(ref_now)
+        if self._macro_repo is not None and hasattr(self._macro_repo, "record_radar_call"):
+            try:
+                await self._macro_repo.record_radar_call(
+                    called_at_utc=ref_now,
+                    source_model=source_model,
+                    status=status,
+                )
+            except Exception as exc:
+                logger.warning("[WARN] Failed recording ai_radar_calls usage row: %s", exc)
+
     async def refresh_once(
         self,
         top_symbols: Sequence[str],
         now_utc: Optional[datetime] = None,
     ) -> MacroRadarStateDTO:
         """
-        Executes one background AI Radar scan, updates SQLite + memory cache, and emits
-        an `AI_RADAR_UPDATE` telemetry event. On any error/quota exhaustion, gracefully
-        retains the last valid cache without raising.
+        Executes one background AI Radar scan with 1 fast retry (1.5s backoff) and
+        `gemini-decision-1` fallback on DeepSeek empty content or transient errors,
+        persists 24h call usage for Dashboard quota sync, updates SQLite + memory cache,
+        and emits an `AI_RADAR_UPDATE` telemetry event. Never raises.
         """
         ref_now = now_utc or datetime.now(timezone.utc)
         self._prune_memory_cache(ref_now)
@@ -194,7 +228,7 @@ class AiRadarService:
         if self._llm_router is None:
             return self.get_macro_state(now_utc=ref_now)
 
-        calls_24h = self._count_calls_24h(ref_now)
+        calls_24h = await self._count_calls_24h_effective(ref_now)
         if calls_24h >= self._max_daily_radar_calls:
             logger.warning(
                 "[WARN] AiRadarService daily Cost Shield cap reached (%d/%d); retaining cached state.",
@@ -204,21 +238,64 @@ class AiRadarService:
             return self.get_macro_state(now_utc=ref_now)
 
         monitored = [s.strip().upper() for s in top_symbols[:30] if s and s.strip()]
-        try:
-            self._call_timestamps.append(ref_now)
-            raw = await self._llm_router.scan_macro_and_hazards(
-                top_symbols=monitored,
-                now_utc=ref_now,
-            )
-        except Exception as exc:
+        raw: Optional[Dict[str, object]] = None
+        last_exc: Optional[Exception] = None
+        call_status = "COMPLETED"
+
+        # Primary DeepSeek call + 1 fast retry (1.5s backoff) on empty/transient failure
+        for attempt in range(2):
+            try:
+                candidate = await self._llm_router.scan_macro_and_hazards(
+                    top_symbols=monitored,
+                    now_utc=ref_now,
+                )
+                if isinstance(candidate, dict):
+                    raw = candidate
+                    break
+                last_exc = ValueError("AI Radar returned non-dict payload")
+            except Exception as exc:
+                last_exc = exc
+            if attempt == 0:
+                logger.warning(
+                    "[WARN] AiRadarService primary scan failed (retrying once in %.1fs): %s",
+                    self._retry_backoff_sec,
+                    last_exc,
+                )
+                if self._retry_backoff_sec > 0.0:
+                    await asyncio.sleep(self._retry_backoff_sec)
+
+        # Secondary fallback to gemini-decision-1 if primary DeepSeek failed both attempts
+        if raw is None and hasattr(self._llm_router, "scan_macro_and_hazards_gemini_fallback"):
+            try:
+                fb = await self._llm_router.scan_macro_and_hazards_gemini_fallback(
+                    top_symbols=monitored,
+                    now_utc=ref_now,
+                    context_summary=self._macro_state.summary,
+                )
+                if isinstance(fb, dict):
+                    raw = fb
+                    call_status = "FALLBACK_GEMINI"
+                    logger.info(
+                        "[INFO] AiRadarService recovered via gemini-decision-1 fallback (bias=%s).",
+                        fb.get("macro_bias"),
+                    )
+            except Exception as fb_exc:
+                logger.warning(
+                    "[WARN] AiRadarService gemini-decision-1 fallback failed: %s",
+                    fb_exc,
+                )
+
+        if raw is None:
+            await self._record_call_usage(ref_now, source_model="deepseek-flash", status="FAILED")
             logger.warning(
-                "[WARN] AiRadarService refresh failed (retaining last valid state): %s",
-                exc,
+                "[WARN] AiRadarService refresh failed after retry + fallback (retaining last valid state): %s",
+                last_exc,
             )
             return self.get_macro_state(now_utc=ref_now)
 
-        if not isinstance(raw, dict):
-            return self.get_macro_state(now_utc=ref_now)
+        source_model = str(raw.get("source_model") or "deepseek-flash").strip()[:80]
+        if source_model.upper() != "MOCK_FALLBACK":
+            await self._record_call_usage(ref_now, source_model=source_model, status=call_status)
 
         raw_bias = str(raw.get("macro_bias") or "NEUTRAL").strip().upper()
         try:
@@ -232,7 +309,6 @@ class AiRadarService:
         except (TypeError, ValueError):
             conf = 0.5
         summary = str(raw.get("summary") or "").strip()[:600]
-        source_model = str(raw.get("source_model") or "deepseek-flash").strip()[:80]
 
         new_state = MacroRadarStateDTO(
             macro_bias=macro_bias,
@@ -313,6 +389,8 @@ class AiRadarService:
                 ts_utc=ref_now,
             )
         return new_state
+
+    refresh_radar = refresh_once
 
     async def run_forever(
         self,

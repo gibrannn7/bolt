@@ -281,6 +281,9 @@ class OverviewResponse(BaseModel):
     win_rate_pct: float
     equity_usd: float
     peak_equity_usd: float = 100.0
+    ai_calls_24h_used: int = 0
+    ai_calls_used_24h: int = 0
+    ai_calls_24h_cap: int = 30
 
 
 class CandlePoint(BaseModel):

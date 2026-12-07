@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import aiosqlite
@@ -2920,3 +2920,42 @@ class MacroRadarRepository:
                     else None
                 ),
             )
+
+    async def record_radar_call(
+        self,
+        called_at_utc: Optional[datetime] = None,
+        source_model: str = "deepseek-flash",
+        status: str = "COMPLETED",
+    ) -> None:
+        """Persists one AI Radar invocation timestamp for accurate rolling 24h quota tracking."""
+        ref_now = called_at_utc or datetime.now(timezone.utc)
+        called_iso = to_utc_iso(ref_now)
+        prune_cutoff = to_utc_iso(ref_now - timedelta(days=7))
+        async with self._client.transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO ai_radar_calls (called_at_utc, source_model, status)
+                VALUES (?, ?, ?)
+                """,
+                (
+                    called_iso,
+                    (source_model or "deepseek-flash")[:80],
+                    (status or "COMPLETED")[:40],
+                ),
+            )
+            await conn.execute(
+                "DELETE FROM ai_radar_calls WHERE called_at_utc < ?",
+                (prune_cutoff,),
+            )
+
+    async def count_radar_calls_24h(self, since_utc_iso: str) -> int:
+        """Counts persisted AI Radar calls within the rolling 24h window."""
+        cutoff = normalize_iso_cutoff(since_utc_iso)
+        async with self._client.session() as conn:
+            cursor = await conn.execute(
+                "SELECT COUNT(*) AS c FROM ai_radar_calls WHERE called_at_utc >= ?",
+                (cutoff,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            return int(row["c"]) if row is not None and row["c"] is not None else 0

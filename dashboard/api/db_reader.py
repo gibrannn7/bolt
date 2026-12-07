@@ -42,6 +42,7 @@ _ALLOWED_TABLES: Set[str] = {
     "pm_market_snapshots",
     "hazard_blacklist",
     "macro_radar_state",
+    "ai_radar_calls",
 }
 _CLOSED_STATUSES: Tuple[str, ...] = (
     "CLOSED_TP",
@@ -388,7 +389,12 @@ class ReadOnlyTelemetryReader:
                 if "anomaly_id" in verif_cols:
                     row = conn.execute("SELECT COUNT(*) AS c FROM ai_verifications").fetchone()
                     v_cnt = int(row["c"]) if row else 0
-                return f"{eq}|{t_cnt}|{v_cnt}|{last_evt}|{hb_bucket}"
+                rc_cnt = 0
+                radar_call_cols = self._get_table_columns(conn, "ai_radar_calls")
+                if "called_at_utc" in radar_call_cols:
+                    row = conn.execute("SELECT COUNT(*) AS c FROM ai_radar_calls").fetchone()
+                    rc_cnt = int(row["c"]) if row else 0
+                return f"{eq}|{t_cnt}|{v_cnt}|{rc_cnt}|{last_evt}|{hb_bucket}"
             finally:
                 conn.close()
         except Exception:
@@ -541,6 +547,9 @@ class ReadOnlyTelemetryReader:
             win_rate_pct=s.win_rate_pct,
             equity_usd=s.equity_usd,
             peak_equity_usd=s.peak_equity_usd,
+            ai_calls_24h_used=s.ai_calls_24h_used,
+            ai_calls_used_24h=s.ai_calls_24h_used,
+            ai_calls_24h_cap=s.ai_calls_24h_cap,
         )
 
     def build_snapshot(self, now_utc: Optional[datetime] = None) -> SnapshotResponse:
@@ -616,6 +625,7 @@ class ReadOnlyTelemetryReader:
             funnel_cols = self._get_table_columns(conn, "funnel_metrics")
             hazard_cols = self._get_table_columns(conn, "hazard_blacklist")
             radar_cols = self._get_table_columns(conn, "macro_radar_state")
+            radar_call_cols = self._get_table_columns(conn, "ai_radar_calls")
 
             # 1. Account Ledger
             equity_usd = self._config.default_initial_equity_usd
@@ -1156,17 +1166,17 @@ class ReadOnlyTelemetryReader:
                 if b_row is not None and b_row["avg_brier"] is not None:
                     mean_brier = round(_safe_float(b_row["avg_brier"]), 4)
 
-            # 6. Rolling 24h Paid AI Calls
-            ai_calls_24h = 0
+            # 6. Rolling 24h Paid AI Calls (Gate 2 verifications + Async AI Radar calls)
+            since_24h_iso = since_24h_dt.isoformat()
+            gate2_calls_24h = 0
             if verif_cols:
-                since_24h_iso = since_24h_dt.isoformat()
                 if "is_paid_call" in verif_cols and "evaluated_at_utc" in verif_cols:
                     v_row = conn.execute(
                         "SELECT COUNT(*) AS c FROM ai_verifications "
                         "WHERE is_paid_call = 1 AND evaluated_at_utc >= ?",
                         (since_24h_iso,),
                     ).fetchone()
-                    ai_calls_24h = int(v_row["c"]) if v_row else 0
+                    gate2_calls_24h = int(v_row["c"]) if v_row else 0
                 elif "anomaly_id" in verif_cols and anom_cols and "timestamp_utc" in anom_cols:
                     v_row = conn.execute(
                         "SELECT COUNT(*) AS c FROM ai_verifications av "
@@ -1174,7 +1184,15 @@ class ReadOnlyTelemetryReader:
                         "WHERE a.timestamp_utc >= ?",
                         (since_24h_iso,),
                     ).fetchone()
-                    ai_calls_24h = int(v_row["c"]) if v_row else 0
+                    gate2_calls_24h = int(v_row["c"]) if v_row else 0
+            radar_calls_24h = 0
+            if radar_call_cols and "called_at_utc" in radar_call_cols:
+                rc_row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM ai_radar_calls WHERE called_at_utc >= ?",
+                    (since_24h_iso,),
+                ).fetchone()
+                radar_calls_24h = int(rc_row["c"]) if rc_row else 0
+            ai_calls_24h = gate2_calls_24h + radar_calls_24h
 
             # 7. Funnel 24h Conversion Counts
             funnel_24h = Funnel24hMetrics()

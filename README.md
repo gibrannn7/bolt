@@ -1,32 +1,33 @@
-# BOLT: Quant-First All-Weather Hyperliquid Trading Engine (v3.0.1)
+# BOLT: Quant-First All-Weather Hyperliquid Trading Engine (v3.0.2)
 
-BOLT v3.0.1 is a walk-forward validated, capital-efficient quantitative perpetuals trading engine engineered for Python 3.12+, Clean Architecture, strict `Decimal` / Pydantic v2 immutability, and SQLite WAL persistence. Active capital and execution run **100% on Hyperliquid DEX Perpetuals** (`ENABLE_POLYMARKET=false` by default, while keeping all mature Polymarket modules intact behind the feature flag).
+BOLT v3.0.2 is a walk-forward validated, capital-efficient quantitative perpetuals trading engine engineered for Python 3.12+, Clean Architecture, strict `Decimal` / Pydantic v2 immutability, and SQLite WAL persistence. Active capital and execution run **100% on Hyperliquid DEX Perpetuals** (`ENABLE_POLYMARKET=false` by default, while keeping all mature Polymarket modules intact behind the feature flag).
 
 ---
 
-## 1. System Architecture (BOLT v3.0.1 — Calibrated Quant-First Engine)
+## 1. System Architecture (BOLT v3.0.2 — Calibrated Quant-First Engine)
 
 ```text
-[Market Data Streams: Hyperliquid Info REST (72h 15m/1h Candles, L2 Book, OI, Funding)]
+[Market Data Streams: Hyperliquid Info REST (100h 15m/1h Candles, L2 Book, OI, Funding)]
                                        |
       +--------------------------------+--------------------------------+
       |                                                                 |
       v                                                                 v
 +---------------------------------------------------+   +-------------------------------+
 | MULTI-STRATEGY QUANT SUITE (Pure Python, <500ms)  |   | ASYNC AI HAZARD & MACRO RADAR |
-| - Engine A (MOMENTUM_BREAKOUT, 5m scan — ACTIVE): |   | (Out-of-Band, Every 35m)      |
-|   15m EMA-50/200 + 1H EMA20/50 + 4H slope guard,  |   | - DeepSeek-Flash background   |
-|   Wilder ADX-14 >= 25.0, 20-bar Donchian breakout,|   |   web_search / web_fetch scan |
-|   Vol >= $2M, RVOL >= 2.2x, OI_1h >= +1.8%,       |   | - Writes SQLite + <1ms O(1)   |
-|   CLV >= 0.65, |VWAP_z| <= 2.4, Score >= 76       |   |   in-memory hazard_blacklist  |
-| - Engine B (MEAN_REVERSION_SQUEEZE, 5m — ACTIVE): |   |   (6h-24h TTL auto-expiry)    |
-|   Vol >= $3M, RVOL >= 1.4x, |VWAP_z| >= 2.0,      |   | - Macro bias: RISK_ON /       |
-|   RSI-14 <= 24 / >= 76, CLV >= 0.65, Hyperliquid  |   |   NEUTRAL / RISK_OFF / PANIC  |
-|   crowded funding (>= 0.10 bps/hr) or stalling OI |   | - Zero-blocking fallback on   |
-| - Engine C (CROSS_SECTIONAL_ROTATION — OPT-IN):   |   |   API error or 6h staleness   |
-|   Preserved behind `ENABLE_ENGINE_C=false`        |   +---------------+---------------+
-|   (12H cadence, 24h min hold, Top-5 hysteresis,   |                   |
-|   z-spread >= 1.0; disabled default per OOS PF)   |                   | (<1ms O(1) lookup)
+| - Pre-Filter: Top-30 liquid HL perps by 24h vol   |   | (Out-of-Band, Every 60m)      |
+|   (`HL_PREFILTER_TOP_LIQUID_COINS=30`) + OI/MR    |   | - DeepSeek-Flash web_search + |
+| - Engine A (MOMENTUM_BREAKOUT, 5m scan — ACTIVE): |   |   1 fast retry (1.5s) +       |
+|   100h lookback (15m EMA50/200 + 1H EMA20/50 +    |   |   gemini-decision-1 fallback  |
+|   full 4H EMA20 slope), ADX-14 >= 25.0, 20-bar    |   | - Writes SQLite + <1ms O(1)   |
+|   Donchian, RVOL >= 2.2x, CLV >= 0.65, Score >=76 |   |   hazard_blacklist (6h-24h)   |
+|   (OI_1h >= -1.5% collapse guard + 15m liq guard  |   | - Persists `ai_radar_calls`   |
+|   > -3.0%, extra score bonus when OI_1h >= +1.8%) |   |   synced to Dashboard 24h cap |
+| - Engine B (MEAN_REVERSION_SQUEEZE, 5m — ACTIVE): |   | - Zero-blocking fallback on   |
+|   Vol >= $3M, RVOL >= 1.4x, |VWAP_z| >= 2.0,      |   |   API error or 6h staleness   |
+|   RSI-14 <= 24 / >= 76, CLV >= 0.65, Hyperliquid  |   +---------------+---------------+
+|   crowded funding (>= 0.10 bps/hr) or stalling OI |                   |
+| - Engine C (CROSS_SECTIONAL_ROTATION — OPT-IN):   |                   | (<1ms O(1) lookup)
+|   Preserved behind `ENABLE_ENGINE_C=false`        |                   |
 +-------------------------+-------------------------+                   |
                           |                                             |
                           +----------------------+----------------------+
@@ -150,7 +151,7 @@ bolt/
 
 ---
 
-## 2. Quickstart & Configuration (BOLT v3.0.1)
+## 2. Quickstart & Configuration (BOLT v3.0.2)
 
 ### Prerequisites & Installation
 
@@ -172,9 +173,10 @@ cp .env.example .env
 | `PAPER_INITIAL_EQUITY_USD` | `100.00` | Starting dynamic ledger equity in USD |
 | `ENABLE_POLYMARKET` | `false` | Shifts 100% active capital to Hyperliquid when `false`; preserves Polymarket modules when `true` |
 | `LEGACY_SYNC_GATE2_ENABLED` | `false` | Quant-First `<500ms` execution when `false`; restores legacy sync Gate 2 when `true` |
-| `AI_RADAR_INTERVAL_MINUTES` | `35` | Background DeepSeek-Flash hazard blacklist & macro radar refresh cadence |
+| `AI_RADAR_INTERVAL_MINUTES` | `60` | Background DeepSeek-Flash (with retry + `gemini-decision-1` fallback) radar cadence (`24/day`) |
+| `HL_PREFILTER_TOP_LIQUID_COINS` | `30` | Always evaluate top N liquid Hyperliquid perpetuals by 24h volume every 5m cycle |
 | `HL_MIN_ADX_15M` | `25.0` | Closed-candle 15m Wilder ADX-14 trend-strength floor for Engine A (`0` disables) |
-| `HL_REQUIRE_1H_EMA_TREND` | `true` | Requires 1H `EMA20 > EMA50` (`<` for SHORT) + 4H `EMA20` slope guard for Engine A |
+| `HL_REQUIRE_1H_EMA_TREND` | `true` | Requires 1H `EMA20 > EMA50` (`<` for SHORT) + full 4H `EMA20` slope guard (`100h` fetch) |
 | `HL_DONCHIAN_BREAKOUT_BARS` | `20` | Structure breakout lookback requiring closed bar above prior 20-bar high (or below low) |
 | `MAX_DAILY_NEW_TRADES` | `6` | Hard UTC-day ceiling on newly opened trades (`DAILY_TRADE_CAP` in Gate 3) |
 | `ENABLE_ENGINE_C` | `false` | Opt-in Cross-Sectional Rotation sleeve (disabled by default after OOS PF `< 1.0` validation) |
@@ -296,8 +298,9 @@ docker compose down
 #    (Skip this line to migrate your existing data/bolt.db in place — all v3.0 SQLite migrations are backward-compatible!)
 mkdir -p data/archive_v22 && mv data/bolt.db* data/telemetry_events.jsonl data/archive_v22/ 2>/dev/null || true
 
-# 4. Pull BOLT v3.0.1 and sync new v3.0.1 keys from .env.example into .env
+# 4. Pull BOLT v3.0.2 and sync new v3.0.2 keys from .env.example into .env
 #    (ENABLE_POLYMARKET=false, LEGACY_SYNC_GATE2_ENABLED=false, ENABLE_ENGINE_C=false,
+#     AI_RADAR_INTERVAL_MINUTES=60, HL_PREFILTER_TOP_LIQUID_COINS=30,
 #     HL_MIN_ADX_15M=25.0, HL_REQUIRE_1H_EMA_TREND=true, HL_DONCHIAN_BREAKOUT_BARS=20,
 #     MAX_DAILY_NEW_TRADES=6, MAKER_FIRST_ENABLED=true, HL_MAKER_FEE_BPS=1.5,
 #     HL_TAKER_FEE_BPS=4.5, PARTIAL_TP_MIN_NOTIONAL_USD=24.00, RUNNER_ATR_MULTIPLIER=1.5,

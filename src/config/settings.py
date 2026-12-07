@@ -103,7 +103,7 @@ class Settings(BaseSettings):
         alias="LEGACY_SYNC_GATE2_ENABLED",
     )
     ai_radar_interval_minutes: int = Field(
-        default=35,
+        default=60,
         ge=5,
         alias="AI_RADAR_INTERVAL_MINUTES",
     )
@@ -238,6 +238,12 @@ class Settings(BaseSettings):
         ge=0,
         le=100,
         alias="HL_DONCHIAN_BREAKOUT_BARS",
+    )
+    hl_prefilter_top_liquid_coins: int = Field(
+        default=30,
+        ge=0,
+        le=100,
+        alias="HL_PREFILTER_TOP_LIQUID_COINS",
     )
     hl_sl_atr_multiplier: Decimal = Field(
         default=Decimal("2.4"),

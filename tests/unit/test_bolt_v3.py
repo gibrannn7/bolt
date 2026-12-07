@@ -1327,3 +1327,392 @@ async def test_v301_daily_trade_cap_enforced_by_gate3(tmp_path: Path) -> None:
         assert res_next is not None
     finally:
         await client.close()
+
+
+def _make_100h_breakout_15m_candles(
+    symbol: str = "SOL",
+    bars: int = 400,
+    last_vol_mult: float = 2.8,
+) -> List[CandleDTO]:
+    """
+    Generates 400 closed 15m candles (100h = 100 1H + 25 4H bars) in a healthy
+    uptrend finishing with a clean 20-bar Donchian breakout candle (`RVOL >= 2.2x`,
+    `CLV >= 0.80`, `ADX-14 >= 25`, 15m EMA50 > EMA200, 1H EMA20 > EMA50, rising 4H slope).
+    """
+    start_ms = int(datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    out: List[CandleDTO] = []
+    px = 100.0
+    for i in range(bars):
+        is_last = i == bars - 1
+        # Gentle trending grind up, then tight 19-bar consolidation below high, then breakout on bar 399
+        if i < bars - 20:
+            o = px
+            c = px * 1.0009
+            h = c * 1.0008
+            l = o * 0.9994
+            vol = 1000.0
+        elif not is_last:
+            # 19-bar controlled upward drift near current trend level
+            o = px
+            c = px * 1.0004
+            h = c * 1.0006
+            l = o * 0.9996
+            vol = 1000.0
+        else:
+            # Breakout trigger candle: breaks prior 20-bar high cleanly inside VWAP band with strong RVOL & CLV
+            prev_20_hi = max(float(b.high) for b in out[-20:])
+            o = px
+            c = prev_20_hi * 1.0018
+            h = c * 1.0004
+            l = o * 0.9994
+            vol = 1000.0 * last_vol_mult
+        out.append(
+            CandleDTO(
+                timestamp_open_ms=start_ms + i * 900_000,
+                timestamp_close_ms=start_ms + (i + 1) * 900_000,
+                symbol=symbol,
+                interval="15m",
+                open=Decimal(f"{o:.4f}"),
+                high=Decimal(f"{h:.4f}"),
+                low=Decimal(f"{l:.4f}"),
+                close=Decimal(f"{c:.4f}"),
+                volume=Decimal(f"{vol:.2f}"),
+                num_trades=150,
+            )
+        )
+        px = c
+    return out
+
+
+def test_v302_gate1_backtest_live_parity_modest_oi_and_liquidation_guard() -> None:
+    """
+    BOLT v3.0.2 Backtest-to-Live Gate 1 Parity:
+    1. A clean Engine A breakout matching `backtest_v3.py` (`ADX >= 25`, `20-bar Donchian`,
+       `1H/4H EMA aligned`, `RVOL >= 2.2x`, `CLV >= 0.65`) with modest live `OI_1h = +0.3%`
+       PASSES `Gate1QuantFilter` and reaches `quant_composite_score >= 76` (strictly >= backtest `None`).
+    2. Severe 15m liquidation flush (`oi_delta_15m_pct = -3.5% <= -3.0%`) is STILL rejected.
+    3. Severe 1h OI collapse (`oi_delta_1h_pct = -2.5% < -1.5%`) is STILL rejected.
+    """
+    candles = _make_100h_breakout_15m_candles(symbol="SOL", bars=400, last_vol_mult=2.8)
+    last_close = candles[-1].close
+    asset = HyperliquidAssetContextDTO(
+        coin="SOL",
+        asset_index=2,
+        sz_decimals=2,
+        max_leverage=20,
+        day_ntl_vlm=Decimal("45000000"),
+        funding_hourly=-0.00001,
+        open_interest=5_000_000.0,
+        mark_px=last_close,
+        mid_px=last_close,
+        oracle_px=last_close,
+        prev_day_px=candles[-96].close,
+        impact_bid_px=last_close - Decimal("0.01"),
+        impact_ask_px=last_close + Decimal("0.01"),
+    )
+    gate1 = Gate1QuantFilter(
+        hl_min_adx_15m=25.0,
+        hl_require_1h_ema_trend=True,
+        hl_donchian_breakout_bars=20,
+    )
+    now_ms = candles[-1].timestamp_close_ms
+
+    # Exact backtest baseline (oi_delta_1h_pct=None) vs live modest OI (+0.3%)
+    bt_score = Gate1QuantFilter.compute_momentum_composite_score(
+        rvol_ratio=2.8,
+        oi_delta_1h_pct=None,
+        directional_clv=0.85,
+        vwap_zscore=0.9,
+        funding_hourly=-0.00001,
+        direction=SignalDirection.LONG,
+    )
+    live_score = Gate1QuantFilter.compute_momentum_composite_score(
+        rvol_ratio=2.8,
+        oi_delta_1h_pct=0.003,
+        directional_clv=0.85,
+        vwap_zscore=0.9,
+        funding_hourly=-0.00001,
+        direction=SignalDirection.LONG,
+    )
+    boosted_score = Gate1QuantFilter.compute_momentum_composite_score(
+        rvol_ratio=2.8,
+        oi_delta_1h_pct=0.045,
+        directional_clv=0.85,
+        vwap_zscore=0.9,
+        funding_hourly=-0.00001,
+        direction=SignalDirection.LONG,
+    )
+    assert live_score >= bt_score >= Decimal("76")
+    assert boosted_score > live_score
+
+    # 1. Live modest OI (+0.3%) PASSES Gate 1 cleanly!
+    anom_ok = gate1.evaluate_hyperliquid_asset(
+        asset=asset,
+        candles_15m=candles,
+        oi_delta_1h_pct=0.003,
+        oi_delta_15m_pct=0.001,
+        btc_1h_return_pct=0.005,
+        now_ms=now_ms,
+    )
+    assert anom_ok is not None
+    assert anom_ok.strategy_type == StrategyType.MOMENTUM_BREAKOUT
+    assert anom_ok.proposed_direction == SignalDirection.LONG
+    assert anom_ok.quant_composite_score >= Decimal("76")
+
+    # 2. Liquidation flush guard (`oi_delta_15m <= -3.0%`) MUST STILL REJECT!
+    anom_liq = gate1.evaluate_hyperliquid_asset(
+        asset=asset,
+        candles_15m=candles,
+        oi_delta_1h_pct=0.003,
+        oi_delta_15m_pct=-0.035,
+        btc_1h_return_pct=0.005,
+        now_ms=now_ms,
+    )
+    assert anom_liq is None
+    assert "oi_15m=-3.5%" in gate1._last_drop_reasons.get("SOL", "")
+
+    # 3. Severe 1h OI collapse (`oi_delta_1h < -1.5%`) MUST STILL REJECT!
+    anom_collapse = gate1.evaluate_hyperliquid_asset(
+        asset=asset,
+        candles_15m=candles,
+        oi_delta_1h_pct=-0.025,
+        oi_delta_15m_pct=-0.005,
+        btc_1h_return_pct=0.005,
+        now_ms=now_ms,
+    )
+    assert anom_collapse is None
+    assert "OI_1h=-2.5%" in gate1._last_drop_reasons.get("SOL", "")
+
+
+@pytest.mark.asyncio
+async def test_v302_gate1_100h_fetch_window_top30_prefilter_and_drop_telemetry(
+    tmp_path: Path,
+) -> None:
+    """
+    BOLT v3.0.2 100h Fetch Window, Top-30 Liquid Pre-Filter & Specific Drop Telemetry:
+    1. Verifies `scan_hyperliquid` fetches >= 92h (100h = 400 bars) of 15m candles so
+       1H EMA50 and 4H EMA20 + 3-bar slope are always fully converged.
+    2. Verifies top liquid coins with flat OI_1h (+0.2% < +1.8%) are NOT dropped before
+       candle evaluation, while specific per-condition drop reasons appear in `GATE1_SCAN`.
+    """
+    candles_sol = _make_100h_breakout_15m_candles(symbol="SOL", bars=400, last_vol_mult=2.8)
+    # Build oscillating low-ADX chop series for ETH so it gets dropped with explicit `ADX=` or `RVOL=` reason
+    start_ms = candles_sol[0].timestamp_open_ms
+    candles_eth: List[CandleDTO] = []
+    for i in range(400):
+        osc = 3000.0 + (4.0 if i % 2 == 0 else -4.0)
+        osc_prev = 3000.0 + (-4.0 if i % 2 == 0 else 4.0)
+        candles_eth.append(
+            CandleDTO(
+                timestamp_open_ms=start_ms + i * 900_000,
+                timestamp_close_ms=start_ms + (i + 1) * 900_000,
+                symbol="ETH",
+                interval="15m",
+                open=Decimal(f"{osc_prev:.2f}"),
+                high=Decimal("3006.00"),
+                low=Decimal("2994.00"),
+                close=Decimal(f"{osc:.2f}"),
+                volume=Decimal("3000.00" if i == 399 else "1000.00"),
+                num_trades=100,
+            )
+        )
+    candles_btc_1h = _make_1h_trend_candles("BTC", 90000.0, 0.0005, count=120)
+    candles_btc_15m = _make_100h_breakout_15m_candles(symbol="BTC", bars=400, last_vol_mult=1.2)
+    fetch_calls: List[Dict[str, Any]] = []
+
+    class _MockParityHLClient:
+        async def fetch_meta_and_asset_ctxs(self) -> List[HyperliquidAssetContextDTO]:
+            return [
+                HyperliquidAssetContextDTO(
+                    coin="BTC",
+                    asset_index=0,
+                    sz_decimals=4,
+                    max_leverage=25,
+                    day_ntl_vlm=Decimal("900000000"),
+                    funding_hourly=0.00001,
+                    open_interest=10_000_000.0,
+                    mark_px=candles_btc_15m[-1].close,
+                    mid_px=candles_btc_15m[-1].close,
+                    oracle_px=candles_btc_15m[-1].close,
+                    prev_day_px=candles_btc_15m[-96].close,
+                ),
+                HyperliquidAssetContextDTO(
+                    coin="SOL",
+                    asset_index=1,
+                    sz_decimals=2,
+                    max_leverage=20,
+                    day_ntl_vlm=Decimal("120000000"),
+                    funding_hourly=-0.00001,
+                    open_interest=5_000_000.0,
+                    mark_px=candles_sol[-1].close,
+                    mid_px=candles_sol[-1].close,
+                    oracle_px=candles_sol[-1].close,
+                    prev_day_px=candles_sol[-96].close,
+                ),
+                HyperliquidAssetContextDTO(
+                    coin="ETH",
+                    asset_index=2,
+                    sz_decimals=3,
+                    max_leverage=25,
+                    day_ntl_vlm=Decimal("350000000"),
+                    funding_hourly=0.000005,
+                    open_interest=8_000_000.0,
+                    mark_px=Decimal("3000.00"),
+                    mid_px=Decimal("3000.00"),
+                    oracle_px=Decimal("3000.00"),
+                    prev_day_px=Decimal("3000.00"),
+                ),
+            ]
+
+        async def fetch_candles(
+            self,
+            coin: str,
+            interval: str,
+            start_time_ms: int,
+            end_time_ms: int,
+        ) -> List[CandleDTO]:
+            fetch_calls.append(
+                {
+                    "coin": coin,
+                    "interval": interval,
+                    "span_ms": end_time_ms - start_time_ms,
+                }
+            )
+            if interval == "1h":
+                return candles_btc_1h
+            if coin == "SOL":
+                return candles_sol
+            if coin == "ETH":
+                return candles_eth
+            return candles_btc_15m
+
+    tel_path = tmp_path / "gate1_v302_tel.jsonl"
+    tel_bus = TelemetryEventBus(str(tel_path))
+    gate1 = Gate1QuantFilter(
+        hyperliquid_client=_MockParityHLClient(),  # type: ignore[arg-type]
+        hl_min_adx_15m=25.0,
+        hl_require_1h_ema_trend=True,
+        hl_donchian_breakout_bars=20,
+        hl_prefilter_top_liquid_coins=30,
+        telemetry_bus=tel_bus,
+    )
+    # Modest/flat OI (+0.2% < +1.8%) across all 3 top liquid coins -> MUST still fetch & pass SOL!
+    anoms = await gate1.scan_hyperliquid(
+        oi_deltas={"BTC": 0.001, "SOL": 0.002, "ETH": 0.001},
+    )
+    assert [a.symbol_or_market_id for a in anoms] == ["SOL"]
+
+    # Verify 100h (>= 92h) 15m candle fetch window for candidate evaluation
+    sol_fetches = [c for c in fetch_calls if c["coin"] == "SOL" and c["interval"] == "15m"]
+    assert len(sol_fetches) == 1
+    assert sol_fetches[0]["span_ms"] >= 92 * 3_600_000
+    assert sol_fetches[0]["span_ms"] == 100 * 3_600_000
+
+    # Verify explicit per-condition drop telemetry (NOT generic "failed HTF/RVOL/CLV/RSI quant filter")
+    tel_text = tel_path.read_text(encoding="utf-8")
+    assert "failed HTF/RVOL/CLV/RSI quant filter" not in tel_text
+    assert "ADX=" in tel_text or "RVOL=" in tel_text
+
+
+@pytest.mark.asyncio
+async def test_v302_ai_radar_retry_gemini_fallback_and_dashboard_quota_sync(
+    tmp_path: Path,
+) -> None:
+    """
+    BOLT v3.0.2 AI Radar Resilience & Dashboard Quota Sync:
+    1. When DeepSeek returns empty content twice, `AiRadarService.refresh_radar()` performs
+       1 retry and falls back cleanly to `gemini-decision-1` (`POST /v1beta/decisions`).
+    2. Persists the radar call in SQLite `ai_radar_calls` so `/api/v1/overview` and
+       `/api/v1/snapshot` reflect actual 24h AI usage (`ai_calls_used_24h >= 1`).
+    """
+    from src.infrastructure.llm.router import DeepSeekRouter
+
+    db_file = tmp_path / "radar_fallback_v302.db"
+    tel_file = tmp_path / "radar_fallback_tel.jsonl"
+    client = SQLiteClient(str(db_file))
+    await client.initialize()
+    try:
+        hazard_repo = HazardBlacklistRepository(client)
+        macro_repo = MacroRadarRepository(client)
+        ledger_repo = AccountLedgerRepository(client)
+        now = datetime.now(timezone.utc)
+        await ledger_repo.initialize_ledger(Decimal("100.00"), now_utc=now)
+
+        call_counts = {"deepseek": 0, "gemini": 0}
+
+        def llm_handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "deepseek.com" in url:
+                call_counts["deepseek"] += 1
+                # Simulate DeepSeek returning empty content on every attempt
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {"message": {"role": "assistant", "content": ""}}
+                        ]
+                    },
+                )
+            if "generativelanguage.googleapis.com" in url:
+                call_counts["gemini"] += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "is_risk_on": {"type": "noul", "noul": 0.22},
+                            "is_risk_off_or_panic": {"type": "noul", "noul": 0.68},
+                            "volatility_alert": {"type": "noul", "noul": 0.72},
+                            "macro_regime_score": {"type": "score", "score": 1.1},
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            DEEPSEEK_API_KEY="sk-deepseek-test-key",
+            GEMINI_API_KEY="AIza-gemini-test-key",
+            SQLITE_DB_PATH=str(db_file),
+            TELEMETRY_EVENTS_PATH=str(tel_file),
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(llm_handler)) as mock_http:
+            router = DeepSeekRouter(settings=settings, http_client=mock_http)
+            radar = AiRadarService(
+                llm_router=router,
+                hazard_repo=hazard_repo,
+                macro_repo=macro_repo,
+                telemetry_bus=TelemetryEventBus(str(tel_file)),
+                interval_minutes=60,
+                retry_backoff_sec=0.01,
+            )
+            state = await radar.refresh_radar(["BTC", "ETH", "SOL"], now_utc=now)
+
+        # Primary DeepSeek retried once (plus tool-free retry turn inside scan_macro_and_hazards), then fell back to Gemini!
+        assert call_counts["deepseek"] >= 2
+        assert call_counts["gemini"] == 1
+        assert state.macro_bias == MacroBias.RISK_OFF
+        assert state.volatility_alert is True
+        assert state.source_model == "gemini-decision-1-fallback"
+
+        # Dashboard Read-Only API reflects persisted radar call in 24h AI quota!
+        cfg = DashboardConfig(
+            sqlite_db_path=str(db_file),
+            telemetry_events_path=str(tel_file),
+            access_token="token-v302",
+            cors_origins=[],
+        )
+        app = create_app(config=cfg)
+        headers = {"Authorization": "Bearer token-v302"}
+        with TestClient(app) as tc:
+            ov = tc.get("/api/v1/overview", headers=headers)
+            assert ov.status_code == 200
+            ov_data = ov.json()
+            assert ov_data["ai_calls_used_24h"] == 1
+            assert ov_data["ai_calls_24h_used"] == 1
+            assert ov_data["ai_radar"]["macro_bias"] == "RISK_OFF"
+
+            snap = tc.get("/api/v1/snapshot", headers=headers)
+            assert snap.status_code == 200
+            assert snap.json()["summary"]["ai_calls_24h_used"] == 1
+    finally:
+        await client.close()
