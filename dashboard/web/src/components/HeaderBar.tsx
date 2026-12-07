@@ -110,7 +110,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       : `BTC Macro Regime: ${regimeState}`;
 
   const openRiskUsd = summary.portfolio_open_risk_usd ?? 0;
-  const maxRiskUsd = summary.portfolio_max_risk_usd ?? 4.5;
+  const maxRiskUsd = summary.portfolio_max_risk_usd ?? 6.0;
   const riskRatio = maxRiskUsd > 0 ? openRiskUsd / maxRiskUsd : 0;
   const riskBadgeClass =
     riskRatio >= 0.9
@@ -119,7 +119,32 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       ? "border-[#D97706]/60 text-[#D97706] bg-[#D97706]/10"
       : "border-[#30363D] text-[#E6EDF3] bg-[#0A0C0F]";
 
+  const houseMode = summary.risk_regime_mode ?? "BASE";
+  const houseBasePct = summary.risk_regime_base_pct ?? 1.5;
+  const houseModeBadgeClass =
+    houseMode === "DEFENSE"
+      ? "border-[#EF4444]/60 text-[#EF4444] bg-[#EF4444]/10"
+      : houseMode === "BEAST_2" || houseMode === "BEAST_1"
+      ? "border-[#10B981]/60 text-[#10B981] bg-[#10B981]/10"
+      : "border-[#30363D] text-[#E6EDF3] bg-[#0A0C0F]";
+
+  const radarBias = summary.ai_radar?.macro_bias ?? "NEUTRAL";
+  const radarBlCount = summary.ai_radar?.blacklist_count ?? 0;
+  const radarBadgeClass =
+    radarBias === "PANIC" || radarBias === "RISK_OFF"
+      ? "border-[#EF4444]/60 text-[#EF4444] bg-[#EF4444]/10"
+      : radarBias === "RISK_ON"
+      ? "border-[#10B981]/60 text-[#10B981] bg-[#10B981]/10"
+      : radarBlCount > 0
+      ? "border-[#D97706]/60 text-[#D97706] bg-[#D97706]/10"
+      : "border-[#30363D] text-[#848D97] bg-[#0A0C0F]";
+  const radarTitle = summary.ai_radar?.summary
+    ? `AI Radar: ${radarBias} | Blacklist (${radarBlCount}): ${summary.ai_radar.blacklisted_symbols.join(", ") || "NONE"} | ${summary.ai_radar.summary}`
+    : `Async AI Radar: ${radarBias} | Blacklisted symbols: ${radarBlCount}`;
+
   const closedBeCount = summary.closed_be_count ?? 0;
+  const runnerCount =
+    (summary.closed_tp_runner_count ?? 0) + (summary.active_runners_count ?? 0);
 
   return (
     <header className="bg-[#111419] border-b border-[#222832]">
@@ -129,7 +154,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <div className="flex items-center gap-2">
             <span className="inline-block w-1.5 h-4 bg-[#10B981] rounded-[1px]" />
             <span className="font-mono text-xs sm:text-sm font-semibold tracking-wider text-[#E6EDF3]">
-              BOLT // v2.2 TELEMETRY
+              BOLT // v3.0 TELEMETRY
             </span>
           </div>
           <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-[#30363D] bg-[#0A0C0F] text-[#848D97] rounded-[2px]">
@@ -141,13 +166,25 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             {summary.execution_mode}
           </span>
           <span
+            title={`Anti-Martingale House-Money Risk Regime (${houseMode} base=${houseBasePct.toFixed(1)}%)`}
+            className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border rounded-[2px] tabular-nums ${houseModeBadgeClass}`}
+          >
+            {houseMode} {houseBasePct.toFixed(1)}%
+          </span>
+          <span
+            title={radarTitle}
+            className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border rounded-[2px] tabular-nums ${radarBadgeClass}`}
+          >
+            RADAR: {radarBias} | BL:{radarBlCount}
+          </span>
+          <span
             title={regimeTitle}
             className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border rounded-[2px] tabular-nums ${regimeBadgeClass}`}
           >
-            REGIME: {regimeShort}
+            BTC: {regimeShort}
           </span>
           <span
-            title={`Portfolio Open Risk Budget (4.5% equity cap)`}
+            title={`Dynamic Portfolio Open Risk Budget (${houseMode} regime cap)`}
             className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border rounded-[2px] tabular-nums ${riskBadgeClass}`}
           >
             RISK: {formatUsd(openRiskUsd)} / {formatUsd(maxRiskUsd)}
@@ -256,6 +293,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           </div>
           <div className="text-[10px] font-mono tabular-nums text-[#848D97]">
             {summary.wins}W / {summary.losses}L / {closedBeCount}BE
+            <span className="text-[#10B981]"> | RUN:{runnerCount}</span>
           </div>
         </div>
 

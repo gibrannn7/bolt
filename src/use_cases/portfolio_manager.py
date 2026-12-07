@@ -1,7 +1,7 @@
 import logging
 import math
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Sequence
 
 from src.config.settings import Settings
@@ -17,6 +17,7 @@ from src.domain.dtos import (
 from src.domain.enums import (
     BtcRegimeState,
     ExecutionMode,
+    ExecutionOrderType,
     OrderStatus,
     SignalDirection,
     StrategyType,
@@ -25,6 +26,7 @@ from src.domain.enums import (
 from src.domain.interfaces import (
     AIVerificationRepositoryProtocol,
     AccountLedgerRepositoryProtocol,
+    AiRadarServiceProtocol,
     AnomalyRepositoryProtocol,
     BrierRepositoryProtocol,
     HyperliquidVenueAdapter,
@@ -33,7 +35,7 @@ from src.domain.interfaces import (
     TelemetryEventBusProtocol,
     TradeRepositoryProtocol,
 )
-from src.domain.precision import safe_decimal
+from src.domain.precision import hyperliquid_size_quantum, round_hyperliquid_price, safe_decimal
 from src.use_cases.gate3_risk_engine import Gate3RiskEngine
 
 logger = logging.getLogger(__name__)
@@ -80,6 +82,7 @@ class PortfolioManager:
             ]
         ] = None,
         telemetry_bus: Optional[TelemetryEventBusProtocol] = None,
+        ai_radar: Optional[AiRadarServiceProtocol] = None,
     ) -> None:
         self._settings = settings
         self._trade_repo = trade_repo
@@ -94,6 +97,7 @@ class PortfolioManager:
         self._on_trade_opened = on_trade_opened
         self._on_trade_closed = on_trade_closed
         self._telemetry_bus = telemetry_bus
+        self._ai_radar = ai_radar
 
     def _emit_shield_event(
         self,
@@ -330,6 +334,26 @@ class PortfolioManager:
                 self._emit_shield_event(anom, "DROP", "Position or pending approval already open", ref_now)
                 continue
 
+            # BOLT v3.0: <1ms O(1) Async AI Hazard Blacklist Check (zero network delay)
+            if anom.venue == VenueType.HYPERLIQUID and self._ai_radar is not None:
+                is_bl, bl_reason = self._ai_radar.is_symbol_blacklisted(
+                    anom.symbol_or_market_id, now_utc=ref_now
+                )
+                if is_bl:
+                    logger.warning(
+                        "[VETO] Pre-Gate-2 Shield: Skipping %s (HAZARD_BLACKLIST: %s).",
+                        anom.symbol_or_market_id,
+                        bl_reason,
+                    )
+                    self._emit_shield_event(
+                        anom,
+                        "DROP",
+                        f"HAZARD_BLACKLIST: {bl_reason}",
+                        ref_now,
+                        extra_metrics={"hazard_blacklist": True},
+                    )
+                    continue
+
             # BOLT v2.2: Pre-Gate-2 Adaptive BTC Macro Regime Filter ($0 AI cost)
             if anom.venue == VenueType.HYPERLIQUID and btc_regime is not None:
                 is_counter_bear = (
@@ -370,6 +394,24 @@ class PortfolioManager:
                 est_sl_dist_pct = (
                     self._settings.hl_sl_atr_multiplier * anom.atr_14
                 ) / anom.current_price
+                if est_sl_dist_pct < self._settings.hl_min_sl_distance_pct:
+                    logger.info(
+                        "[INFO] Pre-Gate-2 Shield: Skipping %s (TIGHT_SL_NOISE_REJECT: %.2f%% < %.2f%%).",
+                        anom.symbol_or_market_id,
+                        float(est_sl_dist_pct) * 100.0,
+                        float(self._settings.hl_min_sl_distance_pct) * 100.0,
+                    )
+                    self._emit_shield_event(
+                        anom,
+                        "DROP",
+                        (
+                            f"TIGHT_SL_NOISE_REJECT ({float(est_sl_dist_pct) * 100.0:.2f}% "
+                            f"< {float(self._settings.hl_min_sl_distance_pct) * 100.0:.2f}%)"
+                        ),
+                        ref_now,
+                        extra_metrics={"sl_distance_pct": round(float(est_sl_dist_pct) * 100.0, 2)},
+                    )
+                    continue
                 if est_sl_dist_pct > self._settings.hl_max_sl_distance_pct:
                     logger.info(
                         "[INFO] Pre-Gate-2 Shield: Skipping %s (WIDE_SL_VOLATILITY_REJECT: %.2f%% > %.2f%%).",
@@ -461,11 +503,15 @@ class PortfolioManager:
                 alloc_pct = (
                     risk_engine.get_venue_allocation_pct(anom.venue)
                     if risk_engine is not None
-                    else Decimal(
-                        str(
-                            self._settings.hyperliquid_allocation_pct
-                            if anom.venue == VenueType.HYPERLIQUID
-                            else self._settings.polymarket_allocation_pct
+                    else (
+                        Decimal("1.00")
+                        if (anom.venue == VenueType.HYPERLIQUID and not self._settings.enable_polymarket)
+                        else Decimal(
+                            str(
+                                self._settings.hyperliquid_allocation_pct
+                                if anom.venue == VenueType.HYPERLIQUID
+                                else self._settings.polymarket_allocation_pct
+                            )
                         )
                     )
                 )
@@ -847,6 +893,31 @@ class PortfolioManager:
             )
         return Decimal("0.000000")
 
+    def compute_maker_fee_usd(
+        self,
+        venue: VenueType,
+        notional_usd: Decimal,
+    ) -> Decimal:
+        if venue == VenueType.HYPERLIQUID:
+            fee_rate = self._settings.hl_maker_fee_bps / Decimal("10000")
+            return (notional_usd * fee_rate).quantize(
+                _USD_PRECISION, rounding=ROUND_HALF_UP
+            )
+        return Decimal("0.000000")
+
+    def compute_entry_fee_usd(
+        self,
+        venue: VenueType,
+        notional_usd: Decimal,
+        execution_order_type: str = ExecutionOrderType.TAKER_FALLBACK.value,
+    ) -> Decimal:
+        if (
+            venue == VenueType.HYPERLIQUID
+            and execution_order_type == ExecutionOrderType.MAKER.value
+        ):
+            return self.compute_maker_fee_usd(venue, notional_usd)
+        return self.compute_taker_fee_usd(venue, notional_usd)
+
     @staticmethod
     def compute_half_spread_slippage_usd(
         bid_ask_spread: Decimal,
@@ -860,9 +931,18 @@ class PortfolioManager:
         return max(spread_cost, min_floor).quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
 
     @staticmethod
-    def compute_locked_margin_usd(venue: VenueType, position_size_usd: Decimal) -> Decimal:
+    def compute_locked_margin_usd(
+        venue: VenueType,
+        position_size_usd: Decimal,
+        max_leverage: Optional[Decimal] = None,
+    ) -> Decimal:
         if venue == VenueType.HYPERLIQUID:
-            return (position_size_usd / Gate3RiskEngine.MAX_LEVERAGE_MULTIPLIER).quantize(
+            lev = (
+                max_leverage
+                if (max_leverage is not None and max_leverage > Decimal("0"))
+                else Gate3RiskEngine.MAX_LEVERAGE_MULTIPLIER
+            )
+            return (position_size_usd / lev).quantize(
                 _USD_PRECISION, rounding=ROUND_HALF_UP
             )
         return position_size_usd.quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
@@ -885,6 +965,7 @@ class PortfolioManager:
         tp_order_id: Optional[str] = None
         cloid: Optional[str] = None
         filled_units: Optional[Decimal] = None
+        exec_order_type = order.execution_order_type or ExecutionOrderType.TAKER_FALLBACK.value
 
         # Defense in depth (HIGH-12): PAPER mode NEVER calls live venue order placement!
         if mode != ExecutionMode.PAPER:
@@ -902,6 +983,9 @@ class PortfolioManager:
                 raise RuntimeError(
                     f"[ERROR] Live order execution failed on {order.venue.value}: {exec_result}"
                 )
+
+            if exec_result.get("execution_order_type"):
+                exec_order_type = str(exec_result["execution_order_type"])
 
             avg_px_raw = exec_result.get("avg_px") or exec_result.get("price")
             if avg_px_raw is not None:
@@ -927,18 +1011,88 @@ class PortfolioManager:
                 tp_order_id = str(exec_result["tp_order_id"])
             if exec_result.get("cloid"):
                 cloid = str(exec_result["cloid"])
+        elif (
+            order.venue == VenueType.HYPERLIQUID
+            and self._settings.maker_first_enabled
+        ):
+            # Realistic PAPER Maker-First simulation against live L2 top-of-book
+            top_book: Optional[Dict[str, Decimal]] = None
+            is_unmocked_live_hl = (
+                hasattr(self._hl_client, "_external_client")
+                and not getattr(self._hl_client, "_external_client", False)
+            )
+            is_offline_mock_env = (
+                self._settings.get_deepseek_api_key().strip().upper() in ("", "MOCK")
+                and self._settings.get_xai_api_key().strip().upper() in ("", "MOCK")
+            )
+            allow_l2_probe = not (is_unmocked_live_hl and is_offline_mock_env)
+            if (
+                allow_l2_probe
+                and self._hl_client is not None
+                and hasattr(self._hl_client, "fetch_l2_top_of_book")
+            ):
+                try:
+                    top_book = await self._hl_client.fetch_l2_top_of_book(
+                        order.symbol_or_market_id
+                    )
+                except Exception:
+                    top_book = None
+            if top_book is not None and order.entry_price_limit > Decimal("0"):
+                is_long = order.direction == SignalDirection.LONG
+                passive_px = top_book["best_bid"] if is_long else top_book["best_ask"]
+                drift_abs_pct = abs(passive_px - order.entry_price_limit) / order.entry_price_limit
+                inside_bracket = (
+                    (order.stop_loss_price < passive_px < order.take_profit_price)
+                    if is_long
+                    else (order.take_profit_price < passive_px < order.stop_loss_price)
+                )
+                if drift_abs_pct <= Decimal("0.005") and inside_bracket:
+                    adverse_jump_pct = (
+                        ((passive_px - order.entry_price_limit) / order.entry_price_limit)
+                        if is_long
+                        else ((order.entry_price_limit - passive_px) / order.entry_price_limit)
+                    )
+                    if adverse_jump_pct <= Decimal("0.0015"):
+                        exec_order_type = ExecutionOrderType.MAKER.value
+                        actual_entry_px = round_hyperliquid_price(
+                            passive_px,
+                            sz_decimals=(order.sz_decimals if order.sz_decimals is not None else 2),
+                        )
+                        actual_notional = (actual_units * actual_entry_px).quantize(
+                            Decimal("0.01"), rounding=ROUND_HALF_UP
+                        )
+                    else:
+                        exec_order_type = ExecutionOrderType.TAKER_FALLBACK.value
+                else:
+                    exec_order_type = (
+                        ExecutionOrderType.MAKER.value
+                        if (order.quote_drift_pct is None or order.quote_drift_pct <= 0.15)
+                        else ExecutionOrderType.TAKER_FALLBACK.value
+                    )
+            else:
+                exec_order_type = (
+                    ExecutionOrderType.MAKER.value
+                    if (order.quote_drift_pct is None or order.quote_drift_pct <= 0.15)
+                    else ExecutionOrderType.TAKER_FALLBACK.value
+                )
 
-        entry_fee_usd = self.compute_taker_fee_usd(order.venue, actual_notional)
+        entry_fee_usd = self.compute_entry_fee_usd(
+            order.venue, actual_notional, execution_order_type=exec_order_type
+        )
         slippage_usd = (
             Decimal("0.000000")
-            if mode != ExecutionMode.PAPER
+            if (mode != ExecutionMode.PAPER or exec_order_type == ExecutionOrderType.MAKER.value)
             else self.compute_half_spread_slippage_usd(
                 bid_ask_spread=order.bid_ask_spread,
                 units=actual_units,
                 notional_usd=actual_notional,
             )
         )
-        margin_to_lock = self.compute_locked_margin_usd(order.venue, actual_notional)
+        margin_to_lock = self.compute_locked_margin_usd(
+            order.venue,
+            actual_notional,
+            max_leverage=order.max_leverage_applied,
+        )
 
         trade_record = TradeRecordDTO(
             order_id=order.order_id,
@@ -955,7 +1109,9 @@ class PortfolioManager:
             take_profit_price=order.take_profit_price,
             position_size_usd=actual_notional,
             position_size_units=actual_units,
+            initial_position_units=actual_units,
             realized_pnl_usd=Decimal("0.000000"),
+            realized_partial_pnl_usd=Decimal("0.000000"),
             fees_paid_usd=entry_fee_usd,
             slippage_est_usd=slippage_usd,
             max_favorable_excursion_pct=0.0,
@@ -965,6 +1121,7 @@ class PortfolioManager:
             closed_at_utc=None,
             target_token_id=order.target_token_id,
             initial_atr_14=order.initial_atr_14,
+            entry_atr_15m=order.initial_atr_14,
             trailing_be_activated=False,
             ratchet_stage=0,
             macro_theme=order.macro_theme,
@@ -980,6 +1137,10 @@ class PortfolioManager:
             cloid=cloid,
             filled_units=filled_units,
             strategy_type=order.strategy_type,
+            partial_tp_taken=False,
+            runner_peak_price=None,
+            execution_order_type=exec_order_type,
+            risk_regime_mode=order.risk_regime_mode,
         )
 
         brier_dto: Optional[BrierTrackingDTO] = None
@@ -1101,14 +1262,45 @@ class PortfolioManager:
         )
 
         if override_net_pnl_usd is not None:
-            net_realized_pnl = override_net_pnl_usd.quantize(
+            ledger_settlement_pnl = override_net_pnl_usd.quantize(
                 _USD_PRECISION, rounding=ROUND_HALF_UP
+            )
+            unsettled_entry_fee = (
+                self.compute_entry_fee_usd(
+                    trade.venue,
+                    units * trade.entry_price,
+                    execution_order_type=trade.execution_order_type,
+                )
+                if trade.partial_tp_taken
+                else trade.fees_paid_usd
+            )
+            combined_trade_pnl = (
+                (trade.realized_partial_pnl_usd + ledger_settlement_pnl).quantize(
+                    _USD_PRECISION, rounding=ROUND_HALF_UP
+                )
+                if trade.partial_tp_taken
+                else ledger_settlement_pnl
             )
         else:
             gross_pnl = self.compute_position_pnl_usd(trade, exit_px)
-            net_realized_pnl = (gross_pnl - total_fees_usd - slippage_usd).quantize(
-                _USD_PRECISION, rounding=ROUND_HALF_UP
-            )
+            if trade.partial_tp_taken:
+                unsettled_entry_fee = self.compute_entry_fee_usd(
+                    trade.venue,
+                    units * trade.entry_price,
+                    execution_order_type=trade.execution_order_type,
+                )
+                ledger_settlement_pnl = (
+                    gross_pnl - unsettled_entry_fee - exit_fee_usd - slippage_usd
+                ).quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
+                combined_trade_pnl = (
+                    trade.realized_partial_pnl_usd + ledger_settlement_pnl
+                ).quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
+            else:
+                unsettled_entry_fee = trade.fees_paid_usd
+                ledger_settlement_pnl = (
+                    gross_pnl - total_fees_usd - slippage_usd
+                ).quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
+                combined_trade_pnl = ledger_settlement_pnl
 
         margin_unlocked = (
             trade.margin_locked_usd
@@ -1116,7 +1308,14 @@ class PortfolioManager:
             else self.compute_locked_margin_usd(trade.venue, trade.position_size_usd)
         )
         is_neutral_be = status == OrderStatus.CLOSED_BE
-        outcome = 1 if (status == OrderStatus.CLOSED_TP_TRAIL or net_realized_pnl > Decimal("0")) else 0
+        outcome = (
+            1
+            if (
+                status in (OrderStatus.CLOSED_TP_TRAIL, OrderStatus.CLOSED_TP_RUNNER)
+                or combined_trade_pnl > Decimal("0")
+            )
+            else 0
+        )
 
         shared_client = self._get_shared_sqlite_client()
         updated_ledger: Optional[AccountLedgerDTO] = None
@@ -1126,7 +1325,7 @@ class PortfolioManager:
                     order_id=trade.order_id,
                     status=status,
                     exit_price=exit_px,
-                    realized_pnl_usd=net_realized_pnl,
+                    realized_pnl_usd=combined_trade_pnl,
                     closed_at_utc_iso=ref_now.isoformat(),
                     fees_paid_usd=total_fees_usd,
                     slippage_est_usd=slippage_usd,
@@ -1136,9 +1335,9 @@ class PortfolioManager:
                 if self._ledger_repo is not None:
                     updated_ledger = await self._ledger_repo.release_margin_and_settle_pnl(
                         margin_unlocked_usd=margin_unlocked,
-                        net_realized_pnl_usd=net_realized_pnl,
+                        net_realized_pnl_usd=ledger_settlement_pnl,
                         exit_fee_usd=exit_fee_usd,
-                        entry_fee_already_deducted_usd=trade.fees_paid_usd,
+                        entry_fee_already_deducted_usd=unsettled_entry_fee,
                         now_utc=ref_now,
                         conn=conn,
                     )
@@ -1160,7 +1359,7 @@ class PortfolioManager:
                 order_id=trade.order_id,
                 status=status,
                 exit_price=exit_px,
-                realized_pnl_usd=net_realized_pnl,
+                realized_pnl_usd=combined_trade_pnl,
                 closed_at_utc_iso=ref_now.isoformat(),
                 fees_paid_usd=total_fees_usd,
                 slippage_est_usd=slippage_usd,
@@ -1169,9 +1368,9 @@ class PortfolioManager:
             if self._ledger_repo is not None:
                 updated_ledger = await self._ledger_repo.release_margin_and_settle_pnl(
                     margin_unlocked_usd=margin_unlocked,
-                    net_realized_pnl_usd=net_realized_pnl,
+                    net_realized_pnl_usd=ledger_settlement_pnl,
                     exit_fee_usd=exit_fee_usd,
-                    entry_fee_already_deducted_usd=trade.fees_paid_usd,
+                    entry_fee_already_deducted_usd=unsettled_entry_fee,
                     now_utc=ref_now,
                 )
             if self._brier_repo is not None:
@@ -1195,13 +1394,14 @@ class PortfolioManager:
                 stage="EXECUTION",
                 outcome="CLOSE",
                 direction=trade.direction.value,
-                reason=f"{close_reason} | Net PnL ${net_realized_pnl:+.2f}",
+                reason=f"{close_reason} | Net PnL ${combined_trade_pnl:+.2f}",
                 metrics={
                     "order_id": trade.order_id,
                     "status": status.value,
                     "close_reason": close_reason,
                     "exit_price": exit_px,
-                    "net_pnl_usd": net_realized_pnl,
+                    "net_pnl_usd": combined_trade_pnl,
+                    "realized_partial_pnl_usd": trade.realized_partial_pnl_usd,
                     "fees_usd": total_fees_usd,
                 },
                 ts_utc=ref_now,
@@ -1657,6 +1857,27 @@ class PortfolioManager:
         else:
             exit_at_or_better = False
 
+        if trade.partial_tp_taken:
+            unsettled_entry = self.compute_entry_fee_usd(
+                trade.venue,
+                units * trade.entry_price,
+                execution_order_type=trade.execution_order_type,
+            )
+            rem_gross = self.compute_position_pnl_usd(trade, exit_px)
+            rem_exit_fee = self.compute_taker_fee_usd(trade.venue, exit_px * units)
+            rem_slip = (
+                Decimal("0.000000")
+                if trade.execution_mode != ExecutionMode.PAPER
+                else trade.slippage_est_usd
+            )
+            rem_net = rem_gross - unsettled_entry - rem_exit_fee - rem_slip
+            combined = trade.realized_partial_pnl_usd + rem_net
+            if combined > Decimal("0"):
+                return OrderStatus.CLOSED_TP_RUNNER, "TRAILING_RUNNER_HIT"
+            if abs(combined) <= Decimal("0.15"):
+                return OrderStatus.CLOSED_BE, "TRAILING_RUNNER_BE"
+            return OrderStatus.CLOSED_SL, "STOP_LOSS_HIT"
+
         if trade.ratchet_stage >= 2 and proj_net_pnl > Decimal("0"):
             return OrderStatus.CLOSED_TP_TRAIL, "TRAILING_PROFIT_LOCK_HIT"
 
@@ -1669,6 +1890,301 @@ class PortfolioManager:
             return OrderStatus.CLOSED_BE, "TRAILING_BE_HIT"
 
         return OrderStatus.CLOSED_SL, "STOP_LOSS_HIT"
+
+    async def close_position_manually(
+        self,
+        trade: TradeRecordDTO,
+        exit_px: Decimal,
+        close_reason: str = "ROTATION_EXIT_RANK_DROP",
+        now_utc: Optional[datetime] = None,
+    ) -> Optional[TradeRecordDTO]:
+        """Closes a specific open position cleanly (e.g., Engine C 4H rotation rebalance exit)."""
+        ref_now = now_utc or datetime.now(timezone.utc)
+        is_live = trade.execution_mode != ExecutionMode.PAPER
+        units = (
+            trade.filled_units
+            if trade.filled_units is not None and trade.filled_units > Decimal("0")
+            else trade.position_size_units
+        )
+        final_exit_px = exit_px
+        if is_live and trade.venue == VenueType.HYPERLIQUID and self._hl_client is not None:
+            close_res = await self._hl_client.close_position_market(
+                symbol=trade.symbol_or_market_id,
+                is_long=(trade.direction == SignalDirection.LONG),
+                size=units,
+                reference_price=exit_px,
+                sz_decimals=(trade.sz_decimals if trade.sz_decimals is not None else 2),
+                execution_mode=trade.execution_mode,
+            )
+            final_exit_px = safe_decimal(close_res.get("avg_px"), exit_px)
+            for trig_oid in (trade.sl_order_id, trade.tp_order_id):
+                if trig_oid:
+                    try:
+                        await self._hl_client.cancel_order(
+                            trade.symbol_or_market_id,
+                            trig_oid,
+                            execution_mode=trade.execution_mode,
+                        )
+                    except Exception:
+                        pass
+        return await self._close_trade_atomically(
+            trade=trade,
+            status=OrderStatus.CLOSED_MANUAL,
+            exit_px=final_exit_px,
+            close_reason=close_reason,
+            ref_now=ref_now,
+            zero_slippage=is_live,
+        )
+
+    def _is_partial_tp_runner_eligible(self, trade: TradeRecordDTO) -> bool:
+        if trade.venue != VenueType.HYPERLIQUID:
+            return False
+        if trade.partial_tp_taken:
+            return True
+        return trade.position_size_usd >= self._settings.partial_tp_min_notional_usd
+
+    def _resolve_initial_r_distance(
+        self,
+        trade: TradeRecordDTO,
+        atr_by_symbol: Optional[Dict[str, Decimal]] = None,
+    ) -> Decimal:
+        if (
+            trade.initial_stop_loss_price is not None
+            and trade.initial_stop_loss_price > Decimal("0")
+        ):
+            return abs(trade.entry_price - trade.initial_stop_loss_price)
+        if atr_by_symbol and trade.symbol_or_market_id in atr_by_symbol:
+            return self._settings.hl_sl_atr_multiplier * atr_by_symbol[trade.symbol_or_market_id]
+        if trade.entry_atr_15m is not None and trade.entry_atr_15m > Decimal("0"):
+            return self._settings.hl_sl_atr_multiplier * trade.entry_atr_15m
+        if trade.initial_atr_14 is not None and trade.initial_atr_14 > Decimal("0"):
+            return self._settings.hl_sl_atr_multiplier * trade.initial_atr_14
+        return abs(trade.entry_price - trade.stop_loss_price)
+
+    async def _harvest_partial_tp1_and_activate_runner(
+        self,
+        trade: TradeRecordDTO,
+        current_px: Decimal,
+        initial_r_dist: Decimal,
+        ref_now: datetime,
+    ) -> Optional[TradeRecordDTO]:
+        """
+        BOLT v3.0 Stage 2 Asymmetric Partial-TP Harvest (+1.80R):
+        - Closes 50% of `position_size_units` immediately, crediting realized PnL and releasing
+          50% locked margin in `account_ledger`.
+        - Shifts remaining 50% stop-loss to `entry +/- 0.25R` and converts remaining 50% into
+          an uncapped ATR Chandelier trailing runner (`partial_tp_taken = True`).
+        """
+        is_live_trade = trade.execution_mode != ExecutionMode.PAPER
+        is_long = trade.direction == SignalDirection.LONG
+        sz_dec = trade.sz_decimals if trade.sz_decimals is not None else 2
+        quantum = hyperliquid_size_quantum(sz_decimals=sz_dec)
+        total_units = (
+            trade.filled_units
+            if trade.filled_units is not None and trade.filled_units > Decimal("0")
+            else trade.position_size_units
+        )
+        closed_units = (total_units * Decimal("0.5")).quantize(quantum, rounding=ROUND_DOWN)
+        remaining_units = (total_units - closed_units).quantize(quantum, rounding=ROUND_DOWN)
+        if closed_units <= Decimal("0") or remaining_units <= Decimal("0"):
+            return None
+
+        partial_exit_px = current_px
+        new_sl_raw = (
+            trade.entry_price + (Gate3RiskEngine.RUNNER_FLOOR_LOCK_R * initial_r_dist)
+            if is_long
+            else trade.entry_price - (Gate3RiskEngine.RUNNER_FLOOR_LOCK_R * initial_r_dist)
+        )
+        new_sl = round_hyperliquid_price(new_sl_raw, sz_decimals=sz_dec)
+        if (is_long and new_sl <= trade.stop_loss_price) or (
+            not is_long and new_sl >= trade.stop_loss_price
+        ):
+            new_sl = trade.stop_loss_price
+
+        new_sl_oid: Optional[str] = trade.sl_order_id
+        if is_live_trade and self._hl_client is not None:
+            try:
+                close_res = await self._hl_client.close_partial_position_market(
+                    symbol=trade.symbol_or_market_id,
+                    is_long=is_long,
+                    size=closed_units,
+                    reference_price=current_px,
+                    sz_decimals=sz_dec,
+                    execution_mode=trade.execution_mode,
+                )
+                partial_exit_px = safe_decimal(close_res.get("avg_px"), current_px)
+                if trade.tp_order_id:
+                    try:
+                        await self._hl_client.cancel_order(
+                            trade.symbol_or_market_id,
+                            trade.tp_order_id,
+                            execution_mode=trade.execution_mode,
+                        )
+                    except Exception:
+                        pass
+                rep = await self._hl_client.replace_stop_loss_trigger(
+                    symbol=trade.symbol_or_market_id,
+                    is_long=is_long,
+                    size=remaining_units,
+                    new_stop_price=new_sl,
+                    sz_decimals=sz_dec,
+                    old_sl_order_id=trade.sl_order_id,
+                    order_id=f"{trade.order_id}-runner",
+                    execution_mode=trade.execution_mode,
+                )
+                if rep.get("sl_order_id"):
+                    new_sl_oid = str(rep["sl_order_id"])
+            except Exception as exc:
+                logger.error(
+                    "[ERROR] Live partial TP1 harvest failed for %s (%s): %s",
+                    trade.order_id,
+                    trade.symbol_or_market_id,
+                    exc,
+                )
+                return None
+
+        closed_ratio = closed_units / total_units
+        partial_gross_pnl = (
+            ((partial_exit_px - trade.entry_price) * closed_units)
+            if is_long
+            else ((trade.entry_price - partial_exit_px) * closed_units)
+        ).quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
+
+        partial_entry_fee = self.compute_entry_fee_usd(
+            trade.venue,
+            closed_units * trade.entry_price,
+            execution_order_type=trade.execution_order_type,
+        )
+        partial_exit_fee = (
+            self.compute_maker_fee_usd(trade.venue, closed_units * partial_exit_px)
+            if (not is_live_trade and self._settings.maker_first_enabled)
+            else self.compute_taker_fee_usd(trade.venue, closed_units * partial_exit_px)
+        )
+        partial_slip = (
+            Decimal("0.000000")
+            if is_live_trade
+            else (trade.slippage_est_usd * closed_ratio).quantize(
+                _USD_PRECISION, rounding=ROUND_HALF_UP
+            )
+        )
+        remaining_slip = max(
+            Decimal("0.000000"), trade.slippage_est_usd - partial_slip
+        ).quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
+
+        partial_net_pnl = (
+            partial_gross_pnl - partial_entry_fee - partial_exit_fee - partial_slip
+        ).quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
+        total_fees_so_far = (trade.fees_paid_usd + partial_exit_fee).quantize(
+            _USD_PRECISION, rounding=ROUND_HALF_UP
+        )
+
+        margin_unlocked = (trade.margin_locked_usd * closed_ratio).quantize(
+            _USD_PRECISION, rounding=ROUND_HALF_UP
+        )
+        remaining_margin = max(
+            Decimal("0.000000"), trade.margin_locked_usd - margin_unlocked
+        ).quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
+        remaining_notional = (remaining_units * trade.entry_price).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+
+        shared_client = self._get_shared_sqlite_client()
+        if shared_client is not None and hasattr(
+            self._trade_repo, "record_partial_tp_and_activate_runner"
+        ):
+            async with shared_client.transaction() as conn:
+                if self._ledger_repo is not None:
+                    if hasattr(self._ledger_repo, "credit_partial_realized_pnl"):
+                        await self._ledger_repo.credit_partial_realized_pnl(
+                            margin_unlocked_usd=margin_unlocked,
+                            partial_net_pnl_usd=partial_net_pnl,
+                            partial_exit_fee_usd=partial_exit_fee,
+                            partial_entry_fee_already_deducted_usd=partial_entry_fee,
+                            now_utc=ref_now,
+                            conn=conn,
+                        )
+                    else:
+                        await self._ledger_repo.release_margin_and_settle_pnl(
+                            margin_unlocked_usd=margin_unlocked,
+                            net_realized_pnl_usd=partial_net_pnl,
+                            exit_fee_usd=partial_exit_fee,
+                            entry_fee_already_deducted_usd=partial_entry_fee,
+                            now_utc=ref_now,
+                            conn=conn,
+                        )
+                await self._trade_repo.record_partial_tp_and_activate_runner(
+                    order_id=trade.order_id,
+                    remaining_units=remaining_units,
+                    remaining_position_usd=remaining_notional,
+                    remaining_margin_locked_usd=remaining_margin,
+                    realized_partial_pnl_usd=partial_net_pnl,
+                    total_fees_paid_usd=total_fees_so_far,
+                    new_stop_loss=new_sl,
+                    runner_peak_price=partial_exit_px,
+                    sl_order_id=new_sl_oid,
+                    tp_order_id="",
+                    remaining_slippage_est_usd=remaining_slip,
+                    conn=conn,
+                )
+        else:
+            if self._ledger_repo is not None:
+                await self._ledger_repo.release_margin_and_settle_pnl(
+                    margin_unlocked_usd=margin_unlocked,
+                    net_realized_pnl_usd=partial_net_pnl,
+                    exit_fee_usd=partial_exit_fee,
+                    entry_fee_already_deducted_usd=partial_entry_fee,
+                    now_utc=ref_now,
+                )
+            if hasattr(self._trade_repo, "record_partial_tp_and_activate_runner"):
+                await self._trade_repo.record_partial_tp_and_activate_runner(
+                    order_id=trade.order_id,
+                    remaining_units=remaining_units,
+                    remaining_position_usd=remaining_notional,
+                    remaining_margin_locked_usd=remaining_margin,
+                    realized_partial_pnl_usd=partial_net_pnl,
+                    total_fees_paid_usd=total_fees_so_far,
+                    new_stop_loss=new_sl,
+                    runner_peak_price=partial_exit_px,
+                    sl_order_id=new_sl_oid,
+                    tp_order_id="",
+                    remaining_slippage_est_usd=remaining_slip,
+                )
+
+        updated = await self._trade_repo.get_trade(trade.order_id)
+        logger.info(
+            "[ORDER] PARTIAL_TP1_FILLED on %s (%s): closed=%s rem=%s locked_pnl=$%+.4f new_sl=%s runner_peak=%s",
+            trade.order_id,
+            trade.symbol_or_market_id,
+            closed_units,
+            remaining_units,
+            partial_net_pnl,
+            new_sl,
+            partial_exit_px,
+        )
+        if self._telemetry_bus is not None:
+            self._telemetry_bus.emit(
+                venue=trade.venue.value,
+                symbol=trade.symbol_or_market_id,
+                strategy=trade.strategy_type.value,
+                stage="EXECUTION",
+                outcome="PASS",
+                direction=trade.direction.value,
+                reason=(
+                    f"PARTIAL_TP1_FILLED: 50% locked ${partial_net_pnl:+.2f} @ {partial_exit_px} | "
+                    f"Runner SL -> {new_sl}"
+                ),
+                metrics={
+                    "event": "PARTIAL_TP1_FILLED",
+                    "order_id": trade.order_id,
+                    "closed_units": closed_units,
+                    "remaining_units": remaining_units,
+                    "realized_partial_pnl_usd": partial_net_pnl,
+                    "new_stop_loss": new_sl,
+                    "runner_peak_price": partial_exit_px,
+                },
+                ts_utc=ref_now,
+            )
+        return updated
 
     async def reconcile_open_positions(
         self,
@@ -1940,7 +2456,8 @@ class PortfolioManager:
                 ):
                     await self._trade_repo.update_excursions(trade.order_id, new_mfe, new_mae)
 
-            # 4. Check TP / SL thresholds (gap-through SL fills at current_px)
+            # 4. Check SL / TP / Asymmetric Partial-TP1 Runner Activation (gap-through SL fills at current_px)
+            is_runner_eligible = self._is_partial_tp_runner_eligible(trade)
             if hit_status is None and current_px is not None:
                 if trade.direction in (
                     SignalDirection.LONG,
@@ -1950,21 +2467,74 @@ class PortfolioManager:
                     if current_px <= trade.stop_loss_price:
                         hit_status = OrderStatus.CLOSED_SL
                         exit_px = min(current_px, trade.stop_loss_price)
-                    elif current_px >= trade.take_profit_price:
+                    elif not trade.partial_tp_taken and current_px >= trade.take_profit_price:
+                        if is_runner_eligible and trade.venue == VenueType.HYPERLIQUID:
+                            init_r = self._resolve_initial_r_distance(trade, atr_by_symbol)
+                            if init_r > Decimal("0"):
+                                harvested = await self._harvest_partial_tp1_and_activate_runner(
+                                    trade=trade,
+                                    current_px=current_px,
+                                    initial_r_dist=init_r,
+                                    ref_now=ref_now,
+                                )
+                                if harvested is not None:
+                                    closed_or_updated.append(harvested)
+                                    continue
                         hit_status = OrderStatus.CLOSED_TP
                         exit_px = trade.take_profit_price
                 elif trade.direction == SignalDirection.SHORT:
                     if current_px >= trade.stop_loss_price:
                         hit_status = OrderStatus.CLOSED_SL
                         exit_px = max(current_px, trade.stop_loss_price)
-                    elif current_px <= trade.take_profit_price:
+                    elif not trade.partial_tp_taken and current_px <= trade.take_profit_price:
+                        if is_runner_eligible and trade.venue == VenueType.HYPERLIQUID:
+                            init_r = self._resolve_initial_r_distance(trade, atr_by_symbol)
+                            if init_r > Decimal("0"):
+                                harvested = await self._harvest_partial_tp1_and_activate_runner(
+                                    trade=trade,
+                                    current_px=current_px,
+                                    initial_r_dist=init_r,
+                                    ref_now=ref_now,
+                                )
+                                if harvested is not None:
+                                    closed_or_updated.append(harvested)
+                                    continue
                         hit_status = OrderStatus.CLOSED_TP
                         exit_px = trade.take_profit_price
 
+            # 4a. Check Stage 2 Partial-TP1 (+1.80R) explicitly even if take_profit_price was set > 1.80R
+            if (
+                hit_status is None
+                and current_px is not None
+                and trade.venue == VenueType.HYPERLIQUID
+                and is_runner_eligible
+                and not trade.partial_tp_taken
+            ):
+                init_r = self._resolve_initial_r_distance(trade, atr_by_symbol)
+                if init_r > Decimal("0"):
+                    fav_move = (
+                        (current_px - trade.entry_price)
+                        if trade.direction == SignalDirection.LONG
+                        else (trade.entry_price - current_px)
+                    )
+                    if (fav_move / init_r) >= Gate3RiskEngine.PARTIAL_TP1_TRIGGER_R:
+                        harvested = await self._harvest_partial_tp1_and_activate_runner(
+                            trade=trade,
+                            current_px=current_px,
+                            initial_r_dist=init_r,
+                            ref_now=ref_now,
+                        )
+                        if harvested is not None:
+                            closed_or_updated.append(harvested)
+                            continue
+
             # 4b. Hyperliquid Stagnation Time-Stop (default >= 18h with unrealized PnL in [-0.30R, +0.40R])
+            # Engine C rotation legs manage exits via 12H rebalance + 24h min-hold + hard SL.
             if (
                 hit_status is None
                 and trade.venue == VenueType.HYPERLIQUID
+                and trade.strategy_type != StrategyType.CROSS_SECTIONAL_ROTATION
+                and not trade.partial_tp_taken
                 and current_px is not None
             ):
                 hold_hours = (ref_now - trade.opened_at_utc).total_seconds() / 3600.0
@@ -2103,52 +2673,158 @@ class PortfolioManager:
                     )
                 continue
 
-            # 5. BOLT v2.2 Two-Stage Stepped Ratchet SL for Hyperliquid trades (strict monotonicity)
+            # 5. BOLT v3.0 Active Runner Stage 3 ATR Chandelier Trail OR Pre-TP1 Ratchet SL
             effective_ratchet_stage = max(
                 int(trade.ratchet_stage), 1 if trade.trailing_be_activated else 0
             )
             if (
                 trade.venue == VenueType.HYPERLIQUID
                 and current_px is not None
+                and trade.partial_tp_taken
+            ):
+                initial_r_dist = self._resolve_initial_r_distance(trade, atr_by_symbol)
+                atr_ref = (
+                    (atr_by_symbol.get(trade.symbol_or_market_id) if atr_by_symbol else None)
+                    or trade.entry_atr_15m
+                    or trade.initial_atr_14
+                    or (initial_r_dist / self._settings.hl_sl_atr_multiplier)
+                )
+                if initial_r_dist > Decimal("0") and atr_ref > Decimal("0"):
+                    new_peak, new_runner_sl = Gate3RiskEngine.compute_runner_chandelier_stop(
+                        entry_price=trade.entry_price,
+                        current_price=current_px,
+                        runner_peak_price=trade.runner_peak_price,
+                        current_stop_loss=trade.stop_loss_price,
+                        initial_r_distance=initial_r_dist,
+                        atr_15m=atr_ref,
+                        direction=trade.direction,
+                        runner_atr_multiplier=self._settings.runner_atr_multiplier,
+                        sz_decimals=trade.sz_decimals,
+                    )
+                    peak_changed = (
+                        trade.runner_peak_price is None or new_peak != trade.runner_peak_price
+                    )
+                    if peak_changed or new_runner_sl is not None:
+                        new_sl_oid: Optional[str] = None
+                        if (
+                            new_runner_sl is not None
+                            and is_live_trade
+                            and self._hl_client is not None
+                        ):
+                            try:
+                                units = (
+                                    trade.filled_units
+                                    if trade.filled_units is not None and trade.filled_units > Decimal("0")
+                                    else trade.position_size_units
+                                )
+                                rep = await self._hl_client.replace_stop_loss_trigger(
+                                    symbol=trade.symbol_or_market_id,
+                                    is_long=(trade.direction == SignalDirection.LONG),
+                                    size=units,
+                                    new_stop_price=new_runner_sl,
+                                    sz_decimals=(trade.sz_decimals if trade.sz_decimals is not None else 2),
+                                    old_sl_order_id=trade.sl_order_id,
+                                    order_id=f"{trade.order_id}-trail",
+                                    execution_mode=trade.execution_mode,
+                                )
+                                if rep.get("sl_order_id"):
+                                    new_sl_oid = str(rep["sl_order_id"])
+                            except Exception as exc:
+                                logger.error(
+                                    "[ERROR] Live Runner ATR trail SL update failed for %s: %s",
+                                    trade.order_id,
+                                    exc,
+                                )
+                                continue
+                        if hasattr(self._trade_repo, "update_runner_peak_and_stop"):
+                            await self._trade_repo.update_runner_peak_and_stop(
+                                order_id=trade.order_id,
+                                runner_peak_price=new_peak,
+                                new_stop_loss=new_runner_sl,
+                                sl_order_id=new_sl_oid,
+                            )
+                        elif new_runner_sl is not None:
+                            await self._trade_repo.update_stop_loss(
+                                trade.order_id,
+                                new_runner_sl,
+                                trailing_be_activated=True,
+                                sl_order_id=new_sl_oid,
+                                ratchet_stage=2,
+                            )
+                        if new_runner_sl is not None:
+                            updated_trade = await self._trade_repo.get_trade(trade.order_id)
+                            if updated_trade is not None:
+                                closed_or_updated.append(updated_trade)
+                            logger.info(
+                                "[ORDER] Runner ATR Chandelier SL for %s (%s): peak=%s old_sl=%s -> new_sl=%s",
+                                trade.order_id,
+                                trade.symbol_or_market_id,
+                                new_peak,
+                                trade.stop_loss_price,
+                                new_runner_sl,
+                            )
+            elif (
+                trade.venue == VenueType.HYPERLIQUID
+                and current_px is not None
                 and effective_ratchet_stage < 2
             ):
-                if (
-                    trade.initial_stop_loss_price is not None
-                    and trade.initial_stop_loss_price > Decimal("0")
-                ):
-                    initial_r_dist = abs(trade.entry_price - trade.initial_stop_loss_price)
-                elif atr_by_symbol and trade.symbol_or_market_id in atr_by_symbol:
-                    initial_r_dist = (
-                        self._settings.hl_sl_atr_multiplier
-                        * atr_by_symbol[trade.symbol_or_market_id]
-                    )
-                elif trade.initial_atr_14 is not None and trade.initial_atr_14 > Decimal("0"):
-                    initial_r_dist = self._settings.hl_sl_atr_multiplier * trade.initial_atr_14
-                else:
-                    initial_r_dist = abs(trade.entry_price - trade.stop_loss_price)
+                initial_r_dist = self._resolve_initial_r_distance(trade, atr_by_symbol)
 
                 if initial_r_dist > Decimal("0"):
                     roundtrip_fee_rate = (
                         self._settings.hl_taker_fee_bps * Decimal("2")
                     ) / Decimal("10000")
-                    step1_mult = (
-                        self._settings.trailing_be_multiplier_mean_rev
-                        if trade.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
-                        else self._settings.trailing_be_multiplier
-                    )
-                    ratchet_res = Gate3RiskEngine.compute_stepped_ratchet_stop(
-                        entry_price=trade.entry_price,
-                        current_price=current_px,
-                        current_stop_loss=trade.stop_loss_price,
-                        initial_r_distance=initial_r_dist,
-                        direction=trade.direction,
-                        strategy_type=trade.strategy_type,
-                        current_ratchet_stage=effective_ratchet_stage,
-                        fee_rate=roundtrip_fee_rate,
-                        slippage_buffer=Gate3RiskEngine.TRAILING_BE_SLIPPAGE_BUFFER,
-                        sz_decimals=trade.sz_decimals,
-                        step1_trigger_r=step1_mult,
-                    )
+                    if is_runner_eligible:
+                        # Stage 1 pre-TP1 ratchet: >= +1.20R -> SL = entry +/- 0.12R
+                        ratchet_res: Optional[tuple[Decimal, int]] = None
+                        if effective_ratchet_stage < 1:
+                            fav_move = (
+                                (current_px - trade.entry_price)
+                                if trade.direction == SignalDirection.LONG
+                                else (trade.entry_price - current_px)
+                            )
+                            if fav_move > Decimal("0") and (
+                                fav_move / initial_r_dist
+                            ) >= Gate3RiskEngine.PARTIAL_STAGE1_TRIGGER_R:
+                                lock_off = max(
+                                    Gate3RiskEngine.PARTIAL_STAGE1_LOCK_R * initial_r_dist,
+                                    trade.entry_price
+                                    * (roundtrip_fee_rate + Gate3RiskEngine.TRAILING_BE_SLIPPAGE_BUFFER),
+                                )
+                                sz_d = trade.sz_decimals if trade.sz_decimals is not None else 2
+                                cand_sl = round_hyperliquid_price(
+                                    (trade.entry_price + lock_off)
+                                    if trade.direction == SignalDirection.LONG
+                                    else (trade.entry_price - lock_off),
+                                    sz_decimals=sz_d,
+                                )
+                                if (
+                                    trade.direction == SignalDirection.LONG
+                                    and cand_sl > trade.stop_loss_price
+                                ) or (
+                                    trade.direction == SignalDirection.SHORT
+                                    and Decimal("0") < cand_sl < trade.stop_loss_price
+                                ):
+                                    ratchet_res = (cand_sl, 1)
+                    else:
+                        step1_mult = (
+                            self._settings.trailing_be_multiplier_mean_rev
+                            if trade.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+                            else self._settings.trailing_be_multiplier
+                        )
+                        ratchet_res = Gate3RiskEngine.compute_stepped_ratchet_stop(
+                            entry_price=trade.entry_price,
+                            current_price=current_px,
+                            current_stop_loss=trade.stop_loss_price,
+                            initial_r_distance=initial_r_dist,
+                            direction=trade.direction,
+                            strategy_type=trade.strategy_type,
+                            current_ratchet_stage=effective_ratchet_stage,
+                            fee_rate=roundtrip_fee_rate,
+                            slippage_buffer=Gate3RiskEngine.TRAILING_BE_SLIPPAGE_BUFFER,
+                            sz_decimals=trade.sz_decimals,
+                            step1_trigger_r=step1_mult,
+                        )
                     if ratchet_res is not None:
                         new_sl, new_stage = ratchet_res
                         new_sl_oid: Optional[str] = None

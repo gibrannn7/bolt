@@ -78,8 +78,8 @@ def create_app(
             await relay.shutdown()
 
     app = FastAPI(
-        title="BOLT v2.2 Tactical Telemetry API (Read-Only)",
-        version="2.2.0",
+        title="BOLT v3.0 Tactical Telemetry API (Read-Only)",
+        version="3.0.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

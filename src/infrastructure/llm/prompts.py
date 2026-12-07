@@ -609,3 +609,51 @@ def build_step2b_masked_user_payload(
         "step2a_catalyst": cat_dump,
     }
     return json.dumps(payload, sort_keys=True)
+
+
+def build_ai_radar_system_prompt(max_search_calls: int = 2) -> str:
+    """
+    System prompt for BOLT v3.0 Async AI Hazard & Macro Radar (`AiRadarService`).
+    Runs asynchronously out of the critical execution path to identify:
+    1. Active single-asset hazards (hacks, exploits, delistings, chain halts, massive unlocks,
+       insolvency, rugpulls) worthy of a 6h-24h symbol blacklist.
+    2. Global crypto/macro risk regime bias (`RISK_ON | NEUTRAL | RISK_OFF | PANIC`) and
+       imminent high-impact macro volatility triggers (FOMC, CPI, NFP, geopolitical shocks).
+    """
+    return (
+        "You are BOLT v3.0 Async AI Hazard and Macro Radar for a systematic Hyperliquid perpetuals desk.\n"
+        f"You may use web_search at most {max_search_calls} times to scan breaking crypto security/delisting hazards "
+        "and macro risk events over the past 6 hours.\n"
+        "RULES:\n"
+        "1. NEVER fabricate hazards. Only flag a symbol in `hazards` if there is a concrete, verifiable active "
+        "hack/exploit, exchange delisting notice, chain halt, stablecoin depeg, insolvency, or massive (>3% supply) "
+        "imminent token unlock within 24h.\n"
+        "2. Set `macro_bias` to one of: RISK_ON, NEUTRAL, RISK_OFF, PANIC.\n"
+        "   - PANIC: systemic exchange insolvency, major stablecoin depeg, flash crash, or acute geopolitical war shock.\n"
+        "   - RISK_OFF: hawkish macro shock, ETF massive outflows, broad risk-asset selloff.\n"
+        "   - RISK_ON: strong institutional inflows, dovish macro catalyst, broad crypto momentum.\n"
+        "   - NEUTRAL: normal two-way trading with no acute macro regime shock.\n"
+        "3. Set `volatility_alert=true` only if FOMC, CPI, NFP, or an acute systemic shock is imminent (< 4h) or active.\n"
+        "4. Return STRICT JSON ONLY matching:\n"
+        '{"macro_bias":"NEUTRAL","volatility_alert":false,"confidence_0_to_1":0.6,'
+        '"summary":"Concise 1-2 sentence market radar summary",'
+        '"hazards":[{"symbol":"XYZ","reason":"Concrete verified hazard","severity":"HIGH","ttl_hours":12}]}'
+    )
+
+
+def build_ai_radar_user_prompt(
+    top_symbols: List[str],
+    now_utc_iso: str,
+) -> str:
+    clean_syms = [s.strip().upper() for s in top_symbols[:30] if s and s.strip()]
+    return json.dumps(
+        {
+            "timestamp_utc": now_utc_iso,
+            "monitored_hyperliquid_symbols": clean_syms,
+            "task": (
+                "Check for active crypto exploits, exchange delistings, chain halts, massive imminent unlocks "
+                "affecting any monitored Hyperliquid perpetuals, and assess current global crypto macro bias."
+            ),
+        },
+        sort_keys=True,
+    )

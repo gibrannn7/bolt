@@ -10,6 +10,8 @@ from src.domain.dtos import (
     ApprovedOrderDTO,
     BrierTrackingDTO,
     FunnelMetricsDTO,
+    HazardBlacklistEntryDTO,
+    MacroRadarStateDTO,
     MarketAnomalyDTO,
     OISnapshotDTO,
     PendingApprovalDTO,
@@ -20,7 +22,10 @@ from src.domain.dtos import (
 from src.domain.enums import (
     CLOSED_ORDER_STATUSES,
     ExecutionMode,
+    ExecutionOrderType,
+    MacroBias,
     OrderStatus,
+    RiskRegimeMode,
     SignalDirection,
     StrategyType,
     VenueType,
@@ -81,12 +86,18 @@ class AccountLedgerRepository:
     @staticmethod
     def _row_to_dto(row: Any) -> AccountLedgerDTO:
         r = dict(row)
+        equity = safe_decimal(r["equity_usd"])
+        raw_peak = r.get("peak_equity_usd")
+        peak = safe_decimal(raw_peak, equity) if raw_peak is not None else equity
+        if peak < equity:
+            peak = equity
         return AccountLedgerDTO(
-            equity_usd=safe_decimal(r["equity_usd"]),
+            equity_usd=equity,
             available_margin_usd=safe_decimal(r["available_margin_usd"]),
             locked_margin_usd=safe_decimal(r["locked_margin_usd"]),
             realized_pnl_cumulative_usd=safe_decimal(r["realized_pnl_cumulative_usd"]),
             total_fees_paid_usd=safe_decimal(r["total_fees_paid_usd"]),
+            peak_equity_usd=peak,
             updated_at_utc=parse_utc_iso(str(r["updated_at_utc"])),
         )
 
@@ -113,10 +124,11 @@ class AccountLedgerRepository:
                 locked_margin_usd,
                 realized_pnl_cumulative_usd,
                 total_fees_paid_usd,
+                peak_equity_usd,
                 updated_at_utc
-            ) VALUES (1, ?, ?, ?, ?, ?, ?)
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (str(eq), str(eq), str(zero), str(zero), str(zero), to_utc_iso(ref_now)),
+            (str(eq), str(eq), str(zero), str(zero), str(zero), str(eq), to_utc_iso(ref_now)),
         )
         cursor2 = await conn.execute("SELECT * FROM account_ledger WHERE id = 1")
         row2 = await cursor2.fetchone()
@@ -173,6 +185,14 @@ class AccountLedgerRepository:
             new_fees = (current.total_fees_paid_usd + entry_fee_usd).quantize(
                 LEDGER_QUANTUM, rounding=ROUND_HALF_UP
             )
+            cur_peak = (
+                current.peak_equity_usd
+                if current.peak_equity_usd is not None
+                else current.equity_usd
+            )
+            new_peak = max(cur_peak, new_equity).quantize(
+                LEDGER_QUANTUM, rounding=ROUND_HALF_UP
+            )
             await c.execute(
                 """
                 UPDATE account_ledger
@@ -180,6 +200,7 @@ class AccountLedgerRepository:
                     available_margin_usd = ?,
                     locked_margin_usd = ?,
                     total_fees_paid_usd = ?,
+                    peak_equity_usd = ?,
                     updated_at_utc = ?
                 WHERE id = 1
                 """,
@@ -188,6 +209,7 @@ class AccountLedgerRepository:
                     str(new_available),
                     str(new_locked),
                     str(new_fees),
+                    str(new_peak),
                     to_utc_iso(ref_now),
                 ),
             )
@@ -197,6 +219,7 @@ class AccountLedgerRepository:
                 locked_margin_usd=new_locked,
                 realized_pnl_cumulative_usd=current.realized_pnl_cumulative_usd,
                 total_fees_paid_usd=new_fees,
+                peak_equity_usd=new_peak,
                 updated_at_utc=ref_now,
             )
 
@@ -234,6 +257,14 @@ class AccountLedgerRepository:
             new_fees = (current.total_fees_paid_usd + exit_fee_usd).quantize(
                 LEDGER_QUANTUM, rounding=ROUND_HALF_UP
             )
+            cur_peak = (
+                current.peak_equity_usd
+                if current.peak_equity_usd is not None
+                else current.equity_usd
+            )
+            new_peak = max(cur_peak, new_equity).quantize(
+                LEDGER_QUANTUM, rounding=ROUND_HALF_UP
+            )
             await c.execute(
                 """
                 UPDATE account_ledger
@@ -242,6 +273,7 @@ class AccountLedgerRepository:
                     locked_margin_usd = ?,
                     realized_pnl_cumulative_usd = ?,
                     total_fees_paid_usd = ?,
+                    peak_equity_usd = ?,
                     updated_at_utc = ?
                 WHERE id = 1
                 """,
@@ -251,6 +283,7 @@ class AccountLedgerRepository:
                     str(new_locked),
                     str(new_cum_pnl),
                     str(new_fees),
+                    str(new_peak),
                     to_utc_iso(ref_now),
                 ),
             )
@@ -260,6 +293,7 @@ class AccountLedgerRepository:
                 locked_margin_usd=new_locked,
                 realized_pnl_cumulative_usd=new_cum_pnl,
                 total_fees_paid_usd=new_fees,
+                peak_equity_usd=new_peak,
                 updated_at_utc=ref_now,
             )
 
@@ -267,6 +301,28 @@ class AccountLedgerRepository:
             return await _apply(conn)
         async with self._client.transaction() as tx_conn:
             return await _apply(tx_conn)
+
+    async def credit_partial_realized_pnl(
+        self,
+        margin_unlocked_usd: Decimal,
+        partial_net_pnl_usd: Decimal,
+        partial_exit_fee_usd: Decimal,
+        partial_entry_fee_already_deducted_usd: Decimal = Decimal("0.00"),
+        now_utc: Optional[datetime] = None,
+        conn: Optional[aiosqlite.Connection] = None,
+    ) -> AccountLedgerDTO:
+        """
+        Atomically releases the closed leg's locked margin and credits partial TP1 realized PnL
+        into `account_ledger` while advancing `peak_equity_usd` if a new equity high is achieved.
+        """
+        return await self.release_margin_and_settle_pnl(
+            margin_unlocked_usd=margin_unlocked_usd,
+            net_realized_pnl_usd=partial_net_pnl_usd,
+            exit_fee_usd=partial_exit_fee_usd,
+            entry_fee_already_deducted_usd=partial_entry_fee_already_deducted_usd,
+            now_utc=now_utc,
+            conn=conn,
+        )
 
     async def release_all_locked_margin(
         self,
@@ -298,6 +354,7 @@ class AccountLedgerRepository:
                 locked_margin_usd=zero,
                 realized_pnl_cumulative_usd=current.realized_pnl_cumulative_usd,
                 total_fees_paid_usd=current.total_fees_paid_usd,
+                peak_equity_usd=current.peak_equity_usd,
                 updated_at_utc=ref_now,
             )
 
@@ -1625,6 +1682,17 @@ class TradeRepository:
             trade.macro_theme,
             float(trade.quote_drift_pct) if trade.quote_drift_pct is not None else None,
             int(trade.total_exec_delay_ms) if trade.total_exec_delay_ms is not None else None,
+            1 if trade.partial_tp_taken else 0,
+            str(trade.initial_position_units)
+            if trade.initial_position_units is not None
+            else str(trade.position_size_units),
+            str(trade.realized_partial_pnl_usd),
+            str(trade.runner_peak_price) if trade.runner_peak_price is not None else None,
+            str(trade.entry_atr_15m)
+            if trade.entry_atr_15m is not None
+            else (str(trade.initial_atr_14) if trade.initial_atr_14 is not None else None),
+            trade.execution_order_type,
+            trade.risk_regime_mode,
         )
         sql = """
             INSERT OR REPLACE INTO trades (
@@ -1666,8 +1734,15 @@ class TradeRepository:
                 ratchet_stage,
                 macro_theme,
                 quote_drift_pct,
-                total_exec_delay_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                total_exec_delay_ms,
+                partial_tp_taken,
+                initial_position_units,
+                realized_partial_pnl_usd,
+                runner_peak_price,
+                entry_atr_15m,
+                execution_order_type,
+                risk_regime_mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         if conn is not None:
             await conn.execute(sql, params)
@@ -1768,6 +1843,110 @@ class TradeRepository:
                 (str(filled_units), order_id),
             )
             await conn.commit()
+
+    async def record_partial_tp_and_activate_runner(
+        self,
+        order_id: str,
+        remaining_units: Decimal,
+        remaining_position_usd: Decimal,
+        remaining_margin_locked_usd: Decimal,
+        realized_partial_pnl_usd: Decimal,
+        total_fees_paid_usd: Decimal,
+        new_stop_loss: Decimal,
+        runner_peak_price: Decimal,
+        sl_order_id: Optional[str] = None,
+        tp_order_id: Optional[str] = None,
+        remaining_slippage_est_usd: Optional[Decimal] = None,
+        conn: Optional[aiosqlite.Connection] = None,
+    ) -> None:
+        """
+        Atomically updates an open Hyperliquid trade after harvesting 50% at TP1 (+1.80R),
+        converting the remaining 50% into an uncapped ATR trailing runner.
+        """
+        sets = [
+            "partial_tp_taken = 1",
+            "position_size_units = ?",
+            "filled_units = CASE WHEN filled_units IS NOT NULL THEN ? ELSE NULL END",
+            "position_size_usd = ?",
+            "margin_locked_usd = ?",
+            "realized_partial_pnl_usd = ?",
+            "fees_paid_usd = ?",
+            "stop_loss_price = ?",
+            "runner_peak_price = ?",
+            "trailing_be_activated = 1",
+            "ratchet_stage = 2",
+        ]
+        params: List[Any] = [
+            str(remaining_units),
+            str(remaining_units),
+            str(remaining_position_usd),
+            str(remaining_margin_locked_usd),
+            str(realized_partial_pnl_usd),
+            str(total_fees_paid_usd),
+            str(new_stop_loss),
+            str(runner_peak_price),
+        ]
+        if sl_order_id is not None:
+            sets.append("sl_order_id = ?")
+            params.append(sl_order_id)
+        if tp_order_id is not None:
+            sets.append("tp_order_id = ?")
+            params.append(tp_order_id if tp_order_id else None)
+        if remaining_slippage_est_usd is not None:
+            sets.append("slippage_est_usd = ?")
+            params.append(str(remaining_slippage_est_usd))
+        params.append(order_id)
+        sql = f"UPDATE trades SET {', '.join(sets)} WHERE order_id = ?"
+        if conn is not None:
+            await conn.execute(sql, tuple(params))
+            return
+        async with self._client.session() as c:
+            await c.execute(sql, tuple(params))
+            await c.commit()
+
+    async def update_runner_peak_and_stop(
+        self,
+        order_id: str,
+        runner_peak_price: Decimal,
+        new_stop_loss: Optional[Decimal] = None,
+        sl_order_id: Optional[str] = None,
+    ) -> None:
+        """Monotonically updates runner peak excursion price and optional ATR chandelier trailing stop."""
+        sets = ["runner_peak_price = ?"]
+        params: List[Any] = [str(runner_peak_price)]
+        if new_stop_loss is not None:
+            sets.append("stop_loss_price = ?")
+            params.append(str(new_stop_loss))
+        if sl_order_id is not None:
+            sets.append("sl_order_id = ?")
+            params.append(sl_order_id)
+        params.append(order_id)
+        async with self._client.session() as conn:
+            await conn.execute(
+                f"UPDATE trades SET {', '.join(sets)} WHERE order_id = ?",
+                tuple(params),
+            )
+            await conn.commit()
+
+    async def count_trades_opened_since(
+        self,
+        since_utc_iso: str,
+    ) -> int:
+        """Counts all trades opened at or after `since_utc_iso` (for MAX_DAILY_NEW_TRADES cap)."""
+        norm_since = normalize_iso_cutoff(since_utc_iso)
+        async with self._client.session() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM trades
+                WHERE opened_at_utc >= ?
+                  AND status != 'CANCELLED'
+                """,
+                (norm_since,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+        return int(row["cnt"]) if row is not None and row["cnt"] is not None else 0
 
     async def close_trade(
         self,
@@ -2154,6 +2333,31 @@ class TradeRepository:
                 int(r["total_exec_delay_ms"])
                 if r.get("total_exec_delay_ms") is not None
                 else None
+            ),
+            partial_tp_taken=bool(int(r.get("partial_tp_taken") or 0)),
+            initial_position_units=(
+                safe_decimal(r["initial_position_units"])
+                if r.get("initial_position_units") is not None
+                else None
+            ),
+            realized_partial_pnl_usd=safe_decimal(
+                r.get("realized_partial_pnl_usd"), Decimal("0.0")
+            ),
+            runner_peak_price=(
+                safe_decimal(r["runner_peak_price"])
+                if r.get("runner_peak_price") is not None
+                else None
+            ),
+            entry_atr_15m=(
+                safe_decimal(r["entry_atr_15m"])
+                if r.get("entry_atr_15m") is not None
+                else None
+            ),
+            execution_order_type=str(
+                r.get("execution_order_type") or ExecutionOrderType.TAKER_FALLBACK.value
+            ),
+            risk_regime_mode=str(
+                r.get("risk_regime_mode") or RiskRegimeMode.BASE.value
             ),
         )
 
@@ -2576,4 +2780,143 @@ class FunnelMetricsRepository:
                 gate2_approved=int(r.get("gate2_approved") or 0),
                 gate2_vetoed=int(r.get("gate2_vetoed") or 0),
                 trades_opened=int(r.get("trades_opened") or 0),
+            )
+
+
+class HazardBlacklistRepository:
+    """Repository for async AI Radar symbol hazard blacklists with automatic TTL expiration."""
+
+    def __init__(self, client: SQLiteClient) -> None:
+        self._client = client
+
+    @staticmethod
+    def _row_to_dto(row: Any) -> HazardBlacklistEntryDTO:
+        r = dict(row)
+        return HazardBlacklistEntryDTO(
+            symbol=str(r["symbol"]).upper(),
+            reason=str(r.get("reason") or ""),
+            severity=str(r.get("severity") or "HIGH").upper(),
+            created_at_utc=parse_utc_iso(str(r["created_at_utc"])),
+            expires_at_utc=parse_utc_iso(str(r["expires_at_utc"])),
+        )
+
+    async def upsert_hazards(
+        self,
+        entries: List[HazardBlacklistEntryDTO],
+    ) -> None:
+        if not entries:
+            return
+        async with self._client.transaction() as conn:
+            await conn.executemany(
+                """
+                INSERT OR REPLACE INTO hazard_blacklist (
+                    symbol, reason, severity, created_at_utc, expires_at_utc
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        e.symbol.strip().upper(),
+                        e.reason.strip()[:400],
+                        e.severity.strip().upper() or "HIGH",
+                        to_utc_iso(e.created_at_utc),
+                        to_utc_iso(e.expires_at_utc),
+                    )
+                    for e in entries
+                    if e.symbol.strip()
+                ],
+            )
+
+    async def list_active_hazards(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> List[HazardBlacklistEntryDTO]:
+        ref_now = now_utc or datetime.now(timezone.utc)
+        now_iso = to_utc_iso(ref_now)
+        async with self._client.session() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT symbol, reason, severity, created_at_utc, expires_at_utc
+                FROM hazard_blacklist
+                WHERE expires_at_utc > ?
+                ORDER BY expires_at_utc DESC
+                """,
+                (now_iso,),
+            )
+            rows = await cursor.fetchall()
+            await cursor.close()
+            return [self._row_to_dto(r) for r in rows]
+
+    async def prune_expired_hazards(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        ref_now = now_utc or datetime.now(timezone.utc)
+        now_iso = to_utc_iso(ref_now)
+        async with self._client.transaction() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM hazard_blacklist WHERE expires_at_utc <= ?",
+                (now_iso,),
+            )
+            deleted = int(cursor.rowcount or 0)
+            await cursor.close()
+            return deleted
+
+
+class MacroRadarRepository:
+    """Repository for persisting the latest Async AI Macro Radar bias and volatility alert."""
+
+    def __init__(self, client: SQLiteClient) -> None:
+        self._client = client
+
+    async def save_state(self, state: MacroRadarStateDTO) -> None:
+        ref_now = state.updated_at_utc or datetime.now(timezone.utc)
+        async with self._client.transaction() as conn:
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO macro_radar_state (
+                    id,
+                    macro_bias,
+                    volatility_alert,
+                    confidence_0_to_1,
+                    summary,
+                    source_model,
+                    updated_at_utc
+                ) VALUES (1, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    state.macro_bias.value,
+                    1 if state.volatility_alert else 0,
+                    float(state.confidence_0_to_1),
+                    state.summary[:600],
+                    state.source_model[:80],
+                    to_utc_iso(ref_now),
+                ),
+            )
+
+    async def get_latest_state(self) -> Optional[MacroRadarStateDTO]:
+        async with self._client.session() as conn:
+            cursor = await conn.execute(
+                "SELECT * FROM macro_radar_state WHERE id = 1"
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is None:
+                return None
+            r = dict(row)
+            raw_bias = str(r.get("macro_bias") or "NEUTRAL").upper()
+            try:
+                bias = MacroBias(raw_bias)
+            except ValueError:
+                bias = MacroBias.NEUTRAL
+            return MacroRadarStateDTO(
+                macro_bias=bias,
+                volatility_alert=bool(int(r.get("volatility_alert") or 0)),
+                confidence_0_to_1=max(0.0, min(1.0, float(r.get("confidence_0_to_1") or 0.5))),
+                summary=str(r.get("summary") or ""),
+                source_model=str(r.get("source_model") or "DEFAULT"),
+                updated_at_utc=(
+                    parse_utc_iso(str(r["updated_at_utc"]))
+                    if r.get("updated_at_utc")
+                    else None
+                ),
             )

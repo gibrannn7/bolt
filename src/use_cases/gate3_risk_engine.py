@@ -11,13 +11,17 @@ from src.domain.dtos import (
     ApprovedOrderDTO,
     BtcMacroRegimeDTO,
     CircuitBreakerStateDTO,
+    MacroRadarStateDTO,
     MarketAnomalyDTO,
+    RiskRegimeProfileDTO,
     RiskStateDTO,
     TradeRecordDTO,
 )
 from src.domain.enums import (
     BtcRegimeState,
+    MacroBias,
     OrderStatus,
+    RiskRegimeMode,
     SignalDirection,
     StrategyType,
     VenueType,
@@ -124,10 +128,23 @@ class Gate3RiskEngine:
     TIER_2_RISK_PCT: Decimal = Decimal("0.015")
     TIER_3_UNLOCKED_RISK_PCT: Decimal = Decimal("0.01875")
     MAX_FLOOR_SCALED_RISK_PCT: Decimal = Decimal("0.01875")
+    MAX_SINGLE_TRADE_RISK_PCT: Decimal = Decimal("0.0275")
     MAX_MARGIN_ALLOCATION_PER_TRADE_PCT: Decimal = Decimal("0.35")
-    MAX_CONCURRENT_OPEN_POSITIONS: int = 3
+    MAX_CONCURRENT_OPEN_POSITIONS: int = 5
+    DEFAULT_MAX_SAME_DIRECTION_POSITIONS: int = 3
+    DEFAULT_HL_MIN_SL_DISTANCE_PCT: Decimal = Decimal("0.005")
     DEFAULT_HL_MAX_SL_DISTANCE_PCT: Decimal = Decimal("0.040")
-    DEFAULT_MAX_PORTFOLIO_OPEN_RISK_PCT: Decimal = Decimal("0.045")
+    DEFAULT_ENGINE_C_MAX_SL_DISTANCE_PCT: Decimal = Decimal("0.035")
+    DEFAULT_MAX_PORTFOLIO_OPEN_RISK_PCT: Decimal = Decimal("0.060")
+    DEFAULT_PARTIAL_TP_MIN_NOTIONAL_USD: Decimal = Decimal("24.00")
+    DEFAULT_RUNNER_ATR_MULTIPLIER: Decimal = Decimal("1.5")
+    RUNNER_TIGHT_ATR_MULTIPLIER: Decimal = Decimal("1.1")
+    RUNNER_TIGHT_TRIGGER_R: Decimal = Decimal("4.0")
+    RUNNER_FLOOR_LOCK_R: Decimal = Decimal("0.25")
+    PARTIAL_TP1_TRIGGER_R: Decimal = Decimal("1.80")
+    PARTIAL_STAGE1_TRIGGER_R: Decimal = Decimal("1.20")
+    PARTIAL_STAGE1_LOCK_R: Decimal = Decimal("0.12")
+    TP_SL_RATIO_SMALL_NOTIONAL: Decimal = Decimal("2.2")
     MIN_PARTIAL_RISK_BUDGET_PCT: Decimal = Decimal("0.0075")
     ATR_STOP_MULTIPLIER: Decimal = Decimal("2.4")
     TP_SL_RATIO: Decimal = Decimal("2.0")
@@ -142,7 +159,7 @@ class Gate3RiskEngine:
     RATCHET_STEP2_LOCK_R_MEAN_REV: Decimal = Decimal("0.65")
     TRAILING_BE_SLIPPAGE_BUFFER: Decimal = Decimal("0.0004")
     BREAKEVEN_SCRATCH_TOLERANCE_PCT: Decimal = Decimal("0.002")
-    MAX_LEVERAGE_MULTIPLIER: Decimal = Decimal("2.0")
+    MAX_LEVERAGE_MULTIPLIER: Decimal = Decimal("2.5")
 
     MIN_POLYMARKET_EDGE: float = 0.06
     MAX_PM_ARB_COMBINED_ASK: Decimal = Decimal("0.985")
@@ -159,8 +176,8 @@ class Gate3RiskEngine:
     DEFAULT_TIER3_MIN_TRADES_UNLOCK: int = 20
 
     MAX_CONSECUTIVE_LOSSES: int = 3
-    MAX_DAILY_DRAWDOWN_PCT: float = -0.05
-    LOCKOUT_DURATION_HOURS: int = 24
+    MAX_DAILY_DRAWDOWN_PCT: float = -0.08
+    LOCKOUT_DURATION_HOURS: int = 8
 
     def __init__(
         self,
@@ -173,10 +190,11 @@ class Gate3RiskEngine:
         polymarket_min_shares: Decimal = Decimal("5.0"),
         polymarket_min_edge: Optional[float | Decimal] = None,
         max_margin_allocation_per_trade_pct: Decimal = Decimal("0.35"),
-        max_concurrent_open_positions: int = 3,
+        max_concurrent_open_positions: int = 5,
         hyperliquid_allocation_pct: Decimal = Decimal("0.70"),
         polymarket_allocation_pct: Decimal = Decimal("0.30"),
         hl_sl_atr_multiplier: Optional[Decimal] = None,
+        hl_min_sl_distance_pct: Optional[Decimal] = None,
         hl_max_sl_distance_pct: Optional[Decimal] = None,
         max_portfolio_open_risk_pct: Optional[Decimal] = None,
         pm_max_entry_price: Optional[Decimal] = None,
@@ -189,6 +207,13 @@ class Gate3RiskEngine:
         tp_sl_ratio_mean_rev: Optional[Decimal] = None,
         trailing_be_multiplier: Optional[Decimal] = None,
         trailing_be_multiplier_mean_rev: Optional[Decimal] = None,
+        partial_tp_min_notional_usd: Optional[Decimal] = None,
+        runner_atr_multiplier: Optional[Decimal] = None,
+        circuit_breaker_hours: Optional[int] = None,
+        max_daily_drawdown_pct: Optional[Decimal | float] = None,
+        max_same_direction_positions: Optional[int] = None,
+        max_daily_new_trades: Optional[int] = None,
+        enable_polymarket: Optional[bool] = None,
         on_emergency_halt: Optional[
             Callable[[datetime, str], Coroutine[Any, Any, int]]
         ] = None,
@@ -209,12 +234,26 @@ class Gate3RiskEngine:
         )
         self._max_margin_allocation_per_trade_pct = max_margin_allocation_per_trade_pct
         self._max_concurrent_open_positions = max_concurrent_open_positions
-        self._hyperliquid_allocation_pct = hyperliquid_allocation_pct
-        self._polymarket_allocation_pct = polymarket_allocation_pct
+        self._enable_polymarket = enable_polymarket
+        self._hyperliquid_allocation_pct = (
+            Decimal("1.00")
+            if enable_polymarket is False
+            else hyperliquid_allocation_pct
+        )
+        self._polymarket_allocation_pct = (
+            Decimal("0.00")
+            if enable_polymarket is False
+            else polymarket_allocation_pct
+        )
         self._hl_sl_atr_multiplier = (
             hl_sl_atr_multiplier
             if hl_sl_atr_multiplier is not None
             else self.ATR_STOP_MULTIPLIER
+        )
+        self._hl_min_sl_distance_pct = (
+            hl_min_sl_distance_pct
+            if hl_min_sl_distance_pct is not None
+            else self.DEFAULT_HL_MIN_SL_DISTANCE_PCT
         )
         self._hl_max_sl_distance_pct = (
             hl_max_sl_distance_pct
@@ -226,6 +265,37 @@ class Gate3RiskEngine:
             if max_portfolio_open_risk_pct is not None
             else self.DEFAULT_MAX_PORTFOLIO_OPEN_RISK_PCT
         )
+        self._partial_tp_min_notional_usd = (
+            partial_tp_min_notional_usd
+            if partial_tp_min_notional_usd is not None
+            else self.DEFAULT_PARTIAL_TP_MIN_NOTIONAL_USD
+        )
+        self._runner_atr_multiplier = (
+            runner_atr_multiplier
+            if runner_atr_multiplier is not None
+            else self.DEFAULT_RUNNER_ATR_MULTIPLIER
+        )
+        self._lockout_duration_hours = (
+            int(circuit_breaker_hours)
+            if circuit_breaker_hours is not None
+            else self.LOCKOUT_DURATION_HOURS
+        )
+        if max_daily_drawdown_pct is not None:
+            dd_val = float(max_daily_drawdown_pct)
+            self._max_daily_drawdown_pct = -abs(dd_val)
+        else:
+            self._max_daily_drawdown_pct = self.MAX_DAILY_DRAWDOWN_PCT
+        self._max_same_direction_positions = (
+            int(max_same_direction_positions)
+            if max_same_direction_positions is not None
+            else self.DEFAULT_MAX_SAME_DIRECTION_POSITIONS
+        )
+        self._max_daily_new_trades: Optional[int] = (
+            max(1, int(max_daily_new_trades))
+            if max_daily_new_trades is not None
+            else None
+        )
+        self._explicit_portfolio_risk_cap = max_portfolio_open_risk_pct is not None
         self._pm_max_entry_price = (
             pm_max_entry_price
             if pm_max_entry_price is not None
@@ -375,18 +445,136 @@ class Gate3RiskEngine:
             total_risk += dist * units
         return total_risk
 
+    @classmethod
+    def resolve_risk_regime_profile(
+        cls,
+        current_equity_usd: Decimal,
+        starting_equity_usd: Decimal,
+        peak_equity_usd: Optional[Decimal] = None,
+        consecutive_losses: int = 0,
+        post_cb_defense: bool = False,
+    ) -> RiskRegimeProfileDTO:
+        """
+        BOLT v3.0 Anti-Martingale House-Money Risk Scaling:
+        - DEFENSE (`equity < starting * 0.95` OR `dd_from_peak >= 6.0%` OR `consecutive_losses >= 2`
+          OR recovering from circuit breaker): 1.00% base risk, 4.0% max portfolio risk, 2.0x max lev.
+        - BEAST_2 (`equity > starting * 1.15` AND `dd_from_peak < 3.0%` AND `consecutive_losses == 0`):
+          2.50% base risk, 8.5% max portfolio risk, 3.5x max lev.
+        - BEAST_1 (`equity > starting * 1.05` AND `dd_from_peak < 4.0%` AND `consecutive_losses == 0`):
+          2.00% base risk, 7.5% max portfolio risk, 3.0x max lev.
+        - BASE (normal operating band): 1.50% base risk, 6.0% max portfolio risk, 2.5x max lev.
+        """
+        start_eq = (
+            starting_equity_usd
+            if starting_equity_usd.is_finite() and starting_equity_usd > Decimal("0")
+            else Decimal("100.00")
+        )
+        cur_eq = (
+            current_equity_usd
+            if current_equity_usd.is_finite() and current_equity_usd > Decimal("0")
+            else start_eq
+        )
+        eff_peak = max(
+            peak_equity_usd if (peak_equity_usd is not None and peak_equity_usd.is_finite()) else cur_eq,
+            start_eq,
+            cur_eq,
+        )
+        dd_from_peak = float((eff_peak - cur_eq) / eff_peak) if eff_peak > Decimal("0") else 0.0
+        dd_from_peak = max(0.0, dd_from_peak)
+        loss_streak = max(0, int(consecutive_losses))
+
+        if (
+            post_cb_defense
+            or cur_eq < (start_eq * Decimal("0.95"))
+            or dd_from_peak >= 0.06
+            or loss_streak >= 2
+        ):
+            reason = (
+                "POST_CB_RECOVERY"
+                if post_cb_defense
+                else (
+                    f"DD_FROM_PEAK_{dd_from_peak * 100.0:.1f}%"
+                    if dd_from_peak >= 0.06
+                    else (
+                        f"LOSS_STREAK_{loss_streak}"
+                        if loss_streak >= 2
+                        else "EQUITY_BELOW_95PCT_START"
+                    )
+                )
+            )
+            return RiskRegimeProfileDTO(
+                mode=RiskRegimeMode.DEFENSE,
+                base_risk_pct=Decimal("0.0100"),
+                max_portfolio_open_risk_pct=Decimal("0.040"),
+                max_leverage=Decimal("2.0"),
+                drawdown_from_peak_pct=round(dd_from_peak * 100.0, 2),
+                reason=reason,
+            )
+
+        if (
+            cur_eq > (start_eq * Decimal("1.15"))
+            and dd_from_peak < 0.03
+            and loss_streak == 0
+        ):
+            return RiskRegimeProfileDTO(
+                mode=RiskRegimeMode.BEAST_2,
+                base_risk_pct=Decimal("0.0250"),
+                max_portfolio_open_risk_pct=Decimal("0.085"),
+                max_leverage=Decimal("3.5"),
+                drawdown_from_peak_pct=round(dd_from_peak * 100.0, 2),
+                reason="HOUSE_MONEY_GT_15PCT",
+            )
+
+        if (
+            cur_eq > (start_eq * Decimal("1.05"))
+            and dd_from_peak < 0.04
+            and loss_streak == 0
+        ):
+            return RiskRegimeProfileDTO(
+                mode=RiskRegimeMode.BEAST_1,
+                base_risk_pct=Decimal("0.0200"),
+                max_portfolio_open_risk_pct=Decimal("0.075"),
+                max_leverage=Decimal("3.0"),
+                drawdown_from_peak_pct=round(dd_from_peak * 100.0, 2),
+                reason="HOUSE_MONEY_GT_5PCT",
+            )
+
+        return RiskRegimeProfileDTO(
+            mode=RiskRegimeMode.BASE,
+            base_risk_pct=Decimal("0.0150"),
+            max_portfolio_open_risk_pct=Decimal("0.060"),
+            max_leverage=Decimal("2.5"),
+            drawdown_from_peak_pct=round(dd_from_peak * 100.0, 2),
+            reason="NORMAL_BAND",
+        )
+
+    @staticmethod
+    def compute_quant_score_multiplier(quant_composite_score: Decimal) -> Decimal:
+        """
+        Quant Score Fine-Multiplier:
+        - `score >= 85` -> `1.15x`
+        - `75 <= score < 85` -> `1.00x`
+        - `65 <= score < 75` -> `0.85x`
+        """
+        if quant_composite_score >= Decimal("85"):
+            return Decimal("1.15")
+        if quant_composite_score >= Decimal("75"):
+            return Decimal("1.00")
+        return Decimal("0.85")
+
     @staticmethod
     def check_macro_correlation_lock(
         anomaly: MarketAnomalyDTO,
         open_trades: Sequence[TradeRecordDTO],
         resolved_direction: Optional[SignalDirection] = None,
+        max_same_direction_positions: int = 3,
     ) -> Tuple[bool, str]:
         """
-        BOLT v2.2 Cross-Venue Macro Theme Correlation Lock:
-        - Rule A (Polymarket Theme Lock): Max 1 active Polymarket position per shared macro theme
-          (e.g., BTC, ETH, SOL, MACRO_FED) — prevents holding twin "BTC dip $40k" + "BTC dip $39k".
-        - Rule B (Cross-Venue Directional Exposure Cap): Max 2 concurrent positions sharing the exact
-          same directional macro/crypto thesis across Hyperliquid + Polymarket.
+        BOLT v3.0 Net Directional Cap & Cross-Venue Theme Correlation Lock:
+        - Rule A (Polymarket Theme Lock): Max 1 active Polymarket position per shared macro theme.
+        - Rule B (Net Directional Cap): Max `max_same_direction_positions` (default 3) concurrent
+          same-direction (`LONG`/`BULL` or `SHORT`/`BEAR`) positions across Hyperliquid/crypto beta.
+          Paired opposite-direction legs (e.g., Engine C SHORT vs LONG) do NOT collide.
         Returns `(allowed, reason)`.
         """
         if anomaly.strategy_type == StrategyType.POLY_STRUCTURAL_ARB:
@@ -425,7 +613,8 @@ class Gate3RiskEngine:
                         f"CORR_LOCK: Polymarket theme {cand_theme} already open ({t.symbol_or_market_id})",
                     )
 
-        # Rule B: Max 2 total concurrent positions sharing same directional macro/crypto thesis
+        # Rule B: Net Directional Cap (max 3 concurrent same-direction crypto/HL positions)
+        dir_cap = max(1, int(max_same_direction_positions))
         if cand_macro_dir in ("BULL", "BEAR"):
             cand_is_crypto = is_crypto_beta_theme(anomaly.venue, cand_theme)
             same_thesis_count = 0
@@ -435,8 +624,6 @@ class Gate3RiskEngine:
                 t_theme = t.macro_theme or extract_macro_theme(
                     t.venue, t.symbol_or_market_id
                 )
-                # For stored Polymarket trades whose macro_theme is known but question isn't on TradeRecordDTO,
-                # infer direction conservatively from direction (or stored theme)
                 t_dir = infer_macro_direction(t.venue, t.direction)
                 if t.venue == VenueType.POLYMARKET and t.macro_theme and t.macro_theme.endswith(":BEAR"):
                     t_theme_clean = t.macro_theme[:-5]
@@ -457,11 +644,11 @@ class Gate3RiskEngine:
                 ):
                     same_thesis_count += 1
 
-            if same_thesis_count >= 2:
+            if same_thesis_count >= dir_cap:
                 bucket = "CRYPTO" if cand_is_crypto else cand_theme
                 return (
                     False,
-                    f"CORR_LOCK: Max 2 concurrent {bucket} {cand_macro_dir} positions reached ({same_thesis_count}/2)",
+                    f"DIR_CAP: Max {dir_cap} concurrent {bucket} {cand_macro_dir} positions reached ({same_thesis_count}/{dir_cap})",
                 )
 
         return True, "OK"
@@ -552,7 +739,7 @@ class Gate3RiskEngine:
     ) -> CircuitBreakerStateDTO:
         ref_now = now_utc or datetime.now(timezone.utc)
         state = await self._load_risk_state(ref_now=ref_now)
-        until_utc = ref_now + timedelta(hours=self.LOCKOUT_DURATION_HOURS)
+        until_utc = ref_now + timedelta(hours=self._lockout_duration_hours)
         new_state = state.model_copy(
             update={
                 "circuit_breaker_until_utc": until_utc,
@@ -657,15 +844,16 @@ class Gate3RiskEngine:
             else:
                 break
 
-        # Rule 2 check first: Daily Drawdown <= -5.0% persists lockout, cancels/flattens exposure, and unlocks margin
-        if drawdown_pct <= self.MAX_DAILY_DRAWDOWN_PCT:
+        # Rule 2 check first: Daily Drawdown <= -8.0% persists 8h lockout, cancels/flattens exposure, and unlocks margin
+        if drawdown_pct <= self._max_daily_drawdown_pct:
             reason = (
-                f"CIRCUIT_BREAKER_ACTIVE: Daily drawdown {drawdown_pct * 100.0:.2f}% <= -5.0%"
+                f"CIRCUIT_BREAKER_ACTIVE: Daily drawdown {drawdown_pct * 100.0:.2f}% "
+                f"<= {self._max_daily_drawdown_pct * 100.0:.1f}%"
             )
             new_state = state.model_copy(
                 update={
                     "circuit_breaker_until_utc": ref_now
-                    + timedelta(hours=self.LOCKOUT_DURATION_HOURS),
+                    + timedelta(hours=self._lockout_duration_hours),
                     "circuit_breaker_reason": reason,
                     "updated_at_utc": ref_now,
                 }
@@ -687,7 +875,7 @@ class Gate3RiskEngine:
                 triggered_at_utc=ref_now,
             )
 
-        # Rule 1 check: 3 consecutive closed losses locks for 24h and records watermark timestamp
+        # Rule 1 check: 3 consecutive closed full losses locks for 8h and records watermark timestamp
         if consecutive_losses >= self.MAX_CONSECUTIVE_LOSSES:
             watermark_dt = (
                 recent_closed[0].closed_at_utc
@@ -698,7 +886,7 @@ class Gate3RiskEngine:
             new_state = state.model_copy(
                 update={
                     "circuit_breaker_until_utc": ref_now
-                    + timedelta(hours=self.LOCKOUT_DURATION_HOURS),
+                    + timedelta(hours=self._lockout_duration_hours),
                     "circuit_breaker_reason": reason,
                     "last_loss_streak_closed_at_utc": watermark_dt,
                     "updated_at_utc": ref_now,
@@ -735,15 +923,17 @@ class Gate3RiskEngine:
         rolling_mean_brier: Optional[float] = None,
         max_risk_budget_usd: Optional[Decimal] = None,
         regime_risk_scale: Decimal = Decimal("1.00"),
+        risk_regime_profile: Optional[RiskRegimeProfileDTO] = None,
     ) -> Optional[ApprovedOrderDTO]:
         """
-        BOLT v2.2 Volatility-Adjusted Risk-Capped Hyperliquid Sizer:
-        - Enforces `HL_MAX_SL_DISTANCE_PCT` (default 4.0% -> `WIDE_SL_VOLATILITY_REJECT`).
-        - Enforces hard tier risk budget: TIER_1_HALF=1.00%, TIER_2_FULL=1.50%,
-          TIER_3_HIGH=1.50% locked / 1.875% unlocked (closed_trades >= 20 & Brier < 0.22).
-        - Sizes strictly via `position_size_usd = min(risk_usd / sl_distance_pct, max_notional_cap)`
-          so worst-case SL loss NEVER exceeds the tier budget (or remaining portfolio risk cap).
-        - Enforces exact `szDecimals` lot precision and Hyperliquid 5-sig-fig price rounding.
+        BOLT v3.0 House-Money & Volatility-Adjusted Risk-Capped Hyperliquid Sizer:
+        - Enforces `HL_MIN_SL_DISTANCE_PCT` (0.5%) AND `HL_MAX_SL_DISTANCE_PCT` (4.0%; 3.5% Engine C).
+        - Applies Anti-Martingale House-Money regime (`DEFENSE 1.0%`, `BASE 1.5%`, `BEAST_1 2.0%`,
+          `BEAST_2 2.5%`) * Quant Score Fine-Multiplier (`0.85x`/`1.00x`/`1.15x`), strictly clamped
+          so single-trade risk NEVER exceeds `2.75%` of equity.
+        - Sets TP1 at `+1.80R` and `partial_tp_eligible=True` when `notional >= $24.00` (enabling
+          50% partial harvest + uncapped ATR trailing runner); falls back to fixed `2.2R` TP with
+          2-stage stepped ratchet SL when `notional < $24.00`.
         """
         self._reject("", "")
         if not Gate2AIVerifier.passes_gate2(verification):
@@ -764,22 +954,66 @@ class Gate3RiskEngine:
             self._reject("INVALID_PROB", "Non-finite win probability")
             return None
 
-        tier_risk_pct, eff_risk_mult = self.resolve_tier_risk_pct(
-            conviction_tier=verification.conviction_tier,
-            risk_multiplier=verification.risk_multiplier,
-            closed_trades_count=closed_trades_count,
-            rolling_mean_brier=rolling_mean_brier,
+        active_profile = risk_regime_profile or RiskRegimeProfileDTO(
+            mode=RiskRegimeMode.BASE,
+            base_risk_pct=self.TIER_2_RISK_PCT,
+            max_portfolio_open_risk_pct=self._max_portfolio_open_risk_pct,
+            max_leverage=self.MAX_LEVERAGE_MULTIPLIER,
+            reason="DEFAULT_BASE",
         )
+
+        if risk_regime_profile is not None:
+            if (
+                (verification.conviction_tier or "").strip().upper() == "NONE"
+                or not verification.risk_multiplier.is_finite()
+                or verification.risk_multiplier <= Decimal("0")
+            ):
+                self._reject("ZERO_RISK_TIER", "Conviction tier risk budget is zero")
+                return None
+            if anomaly.quant_composite_score >= Decimal("65"):
+                eff_risk_mult = self.compute_quant_score_multiplier(
+                    anomaly.quant_composite_score
+                )
+            else:
+                _, legacy_mult = self.resolve_tier_risk_pct(
+                    conviction_tier=verification.conviction_tier,
+                    risk_multiplier=verification.risk_multiplier,
+                    closed_trades_count=closed_trades_count,
+                    rolling_mean_brier=rolling_mean_brier,
+                )
+                eff_risk_mult = (
+                    Decimal("0.6667") if legacy_mult == Decimal("0.50") else legacy_mult
+                )
+            tier_risk_pct = min(
+                self.MAX_SINGLE_TRADE_RISK_PCT,
+                active_profile.base_risk_pct * eff_risk_mult,
+            )
+        else:
+            tier_risk_pct, eff_risk_mult = self.resolve_tier_risk_pct(
+                conviction_tier=verification.conviction_tier,
+                risk_multiplier=verification.risk_multiplier,
+                closed_trades_count=closed_trades_count,
+                rolling_mean_brier=rolling_mean_brier,
+            )
+            tier_risk_pct = min(self.MAX_SINGLE_TRADE_RISK_PCT, tier_risk_pct)
+
         if tier_risk_pct <= Decimal("0") or regime_risk_scale <= Decimal("0"):
             self._reject("ZERO_RISK_TIER", "Conviction tier risk budget is zero")
             return None
 
         is_mean_rev = anomaly.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+        is_engine_c = anomaly.strategy_type == StrategyType.CROSS_SECTIONAL_ROTATION
         eff_tp_ratio = self._tp_sl_ratio_mean_rev if is_mean_rev else self._tp_sl_ratio
         eff_be_mult = (
             self._trailing_be_multiplier_mean_rev
             if is_mean_rev
             else self._trailing_be_multiplier
+        )
+        eff_max_leverage = active_profile.max_leverage
+        eff_max_sl_pct = (
+            min(self._hl_max_sl_distance_pct, self.DEFAULT_ENGINE_C_MAX_SL_DISTANCE_PCT)
+            if is_engine_c
+            else self._hl_max_sl_distance_pct
         )
 
         resolved_sz_decimals = infer_sz_decimals_from_step(
@@ -851,14 +1085,22 @@ class Gate3RiskEngine:
             self._reject("INVALID_BRACKET", "Zero SL or TP distance")
             return None
 
-        # Volatility Cliff Guard: reject untradeable wide ATR stops (> HL_MAX_SL_DISTANCE_PCT)
+        # Volatility Cliff & Noise-Stop Guards (`HL_MIN_SL_DISTANCE_PCT` .. `HL_MAX_SL_DISTANCE_PCT`)
         sl_distance_pct = delta_sl / entry_px
-        if sl_distance_pct > self._hl_max_sl_distance_pct:
+        if sl_distance_pct > eff_max_sl_pct:
             reason = (
                 f"WIDE_SL_VOLATILITY_REJECT: SL distance {float(sl_distance_pct) * 100.0:.2f}% "
-                f"> max {float(self._hl_max_sl_distance_pct) * 100.0:.2f}%"
+                f"> max {float(eff_max_sl_pct) * 100.0:.2f}%"
             )
             self._reject("WIDE_SL", reason)
+            logger.info("[VETO] Gate 3 %s on %s", reason, anomaly.symbol_or_market_id)
+            return None
+        if sl_distance_pct < self._hl_min_sl_distance_pct:
+            reason = (
+                f"TIGHT_SL_NOISE_REJECT: SL distance {float(sl_distance_pct) * 100.0:.2f}% "
+                f"< min {float(self._hl_min_sl_distance_pct) * 100.0:.2f}%"
+            )
+            self._reject("TIGHT_SL", reason)
             logger.info("[VETO] Gate 3 %s on %s", reason, anomaly.symbol_or_market_id)
             return None
 
@@ -868,8 +1110,12 @@ class Gate3RiskEngine:
             self._reject("NEGATIVE_EV", f"Negative expected value ratio ({ev_ratio:.4f})")
             return None
 
-        # Universal Hard Risk-Cap per Trade (capped by portfolio remaining risk room if provided)
-        target_risk_usd = account_equity_usd * tier_risk_pct * regime_risk_scale
+        # Universal Hard Risk-Cap per Trade (clamped <= 2.75% equity and remaining portfolio risk room)
+        effective_trade_risk_pct = min(
+            self.MAX_SINGLE_TRADE_RISK_PCT,
+            tier_risk_pct * regime_risk_scale,
+        )
+        target_risk_usd = account_equity_usd * effective_trade_risk_pct
         if max_risk_budget_usd is not None:
             target_risk_usd = min(target_risk_usd, max_risk_budget_usd)
         if target_risk_usd <= Decimal("0"):
@@ -881,8 +1127,8 @@ class Gate3RiskEngine:
         )
         effective_margin_cap = min(max_margin_per_trade, avail_margin)
         max_notional_usd = min(
-            self.MAX_LEVERAGE_MULTIPLIER * account_equity_usd,
-            self.MAX_LEVERAGE_MULTIPLIER * effective_margin_cap,
+            eff_max_leverage * account_equity_usd,
+            eff_max_leverage * effective_margin_cap,
         )
 
         notional_usd = min(target_risk_usd / sl_distance_pct, max_notional_usd)
@@ -910,7 +1156,7 @@ class Gate3RiskEngine:
             max_allowed_risk = target_risk_usd.quantize(
                 Decimal("0.01"), rounding=ROUND_DOWN
             )
-            margin_needed = scaled_notional / self.MAX_LEVERAGE_MULTIPLIER
+            margin_needed = scaled_notional / eff_max_leverage
 
             if (
                 scaled_notional >= self._hl_min_order_usd
@@ -942,6 +1188,45 @@ class Gate3RiskEngine:
             self._reject("ZERO_UNITS", "Rounded order units <= 0")
             return None
 
+        # BOLT v3.0 Partial-TP Runner Eligibility (`notional >= PARTIAL_TP_MIN_NOTIONAL_USD`)
+        partial_tp_eligible = notional_rounded >= self._partial_tp_min_notional_usd
+        if partial_tp_eligible and not is_mean_rev:
+            tp1_raw = (
+                entry_px + (self.PARTIAL_TP1_TRIGGER_R * delta_sl)
+                if anomaly.proposed_direction == SignalDirection.LONG
+                else entry_px - (self.PARTIAL_TP1_TRIGGER_R * delta_sl)
+            )
+            tp1_rounded = round_hyperliquid_price(tp1_raw, sz_decimals=resolved_sz_decimals)
+            if (
+                anomaly.proposed_direction == SignalDirection.LONG
+                and tp1_rounded > entry_px
+            ) or (
+                anomaly.proposed_direction == SignalDirection.SHORT
+                and Decimal("0") < tp1_rounded < entry_px
+            ):
+                tp_px = tp1_rounded
+        elif (
+            not partial_tp_eligible
+            and not is_mean_rev
+            and self._tp_sl_ratio == self.TP_SL_RATIO
+            and risk_regime_profile is not None
+        ):
+            # Small-notional fallback uses v2.2 2-stage stepped ratchet + fixed 2.2R TP
+            tp_small_raw = (
+                entry_px + (self.TP_SL_RATIO_SMALL_NOTIONAL * delta_sl)
+                if anomaly.proposed_direction == SignalDirection.LONG
+                else entry_px - (self.TP_SL_RATIO_SMALL_NOTIONAL * delta_sl)
+            )
+            tp_small = round_hyperliquid_price(tp_small_raw, sz_decimals=resolved_sz_decimals)
+            if (
+                anomaly.proposed_direction == SignalDirection.LONG
+                and tp_small > entry_px
+            ) or (
+                anomaly.proposed_direction == SignalDirection.SHORT
+                and Decimal("0") < tp_small < entry_px
+            ):
+                tp_px = tp_small
+
         return ApprovedOrderDTO(
             order_id=f"ord-hl-{uuid.uuid4().hex[:10]}",
             anomaly_id=anomaly.anomaly_id,
@@ -969,6 +1254,9 @@ class Gate3RiskEngine:
             macro_theme=extract_macro_theme(
                 VenueType.HYPERLIQUID, anomaly.symbol_or_market_id
             ),
+            risk_regime_mode=active_profile.mode.value,
+            partial_tp_eligible=partial_tp_eligible,
+            max_leverage_applied=eff_max_leverage,
         )
 
     def size_polymarket_order(
@@ -1433,6 +1721,99 @@ class Gate3RiskEngine:
         return None
 
     @classmethod
+    def compute_runner_chandelier_stop(
+        cls,
+        entry_price: Decimal,
+        current_price: Decimal,
+        runner_peak_price: Optional[Decimal],
+        current_stop_loss: Decimal,
+        initial_r_distance: Decimal,
+        atr_15m: Decimal,
+        direction: SignalDirection,
+        runner_atr_multiplier: Optional[Decimal] = None,
+        tight_atr_multiplier: Optional[Decimal] = None,
+        tight_trigger_r: Optional[Decimal] = None,
+        floor_lock_r: Optional[Decimal] = None,
+        sz_decimals: Optional[int] = None,
+    ) -> Tuple[Decimal, Optional[Decimal]]:
+        """
+        BOLT v3.0 Stage 3 Uncapped Runner ATR Chandelier Trailing Stop:
+        - Tracks `runner_peak_price` monotonically (highest for LONG, lowest for SHORT).
+        - Trails at `runner_peak_price -/+ (1.5 * ATR_15m)`, tightening to `1.1 * ATR_15m`
+          once runner excursion exceeds `+4.0R`.
+        - Never looser than the guaranteed profit floor (`entry +/- 0.25R`) and strictly monotonic
+          (only moves in the favorable direction).
+        Returns `(updated_runner_peak, new_stop_loss_or_none)`.
+        """
+        base_peak = (
+            runner_peak_price
+            if (runner_peak_price is not None and runner_peak_price.is_finite() and runner_peak_price > Decimal("0"))
+            else current_price
+        )
+        if direction == SignalDirection.LONG:
+            new_peak = max(base_peak, current_price)
+            favorable_peak = new_peak - entry_price
+        elif direction == SignalDirection.SHORT:
+            new_peak = min(base_peak, current_price)
+            favorable_peak = entry_price - new_peak
+        else:
+            return base_peak, None
+
+        if (
+            not entry_price.is_finite()
+            or not current_price.is_finite()
+            or not initial_r_distance.is_finite()
+            or not atr_15m.is_finite()
+            or initial_r_distance <= Decimal("0")
+            or atr_15m <= Decimal("0")
+        ):
+            return new_peak, None
+
+        mult_base = (
+            runner_atr_multiplier
+            if runner_atr_multiplier is not None
+            else cls.DEFAULT_RUNNER_ATR_MULTIPLIER
+        )
+        mult_tight = (
+            tight_atr_multiplier
+            if tight_atr_multiplier is not None
+            else cls.RUNNER_TIGHT_ATR_MULTIPLIER
+        )
+        trig_tight = (
+            tight_trigger_r if tight_trigger_r is not None else cls.RUNNER_TIGHT_TRIGGER_R
+        )
+        floor_r = floor_lock_r if floor_lock_r is not None else cls.RUNNER_FLOOR_LOCK_R
+
+        peak_r = favorable_peak / initial_r_distance
+        eff_mult = mult_tight if peak_r >= trig_tight else mult_base
+        trail_dist = eff_mult * atr_15m
+
+        if direction == SignalDirection.LONG:
+            floor_sl = entry_price + (floor_r * initial_r_distance)
+            raw_sl = max(floor_sl, new_peak - trail_dist)
+            rounded_sl = (
+                round_hyperliquid_price(raw_sl, sz_decimals=sz_decimals)
+                if sz_decimals is not None
+                else raw_sl.quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
+            )
+            if rounded_sl > current_stop_loss:
+                return new_peak, rounded_sl
+            return new_peak, None
+
+        floor_sl = entry_price - (floor_r * initial_r_distance)
+        raw_sl = min(floor_sl, new_peak + trail_dist)
+        if raw_sl <= Decimal("0"):
+            return new_peak, None
+        rounded_sl = (
+            round_hyperliquid_price(raw_sl, sz_decimals=sz_decimals)
+            if sz_decimals is not None
+            else raw_sl.quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
+        )
+        if rounded_sl < current_stop_loss:
+            return new_peak, rounded_sl
+        return new_peak, None
+
+    @classmethod
     def compute_trailing_stop_breakeven(
         cls,
         entry_price: Decimal,
@@ -1641,24 +2022,23 @@ class Gate3RiskEngine:
         unrealized_pnl_usd: Decimal = Decimal("0.0"),
         now_utc: Optional[datetime] = None,
         btc_regime: Optional[BtcMacroRegimeDTO] = None,
+        macro_radar_state: Optional[MacroRadarStateDTO] = None,
     ) -> Optional[ApprovedOrderDTO]:
         """
-        Full BOLT v2.2 Gate 3 pipeline:
-        1. Max concurrent slots & duplicate symbol guard
-        2. Adaptive BTC Macro Regime guard (blocks counter-trend MOMENTUM_BREAKOUT;
-           scales counter-trend MEAN_REVERSION_SQUEEZE to 0.5x risk)
-        3. Cross-Venue Macro Theme Correlation Lock (`CORR_LOCK`)
-        4. 70/30 Venue Capital Allocation Cap
-        5. Portfolio Total Open-Risk Cap (`4.5%` equity; down-scales if `>= 0.75%` room left,
-           drops with `PORTFOLIO_RISK_CAP_REACHED` otherwise)
-        6. Persistent 24h Circuit Breaker
-        7. Self-Calibrating TIER_3_HIGH Unlock (`closed_trades >= 20` & `mean_brier < 0.22`)
-        8. Volatility-Capped Venue Sizing (`HL_MAX_SL_DISTANCE_PCT`, `PM_MAX_ENTRY_PRICE`, `PM_MIN_RR_RATIO`)
+        Full BOLT v3.0 Gate 3 pipeline:
+        1. Max concurrent slots (default 5) & duplicate symbol guard
+        2. Adaptive BTC Macro Regime + Async AI Macro Radar guard
+        3. Net Directional Cap (max 3 concurrent same-direction positions) & PM Theme Lock
+        4. Venue Capital Allocation Cap (100% HL when ENABLE_POLYMARKET=false; 70/30 when enabled)
+        5. Persistent 8h Circuit Breaker (auto-re-entering in DEFENSE mode on recovery)
+        6. Anti-Martingale House-Money Risk Scaling (DEFENSE/BASE/BEAST_1/BEAST_2) & Dynamic Open-Risk Cap
+        7. Volatility-Capped Venue Sizing (`0.5% <= SL <= 4.0%`, `<= 3.5%` Engine C) & Partial-TP eligibility
         """
         self._reject("", "")
         equity = account_equity_usd
         avail_margin = available_margin_usd
-        if self._ledger_repo is not None and (equity is None or avail_margin is None):
+        peak_equity: Optional[Decimal] = None
+        if self._ledger_repo is not None:
             ledger = await self._ledger_repo.get_ledger(
                 default_initial_equity_usd=self._starting_daily_equity_usd
             )
@@ -1666,9 +2046,11 @@ class Gate3RiskEngine:
                 equity = ledger.equity_usd
             if avail_margin is None:
                 avail_margin = ledger.available_margin_usd
+            peak_equity = ledger.peak_equity_usd
 
         resolved_equity = equity if equity is not None else self._starting_daily_equity_usd
         resolved_margin = avail_margin if avail_margin is not None else resolved_equity
+        ref_now = now_utc or datetime.now(timezone.utc)
 
         def _emit_drop(drop_code: str, reason: str, extra: Optional[dict[str, Any]] = None) -> None:
             self._reject(drop_code, reason)
@@ -1688,7 +2070,7 @@ class Gate3RiskEngine:
                     ts_utc=now_utc,
                 )
 
-        # Defense-in-depth BTC Macro Regime guard for Hyperliquid
+        # Defense-in-depth BTC Macro Regime + AI Macro Radar guard for Hyperliquid
         regime_risk_scale = Decimal("1.00")
         if anomaly.venue == VenueType.HYPERLIQUID and btc_regime is not None:
             is_counter_bear = (
@@ -1710,6 +2092,25 @@ class Gate3RiskEngine:
                 if anomaly.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE:
                     regime_risk_scale = Decimal("0.50")
 
+        if anomaly.venue == VenueType.HYPERLIQUID and macro_radar_state is not None:
+            if macro_radar_state.macro_bias == MacroBias.PANIC:
+                if anomaly.strategy_type == StrategyType.MOMENTUM_BREAKOUT and anomaly.proposed_direction == SignalDirection.LONG:
+                    _emit_drop(
+                        "MACRO_PANIC_BLOCK",
+                        "Blocked HL LONG breakout during AI Radar PANIC regime",
+                        {"macro_bias": macro_radar_state.macro_bias.value},
+                    )
+                    return None
+                regime_risk_scale = min(regime_risk_scale, Decimal("0.50"))
+            elif (
+                macro_radar_state.macro_bias == MacroBias.RISK_OFF
+                and anomaly.strategy_type == StrategyType.MOMENTUM_BREAKOUT
+                and anomaly.proposed_direction == SignalDirection.LONG
+            ):
+                regime_risk_scale = min(regime_risk_scale, Decimal("0.75"))
+            if macro_radar_state.volatility_alert:
+                regime_risk_scale = min(regime_risk_scale, Decimal("0.85"))
+
         open_trades: list[TradeRecordDTO] = []
         closed_trades_count = 0
         if self._trade_repo is not None:
@@ -1719,6 +2120,38 @@ class Gate3RiskEngine:
                     closed_trades_count = await self._trade_repo.count_closed_trades(exclude_be=False)
                 except Exception:
                     closed_trades_count = 0
+
+            # BOLT v3.0.1 Daily Trade Frequency Ceiling (`MAX_DAILY_NEW_TRADES`)
+            if (
+                self._max_daily_new_trades is not None
+                and hasattr(self._trade_repo, "count_trades_opened_since")
+            ):
+                ref_dt = now_utc or datetime.now(timezone.utc)
+                utc_day_start = ref_dt.astimezone(timezone.utc).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                try:
+                    opened_today = await self._trade_repo.count_trades_opened_since(
+                        utc_day_start.isoformat()
+                    )
+                except Exception:
+                    opened_today = 0
+                if opened_today >= self._max_daily_new_trades:
+                    logger.info(
+                        "[VETO] Gate 3 blocked order for %s: daily trade cap reached (%d/%d)",
+                        anomaly.symbol_or_market_id,
+                        opened_today,
+                        self._max_daily_new_trades,
+                    )
+                    _emit_drop(
+                        "DAILY_TRADE_CAP",
+                        f"Daily new trades cap reached ({opened_today}/{self._max_daily_new_trades})",
+                        {
+                            "opened_today": opened_today,
+                            "max_daily_new_trades": self._max_daily_new_trades,
+                        },
+                    )
+                    return None
 
             if len(open_trades) >= self._max_concurrent_open_positions:
                 logger.info(
@@ -1747,7 +2180,7 @@ class Gate3RiskEngine:
                 _emit_drop("DUP_SYMBOL", "Duplicate/conflicting open position on symbol")
                 return None
 
-            # Resolve Polymarket direction before Correlation Lock check
+            # Resolve Polymarket direction before Correlation Lock / Net Directional Cap check
             resolved_dir = anomaly.proposed_direction
             if (
                 anomaly.venue == VenueType.POLYMARKET
@@ -1766,6 +2199,7 @@ class Gate3RiskEngine:
                 anomaly=anomaly,
                 open_trades=open_trades,
                 resolved_direction=resolved_dir,
+                max_same_direction_positions=self._max_same_direction_positions,
             )
             if not corr_ok:
                 logger.info(
@@ -1774,17 +2208,64 @@ class Gate3RiskEngine:
                     anomaly.venue.value,
                     corr_reason,
                 )
-                _emit_drop("CORR_LOCK", corr_reason)
+                drop_key = "DIR_CAP" if corr_reason.startswith("DIR_CAP") else "CORR_LOCK"
+                _emit_drop(drop_key, corr_reason)
                 return None
 
-        # Enforce 70% Hyperliquid / 30% Polymarket venue capital allocation cap
+        # Check Circuit Breaker first & detect automatic post-CB recovery into DEFENSE mode
+        cb_state = await self.check_circuit_breaker(
+            current_equity_usd=resolved_equity,
+            unrealized_pnl_usd=unrealized_pnl_usd,
+            now_utc=now_utc,
+        )
+        if cb_state.is_active:
+            logger.warning(
+                "[VETO] Gate 3 blocked order for %s due to active circuit breaker: %s",
+                anomaly.symbol_or_market_id,
+                cb_state.reason,
+            )
+            _emit_drop("CB_ACTIVE", f"Circuit breaker active: {cb_state.reason}")
+            return None
+
+        post_cb_defense = False
+        risk_state_now = await self._load_risk_state(
+            ref_now=ref_now,
+            current_equity_usd=resolved_equity,
+        )
+        if (
+            risk_state_now.circuit_breaker_until_utc is not None
+            and ref_now >= risk_state_now.circuit_breaker_until_utc
+            and (ref_now - risk_state_now.circuit_breaker_until_utc) <= timedelta(hours=24)
+        ):
+            # Re-enter in DEFENSE mode after an 8h CB lockout until a profitable trade closes post-CB
+            post_cb_defense = True
+            if self._trade_repo is not None:
+                try:
+                    post_cb_trades = await self._trade_repo.get_recent_closed_trades(
+                        limit=1,
+                        after_closed_at_utc_iso=risk_state_now.circuit_breaker_until_utc.isoformat(),
+                    )
+                    if post_cb_trades and post_cb_trades[0].realized_pnl_usd > Decimal("0"):
+                        post_cb_defense = False
+                except Exception:
+                    pass
+
+        risk_regime_profile = self.resolve_risk_regime_profile(
+            current_equity_usd=resolved_equity,
+            starting_equity_usd=self._starting_daily_equity_usd,
+            peak_equity_usd=peak_equity,
+            consecutive_losses=cb_state.consecutive_losses,
+            post_cb_defense=post_cb_defense,
+        )
+
+        # Enforce Venue Capital Allocation Cap (100% HL when PM disabled; 70/30 when PM enabled)
         venue_remaining_margin = self.compute_venue_remaining_allocation_usd(
             venue=anomaly.venue,
             account_equity_usd=resolved_equity,
             open_trades=open_trades,
         )
         min_venue_margin = (
-            (self._hl_min_order_usd / self.MAX_LEVERAGE_MULTIPLIER)
+            (self._hl_min_order_usd / risk_regime_profile.max_leverage)
             if anomaly.venue == VenueType.HYPERLIQUID
             else self.POLYMARKET_MIN_ORDER_USD
         )
@@ -1806,8 +2287,14 @@ class Gate3RiskEngine:
             )
             return None
 
-        # Enforce Portfolio Total Open-Risk Cap (MAX_PORTFOLIO_OPEN_RISK_PCT = 4.5% of equity)
-        max_portfolio_risk_usd = resolved_equity * self._max_portfolio_open_risk_pct
+        # Enforce Dynamic Portfolio Total Open-Risk Cap driven by active House-Money RiskRegimeMode
+        eff_portfolio_risk_cap_pct = (
+            min(self._max_portfolio_open_risk_pct, risk_regime_profile.max_portfolio_open_risk_pct)
+            if self._explicit_portfolio_risk_cap
+            and risk_regime_profile.mode == RiskRegimeMode.BASE
+            else risk_regime_profile.max_portfolio_open_risk_pct
+        )
+        max_portfolio_risk_usd = resolved_equity * eff_portfolio_risk_cap_pct
         current_open_risk_usd = self.compute_open_portfolio_risk_usd(open_trades)
         remaining_risk_budget_usd = max(
             Decimal("0.000000"), max_portfolio_risk_usd - current_open_risk_usd
@@ -1818,8 +2305,9 @@ class Gate3RiskEngine:
             and remaining_risk_budget_usd < min_partial_risk_usd
         ):
             reason = (
-                f"PORTFOLIO_RISK_CAP_REACHED (open=${current_open_risk_usd:.2f} / "
-                f"max=${max_portfolio_risk_usd:.2f}, rem=${remaining_risk_budget_usd:.2f})"
+                f"PORTFOLIO_RISK_CAP_REACHED [{risk_regime_profile.mode.value}] "
+                f"(open=${current_open_risk_usd:.2f} / max=${max_portfolio_risk_usd:.2f}, "
+                f"rem=${remaining_risk_budget_usd:.2f})"
             )
             logger.info("[VETO] Gate 3 blocked %s: %s", anomaly.symbol_or_market_id, reason)
             _emit_drop(
@@ -1828,25 +2316,12 @@ class Gate3RiskEngine:
                 {
                     "open_risk_usd": current_open_risk_usd,
                     "max_risk_usd": max_portfolio_risk_usd,
+                    "risk_regime_mode": risk_regime_profile.mode.value,
                 },
             )
             return None
 
         effective_available_margin = min(resolved_margin, venue_remaining_margin)
-
-        cb_state = await self.check_circuit_breaker(
-            current_equity_usd=resolved_equity,
-            unrealized_pnl_usd=unrealized_pnl_usd,
-            now_utc=now_utc,
-        )
-        if cb_state.is_active:
-            logger.warning(
-                "[VETO] Gate 3 blocked order for %s due to active circuit breaker: %s",
-                anomaly.symbol_or_market_id,
-                cb_state.reason,
-            )
-            _emit_drop("CB_ACTIVE", f"Circuit breaker active: {cb_state.reason}")
-            return None
 
         rolling_mean_brier: Optional[float] = None
         if self._brier_repo is not None:
@@ -1866,6 +2341,7 @@ class Gate3RiskEngine:
                 rolling_mean_brier=rolling_mean_brier,
                 max_risk_budget_usd=remaining_risk_budget_usd,
                 regime_risk_scale=regime_risk_scale,
+                risk_regime_profile=risk_regime_profile,
             )
         elif anomaly.venue == VenueType.POLYMARKET:
             order = self.size_polymarket_order(
@@ -1888,14 +2364,16 @@ class Gate3RiskEngine:
                     outcome="PASS",
                     direction=order.direction.value,
                     reason=(
-                        f"Sized ${order.position_size_usd} ({order.conviction_tier}, "
-                        f"risk=${order.risk_amount_usd})"
+                        f"Sized ${order.position_size_usd} [{risk_regime_profile.mode.value}] "
+                        f"({order.conviction_tier}, risk=${order.risk_amount_usd})"
                     ),
                     metrics={
                         "size_usd": order.position_size_usd,
                         "risk_usd": order.risk_amount_usd,
                         "ev_ratio": order.expected_value_ratio,
                         "tier": order.conviction_tier,
+                        "risk_regime_mode": risk_regime_profile.mode.value,
+                        "partial_tp_eligible": order.partial_tp_eligible,
                         "open_risk_usd": current_open_risk_usd + order.risk_amount_usd,
                         "max_risk_usd": max_portfolio_risk_usd,
                     },
@@ -1917,6 +2395,7 @@ class Gate3RiskEngine:
                     reason=f"{drop_code}: {drop_reason}",
                     metrics={
                         "drop_code": drop_code,
+                        "risk_regime_mode": risk_regime_profile.mode.value,
                         "equity_usd": resolved_equity,
                         "available_margin_usd": effective_available_margin,
                     },

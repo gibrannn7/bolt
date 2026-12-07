@@ -116,6 +116,15 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
         "HL_MIN_RVOL",
         "HL_MIN_OI_DELTA_1H",
         "HL_SL_ATR_MULTIPLIER",
+        "HL_MIN_ADX_15M",
+        "HL_REQUIRE_1H_EMA_TREND",
+        "HL_DONCHIAN_BREAKOUT_BARS",
+        "ENABLE_ENGINE_C",
+        "ENGINE_C_INTERVAL_HOURS",
+        "ENGINE_C_MIN_HOLD_HOURS",
+        "ENGINE_C_HOLD_TOP_K",
+        "ENGINE_C_MIN_ZSCORE_SPREAD",
+        "MAX_DAILY_NEW_TRADES",
         "TRAILING_BE_MULTIPLIER",
         "TRAILING_BE_MULTIPLIER_MEAN_REV",
         "DEEPSEEK_API_KEY",
@@ -151,13 +160,35 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
     assert settings.sqlite_db_path == "data/bolt.db"
     assert settings.db_path == "data/bolt.db"
     assert settings.reports_dir == "reports"
-    assert settings.hl_taker_fee_bps == Decimal("3.5")
+    assert settings.hl_taker_fee_bps == Decimal("4.5")
+    assert settings.hl_maker_fee_bps == Decimal("1.5")
+    assert settings.maker_first_enabled is True
+    assert settings.maker_timeout_seconds == pytest.approx(3.0)
     assert settings.hl_min_order_usd == Decimal("10.00")
     assert settings.hl_min_rvol == Decimal("2.2")
     assert settings.hl_min_oi_delta_1h == Decimal("0.018")
     assert settings.hl_sl_atr_multiplier == Decimal("2.4")
+    assert settings.hl_min_sl_distance_pct == Decimal("0.005")
     assert settings.hl_max_sl_distance_pct == Decimal("0.040")
-    assert settings.max_portfolio_open_risk_pct == Decimal("0.045")
+    assert settings.partial_tp_min_notional_usd == Decimal("24.00")
+    assert settings.runner_atr_multiplier == Decimal("1.5")
+    assert settings.max_portfolio_open_risk_pct == Decimal("0.060")
+    assert settings.max_concurrent_open_positions == 5
+    assert settings.max_same_direction_positions == 3
+    assert settings.circuit_breaker_hours == 8
+    assert settings.max_daily_drawdown_pct == Decimal("0.080")
+    assert settings.enable_polymarket is False
+    assert settings.legacy_sync_gate2_enabled is False
+    assert settings.enable_engine_c is False
+    assert settings.engine_c_interval_hours == 12
+    assert settings.engine_c_min_hold_hours == 24
+    assert settings.engine_c_hold_top_k == 5
+    assert settings.engine_c_min_zscore_spread == pytest.approx(1.0)
+    assert settings.max_daily_new_trades == 6
+    assert settings.hl_min_adx_15m == pytest.approx(25.0)
+    assert settings.hl_require_1h_ema_trend is True
+    assert settings.hl_donchian_breakout_bars == 20
+    assert settings.ai_radar_interval_minutes == 35
     assert settings.extreme_breakout_min_cooldown_minutes == 30
     assert settings.tp_sl_ratio == Decimal("2.0")
     assert settings.tp_sl_ratio_mean_rev == Decimal("1.6")

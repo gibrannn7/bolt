@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import logging
 from logging.handlers import RotatingFileHandler
 import signal
@@ -19,6 +20,7 @@ from src.domain.dtos import (
     AIVerificationResultDTO,
     AccountLedgerDTO,
     ApprovedOrderDTO,
+    MacroRadarStateDTO,
     MarketAnomalyDTO,
     RiskStateDTO,
     TradeRecordDTO,
@@ -31,6 +33,8 @@ from src.infrastructure.db.repositories import (
     AnomalyRepository,
     BrierRepository,
     FunnelMetricsRepository,
+    HazardBlacklistRepository,
+    MacroRadarRepository,
     OISnapshotRepository,
     PendingApprovalRepository,
     PolymarketSnapshotRepository,
@@ -43,7 +47,9 @@ from src.infrastructure.notifications.telegram_bot import TelegramBotC2
 from src.infrastructure.telemetry.event_bus import TelemetryEventBus
 from src.infrastructure.venues.hyperliquid_client import HyperliquidClient
 from src.infrastructure.venues.polymarket_client import PolymarketClient
-from src.use_cases.gate1_quant_filter import Gate1QuantFilter
+from src.use_cases.ai_radar_service import AiRadarService
+from src.use_cases.engine_c_cross_sectional import EngineCCrossSectional
+from src.use_cases.gate1_quant_filter import Gate1QuantFilter, calculate_atr_14
 from src.use_cases.gate2_ai_verifier import Gate2AIVerifier
 from src.use_cases.gate3_risk_engine import Gate3RiskEngine
 from src.use_cases.portfolio_manager import PortfolioManager
@@ -145,6 +151,8 @@ class BoltEngineOrchestrator:
         self.brier_repo = BrierRepository(self.db_client)
         self.pending_approval_repo = PendingApprovalRepository(self.db_client)
         self.funnel_metrics_repo = FunnelMetricsRepository(self.db_client)
+        self.hazard_repo = HazardBlacklistRepository(self.db_client)
+        self.macro_radar_repo = MacroRadarRepository(self.db_client)
 
         self.hl_client = HyperliquidClient(
             settings=self.settings,
@@ -168,12 +176,35 @@ class BoltEngineOrchestrator:
             max_events=self.settings.telemetry_max_events,
         )
 
+        self.ai_radar = AiRadarService(
+            llm_router=self.llm_router,
+            hazard_repo=self.hazard_repo,
+            macro_repo=self.macro_radar_repo,
+            telemetry_bus=self.telemetry_bus,
+            interval_minutes=self.settings.ai_radar_interval_minutes,
+        )
+        self.engine_c = EngineCCrossSectional(
+            hyperliquid_client=self.hl_client,
+            ai_radar=self.ai_radar,
+            telemetry_bus=self.telemetry_bus,
+            hl_sl_atr_multiplier=self.settings.hl_sl_atr_multiplier,
+            min_hold_hours=float(self.settings.engine_c_min_hold_hours),
+            hold_top_k=self.settings.engine_c_hold_top_k,
+            min_zscore_spread=self.settings.engine_c_min_zscore_spread,
+        )
+
         self.gate1 = Gate1QuantFilter(
             hyperliquid_client=self.hl_client,
             polymarket_client=self.pm_client,
             pm_snapshot_repo=self.pm_snapshot_repo,
             hl_min_rvol=self.settings.hl_min_rvol,
             hl_min_oi_delta_1h=self.settings.hl_min_oi_delta_1h,
+            hl_sl_atr_multiplier=self.settings.hl_sl_atr_multiplier,
+            hl_min_sl_distance_pct=self.settings.hl_min_sl_distance_pct,
+            hl_max_sl_distance_pct=self.settings.hl_max_sl_distance_pct,
+            hl_min_adx_15m=self.settings.hl_min_adx_15m,
+            hl_require_1h_ema_trend=self.settings.hl_require_1h_ema_trend,
+            hl_donchian_breakout_bars=self.settings.hl_donchian_breakout_bars,
             telemetry_bus=self.telemetry_bus,
         )
         self.gate2 = Gate2AIVerifier(
@@ -204,6 +235,7 @@ class BoltEngineOrchestrator:
             hyperliquid_allocation_pct=Decimal(str(self.settings.hyperliquid_allocation_pct)),
             polymarket_allocation_pct=Decimal(str(self.settings.polymarket_allocation_pct)),
             hl_sl_atr_multiplier=self.settings.hl_sl_atr_multiplier,
+            hl_min_sl_distance_pct=self.settings.hl_min_sl_distance_pct,
             hl_max_sl_distance_pct=self.settings.hl_max_sl_distance_pct,
             max_portfolio_open_risk_pct=self.settings.max_portfolio_open_risk_pct,
             pm_max_entry_price=self.settings.pm_max_entry_price,
@@ -216,6 +248,13 @@ class BoltEngineOrchestrator:
             tp_sl_ratio_mean_rev=self.settings.tp_sl_ratio_mean_rev,
             trailing_be_multiplier=self.settings.trailing_be_multiplier,
             trailing_be_multiplier_mean_rev=self.settings.trailing_be_multiplier_mean_rev,
+            partial_tp_min_notional_usd=self.settings.partial_tp_min_notional_usd,
+            runner_atr_multiplier=self.settings.runner_atr_multiplier,
+            circuit_breaker_hours=self.settings.circuit_breaker_hours,
+            max_daily_drawdown_pct=self.settings.max_daily_drawdown_pct,
+            max_same_direction_positions=self.settings.max_same_direction_positions,
+            max_daily_new_trades=self.settings.max_daily_new_trades,
+            enable_polymarket=self.settings.enable_polymarket,
             telemetry_bus=self.telemetry_bus,
         )
         self.portfolio = PortfolioManager(
@@ -229,6 +268,7 @@ class BoltEngineOrchestrator:
             hyperliquid_client=self.hl_client,
             polymarket_client=self.pm_client,
             telemetry_bus=self.telemetry_bus,
+            ai_radar=self.ai_radar,
         )
 
         async def _rule2_halt_handler(ref_now: datetime, reason: str) -> int:
@@ -364,6 +404,7 @@ class BoltEngineOrchestrator:
             default_equity_usd=ledger.equity_usd
         )
         await self.pending_approval_repo.expire_stale()
+        await self.ai_radar.load_from_storage()
         self._touch_heartbeat()
         self._initialized = True
         self._shutdown_done = False
@@ -374,12 +415,17 @@ class BoltEngineOrchestrator:
             else self.settings.xai_model
         )
         logger.info(
-            "[INFO] BOLT Engine initialized (mode=%s, db=%s, equity=$%.2f, search_model=%s, judge_model=%s)",
+            "[INFO] BOLT v3.0 Engine initialized (mode=%s, quant_first=%s, engine_c=%s, polymarket=%s, "
+            "maker_first=%s, db=%s, equity=$%.2f, radar_model=%s, search_model=%s)",
             self.settings.execution_mode.value,
+            not self.settings.legacy_sync_gate2_enabled,
+            self.settings.enable_engine_c,
+            self.settings.enable_polymarket,
+            self.settings.maker_first_enabled,
             self.settings.sqlite_db_path,
             ledger.equity_usd,
             active_search_model,
-            self.settings.gemini_decision_model,
+            active_search_model,
         )
 
     async def shutdown(self) -> None:
@@ -451,6 +497,8 @@ class BoltEngineOrchestrator:
             default_initial_equity_usd=self.settings.paper_initial_equity_usd
         )
         total = ledger.equity_usd
+        if not self.settings.enable_polymarket:
+            return total if venue == VenueType.HYPERLIQUID else Decimal("0.00")
         if venue == VenueType.HYPERLIQUID:
             return total * Decimal(str(self.settings.hyperliquid_allocation_pct))
         return total * Decimal(str(self.settings.polymarket_allocation_pct))
@@ -492,7 +540,13 @@ class BoltEngineOrchestrator:
         is enabled (non-fallback mode) or when `fetch_live_price_for_order` is injected.
         """
         custom_fetcher = "fetch_live_price_for_order" in self.__dict__
-        if not custom_fetcher and self.gate2.is_fallback_quant_only_mode():
+        if not custom_fetcher and (
+            self.gate2.is_fallback_quant_only_mode()
+            or (
+                getattr(self.llm_router, "_external_client", False)
+                and not getattr(self.hl_client, "_external_client", False)
+            )
+        ):
             return None
         return await self.fetch_live_price_for_order(order)
 
@@ -509,6 +563,7 @@ class BoltEngineOrchestrator:
             verification=verification,
             account_equity_usd=account_equity_usd,
             btc_regime=self.gate1.latest_btc_regime,
+            macro_radar_state=self.ai_radar.get_macro_state(now_utc=anomaly.timestamp_utc),
         )
         if approved_order is None:
             return None
@@ -580,6 +635,155 @@ class BoltEngineOrchestrator:
             )
         return approved_order
 
+    @staticmethod
+    def build_quant_first_verdict(
+        anomaly: MarketAnomalyDTO,
+        macro_state: Optional[MacroRadarStateDTO] = None,
+    ) -> AIVerificationResultDTO:
+        """
+        BOLT v3.0 Deterministic Quant-First Verdict (`<1ms`, zero blocking LLM calls).
+        Maps Gate 1 composite score (`0-100`) and cached Async AI Macro Radar bias
+        directly into an `AIVerificationResultDTO` for Gate 3 House-Money sizing.
+        """
+        score_f = float(anomaly.quant_composite_score)
+        effective_score = max(65.0, min(98.0, score_f if score_f > 0.0 else 75.0))
+        est_prob = round(min(0.62, max(0.42, 0.44 + ((effective_score - 65.0) / 35.0) * 0.16)), 4)
+        conf_int = int(round(effective_score))
+        if effective_score >= 85.0:
+            tier = "TIER_3_HIGH"
+            mult = Decimal("1.15")
+        elif effective_score >= 75.0:
+            tier = "TIER_2_FULL"
+            mult = Decimal("1.00")
+        else:
+            tier = "TIER_1_HALF"
+            mult = Decimal("0.85")
+        bias_label = macro_state.macro_bias.value if macro_state is not None else "NEUTRAL"
+        ev_r = round((est_prob * 2.0) - (1.0 - est_prob), 4)
+        return AIVerificationResultDTO(
+            anomaly_id=anomaly.anomaly_id,
+            primary_catalyst_summary=(
+                f"[QUANT_FIRST_V3] {anomaly.strategy_type.value} score={effective_score:.1f} "
+                f"radar={bias_label} (async hazard check clean)"
+            ),
+            source_timestamps_verified=True,
+            bull_thesis_score=conf_int,
+            red_team_flaws_detected=[],
+            red_team_veto=False,
+            red_team_penalty=0,
+            estimated_win_probability=est_prob,
+            final_confidence_score=conf_int,
+            ai_latency_ms=0,
+            ev_r=ev_r,
+            conviction_tier=tier,
+            risk_multiplier=mult,
+        )
+
+    async def _evaluate_candidate_fast_or_legacy(
+        self,
+        anomaly: MarketAnomalyDTO,
+    ) -> Tuple[AIVerificationResultDTO, bool]:
+        """
+        Routes candidates through either:
+        - BOLT v3.0 Quant-First Sub-Second Path (`LEGACY_SYNC_GATE2_ENABLED=false`, default):
+          checks `<1ms` Hazard Blacklist cache, constructs deterministic quant verdict,
+          persists audit rows asynchronously (non-paid), and skips blocking per-trade LLMs.
+        - Legacy Sync Gate-2 Path (`LEGACY_SYNC_GATE2_ENABLED=true`):
+          invokes the full DeepSeek + Gemini Step 2A/2B synchronous verifier.
+        """
+        if self.settings.legacy_sync_gate2_enabled:
+            return await self.gate2.verify_anomaly(anomaly)
+
+        t0 = time.perf_counter()
+        ref_now = anomaly.timestamp_utc
+        is_bl, bl_reason = self.ai_radar.is_symbol_blacklisted(
+            anomaly.symbol_or_market_id, now_utc=ref_now
+        )
+        macro_state = self.ai_radar.get_macro_state(now_utc=ref_now)
+        if is_bl:
+            veto_verdict = AIVerificationResultDTO(
+                anomaly_id=anomaly.anomaly_id,
+                primary_catalyst_summary=f"[HAZARD_BLACKLIST] {bl_reason}",
+                source_timestamps_verified=True,
+                bull_thesis_score=0,
+                red_team_flaws_detected=[str(bl_reason or "Hazard blacklist match")],
+                red_team_veto=True,
+                red_team_penalty=100,
+                estimated_win_probability=0.0,
+                final_confidence_score=0,
+                ai_latency_ms=max(0, int((time.perf_counter() - t0) * 1000)),
+                ev_r=-1.0,
+                conviction_tier="NONE",
+                risk_multiplier=Decimal("0.00"),
+            )
+            await self.anomaly_repo.save_anomaly(anomaly, passed_gate2=False)
+            await self.verification_repo.save_verification(
+                verification=veto_verdict,
+                raw_json_response=json.dumps(
+                    {
+                        "step2b_provider": "quant-first-v3-hazard-veto",
+                        "hazard_reason": bl_reason,
+                        "macro_bias": macro_state.macro_bias.value,
+                    }
+                ),
+                is_paid_call=False,
+                evaluated_at_utc=ref_now,
+                ai_latency_ms=veto_verdict.ai_latency_ms,
+            )
+            if self.telemetry_bus is not None:
+                self.telemetry_bus.emit(
+                    venue=anomaly.venue.value,
+                    symbol=anomaly.symbol_or_market_id,
+                    strategy=anomaly.strategy_type.value,
+                    stage="GATE2_AI",
+                    outcome="VETO",
+                    direction=anomaly.proposed_direction.value,
+                    reason=f"HAZARD_BLACKLIST (<1ms cache): {bl_reason}",
+                    metrics={"hazard_blacklist": True, "latency_ms": veto_verdict.ai_latency_ms},
+                    ts_utc=ref_now,
+                )
+            return veto_verdict, False
+
+        verdict = self.build_quant_first_verdict(anomaly, macro_state=macro_state)
+        latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
+        verdict = verdict.model_copy(update={"ai_latency_ms": latency_ms})
+        await self.anomaly_repo.save_anomaly(anomaly, passed_gate2=True)
+        await self.verification_repo.save_verification(
+            verification=verdict,
+            raw_json_response=json.dumps(
+                {
+                    "step2b_provider": "quant-first-v3",
+                    "macro_bias": macro_state.macro_bias.value,
+                    "volatility_alert": macro_state.volatility_alert,
+                    "quant_composite_score": float(anomaly.quant_composite_score),
+                }
+            ),
+            is_paid_call=False,
+            evaluated_at_utc=ref_now,
+            ai_latency_ms=latency_ms,
+        )
+        if self.telemetry_bus is not None:
+            self.telemetry_bus.emit(
+                venue=anomaly.venue.value,
+                symbol=anomaly.symbol_or_market_id,
+                strategy=anomaly.strategy_type.value,
+                stage="GATE2_AI",
+                outcome="PASS",
+                direction=anomaly.proposed_direction.value,
+                reason=(
+                    f"Radar clean ({macro_state.macro_bias.value}) | "
+                    f"Score={verdict.final_confidence_score} | {latency_ms}ms"
+                ),
+                metrics={
+                    "macro_bias": macro_state.macro_bias.value,
+                    "score": verdict.final_confidence_score,
+                    "latency_ms": latency_ms,
+                    "quant_first": True,
+                },
+                ts_utc=ref_now,
+            )
+        return verdict, True
+
     async def process_anomaly_through_funnel(
         self,
         anomaly: MarketAnomalyDTO,
@@ -602,7 +806,7 @@ class BoltEngineOrchestrator:
                 )
                 return None
 
-        verification, passed_gate2 = await self.gate2.verify_anomaly(anomaly)
+        verification, passed_gate2 = await self._evaluate_candidate_fast_or_legacy(anomaly)
         if not passed_gate2:
             await self._record_funnel_metrics(
                 now_utc=anomaly.timestamp_utc,
@@ -642,29 +846,30 @@ class BoltEngineOrchestrator:
                     now_utc=batch_now_utc,
                     btc_regime=self.gate1.latest_btc_regime,
                 )
-                zero_ai = [
-                    a for a in shielded if a.strategy_type == StrategyType.POLY_STRUCTURAL_ARB
-                ]
-                paid_ai = [
-                    a for a in shielded if a.strategy_type != StrategyType.POLY_STRUCTURAL_ARB
-                ]
-                if paid_ai and self._in_flight_ai_calls > 0:
-                    since_24h_iso = (batch_now_utc - timedelta(hours=24)).isoformat()
-                    calls_24h = await self.verification_repo.count_rolling_24h_ai_calls(
-                        since_utc_iso=since_24h_iso,
-                        exclude_fallback_quant_only=True,
-                    )
-                    headroom = max(
-                        0,
-                        int(self.settings.max_daily_ai_calls)
-                        - calls_24h
-                        - self._in_flight_ai_calls,
-                    )
-                    if len(paid_ai) > headroom:
-                        paid_ai = paid_ai[:headroom]
-                shielded = zero_ai + paid_ai
-                reserved_paid_slots = len(paid_ai)
-                self._in_flight_ai_calls += reserved_paid_slots
+                if self.settings.legacy_sync_gate2_enabled:
+                    zero_ai = [
+                        a for a in shielded if a.strategy_type == StrategyType.POLY_STRUCTURAL_ARB
+                    ]
+                    paid_ai = [
+                        a for a in shielded if a.strategy_type != StrategyType.POLY_STRUCTURAL_ARB
+                    ]
+                    if paid_ai and self._in_flight_ai_calls > 0:
+                        since_24h_iso = (batch_now_utc - timedelta(hours=24)).isoformat()
+                        calls_24h = await self.verification_repo.count_rolling_24h_ai_calls(
+                            since_utc_iso=since_24h_iso,
+                            exclude_fallback_quant_only=True,
+                        )
+                        headroom = max(
+                            0,
+                            int(self.settings.max_daily_ai_calls)
+                            - calls_24h
+                            - self._in_flight_ai_calls,
+                        )
+                        if len(paid_ai) > headroom:
+                            paid_ai = paid_ai[:headroom]
+                    shielded = zero_ai + paid_ai
+                    reserved_paid_slots = len(paid_ai)
+                    self._in_flight_ai_calls += reserved_paid_slots
 
                 blocked_count = max(0, len(anomalies) - len(shielded))
                 if blocked_count > 0:
@@ -676,18 +881,18 @@ class BoltEngineOrchestrator:
         if not shielded:
             return []
 
-        # Step 2: Parallel Gate-2 AI Verification bounded by Semaphore(3)
+        # Step 2: Sub-Second Quant-First Evaluation (or Parallel Legacy Sync Gate-2 if enabled)
         async def _eval_candidate(
             cand: MarketAnomalyDTO,
         ) -> Tuple[MarketAnomalyDTO, Optional[AIVerificationResultDTO], bool, float]:
             t0 = time.monotonic()
             async with self._gate2_semaphore:
                 try:
-                    verif, passed = await self.gate2.verify_anomaly(cand)
+                    verif, passed = await self._evaluate_candidate_fast_or_legacy(cand)
                     return cand, verif, passed, t0
                 except Exception as exc:
                     logger.error(
-                        "[ERROR] Parallel Gate 2 verification failed for %s: %s",
+                        "[ERROR] Candidate evaluation failed for %s: %s",
                         cand.symbol_or_market_id,
                         exc,
                     )
@@ -727,17 +932,82 @@ class BoltEngineOrchestrator:
                     approved_orders.append(order)
         return approved_orders
 
+    async def _get_top_hl_symbols_for_radar(self) -> List[str]:
+        try:
+            assets = await self.hl_client.fetch_meta_and_asset_ctxs()
+            eligible = [
+                a
+                for a in assets
+                if not EngineCCrossSectional.is_excluded_symbol(a.coin)
+                and a.day_ntl_vlm >= Decimal("2000000")
+            ]
+            eligible.sort(key=lambda a: a.day_ntl_vlm, reverse=True)
+            return [a.coin for a in eligible[:30]]
+        except Exception as exc:
+            logger.warning("[WARN] Failed fetching top HL symbols for AI Radar: %s", exc)
+            return ["BTC", "ETH", "SOL", "XRP", "DOGE", "SUI", "AVAX", "BNB"]
+
+    async def run_engine_c_rebalance_once(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> int:
+        """
+        Runs a single 4H Engine C (`CROSS_SECTIONAL_ROTATION`) rebalance:
+        1. Ranks top 30 liquid Hyperliquid perps (excluding stablecoins & blacklisted symbols).
+        2. Automatically closes any open Engine C legs that fell out of top/bottom quartile.
+        3. Feeds top 1-2 LONG and bottom 1-2 SHORT paired legs through the funnel.
+        """
+        if not self.settings.enable_engine_c:
+            return 0
+        ref_now = now_utc or datetime.now(timezone.utc)
+        anomalies, rankings = await self.engine_c.scan_rotation(now_utc=ref_now)
+
+        open_trades = await self.trade_repo.list_open_trades(venue=VenueType.HYPERLIQUID)
+        bl_syms = [e.symbol for e in self.ai_radar.get_active_blacklist(now_utc=ref_now)]
+        exits = EngineCCrossSectional.compute_rotation_exits(
+            open_trades=open_trades,
+            rankings=rankings,
+            blacklisted_symbols=bl_syms,
+            now_utc=ref_now,
+            min_hold_hours=float(self.settings.engine_c_min_hold_hours),
+            hold_top_k=self.settings.engine_c_hold_top_k,
+        )
+        if exits:
+            live_px_map: Dict[str, Decimal] = dict(self._latest_live_prices)
+            try:
+                for ctx in await self.hl_client.fetch_meta_and_asset_ctxs():
+                    live_px_map[ctx.coin] = (
+                        ctx.mid_px if ctx.mid_px > Decimal("0") else ctx.mark_px
+                    )
+            except Exception as exc:
+                logger.warning("[WARN] Engine C rotation exit price fetch failed: %s", exc)
+            async with self._funnel_lock:
+                for trade in exits:
+                    exit_px = live_px_map.get(trade.symbol_or_market_id) or trade.entry_price
+                    await self.portfolio.close_position_manually(
+                        trade=trade,
+                        exit_px=exit_px,
+                        close_reason="ROTATION_EXIT_RANK_DROP",
+                        now_utc=ref_now,
+                    )
+
+        if anomalies:
+            await self.process_anomalies_batch(anomalies)
+        return len(anomalies)
+
     async def run_single_scan_cycle(self) -> int:
         hl_anomalies = await self.gate1.scan_hyperliquid()
         await self._record_funnel_metrics(
             hl_scanned=self.gate1.last_hl_scanned_count,
             hl_passed_gate1=len(hl_anomalies),
         )
-        pm_anomalies = await self.gate1.scan_polymarket()
-        await self._record_funnel_metrics(
-            pm_scanned=self.gate1.last_pm_scanned_count,
-            pm_passed_gate1=len(pm_anomalies),
-        )
+        pm_anomalies: List[MarketAnomalyDTO] = []
+        if self.settings.enable_polymarket:
+            pm_anomalies = await self.gate1.scan_polymarket()
+            await self._record_funnel_metrics(
+                pm_scanned=self.gate1.last_pm_scanned_count,
+                pm_passed_gate1=len(pm_anomalies),
+            )
         all_anomalies = hl_anomalies + pm_anomalies
 
         await self.process_anomalies_batch(all_anomalies)
@@ -813,12 +1083,33 @@ class BoltEngineOrchestrator:
         pm_open_orders: Optional[List[Dict[str, Any]]] = None
 
         hl_open = [t for t in open_trades if t.venue == VenueType.HYPERLIQUID]
+        atr_by_symbol: Dict[str, Decimal] = {}
         if hl_open:
             hl_ctxs = await self.hl_client.fetch_meta_and_asset_ctxs()
             for ctx in hl_ctxs:
                 live_prices[ctx.coin] = (
                     ctx.mid_px if ctx.mid_px > Decimal("0") else ctx.mark_px
                 )
+
+            # Refresh 15m ATR for active uncapped Runners so Stage 3 Chandelier Trail uses live volatility
+            runner_coins = {t.symbol_or_market_id for t in hl_open if t.partial_tp_taken}
+            if runner_coins:
+                now_ms = int(time.time() * 1000)
+                start_ms = now_ms - 8 * 3_600_000
+                for coin in runner_coins:
+                    try:
+                        bars_15m = await self.hl_client.fetch_candles(
+                            coin=coin,
+                            interval="15m",
+                            start_time_ms=start_ms,
+                            end_time_ms=now_ms,
+                        )
+                        if len(bars_15m) >= 14:
+                            atr_val = calculate_atr_14(bars_15m, period=14)
+                            if atr_val > Decimal("0"):
+                                atr_by_symbol[coin] = atr_val
+                    except Exception as exc:
+                        logger.debug("[WARN] Runner 15m ATR fetch skipped for %s: %s", coin, exc)
 
             if any(t.execution_mode != ExecutionMode.PAPER for t in hl_open):
                 earliest_ms = min(int(t.opened_at_utc.timestamp() * 1000) for t in hl_open)
@@ -873,6 +1164,7 @@ class BoltEngineOrchestrator:
 
             await self.portfolio.reconcile_open_positions(
                 live_prices=live_prices,
+                atr_by_symbol=atr_by_symbol or None,
                 live_token_prices=pm_token_prices,
                 resolved_markets=resolved_markets,
                 hl_clearinghouse_state=hl_clearinghouse_state,
@@ -1183,6 +1475,28 @@ class BoltEngineOrchestrator:
                     logger.error("[ERROR] Digest scheduler loop error: %s", exc)
                 await _wait_or_stop(event, self.DIGEST_CHECK_INTERVAL_SEC)
 
+        async def _engine_c_loop() -> None:
+            interval_sec = max(1, int(self.settings.engine_c_interval_hours)) * 3600
+            while not event.is_set():
+                try:
+                    await self.run_engine_c_rebalance_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error("[ERROR] Engine C cross-sectional loop error: %s", exc)
+                await _wait_or_stop(event, interval_sec)
+
+        async def _ai_radar_loop() -> None:
+            try:
+                await self.ai_radar.run_forever(
+                    get_top_symbols=self._get_top_hl_symbols_for_radar,
+                    stop_event=event,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error("[ERROR] AI Radar background loop error: %s", exc)
+
         async def _telegram_loop() -> None:
             try:
                 await self.telegram_c2.poll_updates_forever(stop_event=event)
@@ -1193,11 +1507,15 @@ class BoltEngineOrchestrator:
 
         tasks = [
             asyncio.create_task(_hl_loop(), name="bolt-hl-loop"),
-            asyncio.create_task(_pm_loop(), name="bolt-pm-loop"),
+            asyncio.create_task(_ai_radar_loop(), name="bolt-ai-radar-loop"),
             asyncio.create_task(_reconcile_loop(), name="bolt-reconcile-loop"),
             asyncio.create_task(_digest_loop(), name="bolt-digest-loop"),
             asyncio.create_task(_telegram_loop(), name="bolt-telegram-loop"),
         ]
+        if self.settings.enable_engine_c:
+            tasks.append(asyncio.create_task(_engine_c_loop(), name="bolt-engine-c-loop"))
+        if self.settings.enable_polymarket:
+            tasks.append(asyncio.create_task(_pm_loop(), name="bolt-pm-loop"))
         try:
             await asyncio.gather(*tasks)
         except asyncio.CancelledError:

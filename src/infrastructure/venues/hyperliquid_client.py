@@ -13,7 +13,7 @@ from src.domain.dtos import (
     HyperliquidAssetContextDTO,
     OISnapshotDTO,
 )
-from src.domain.enums import ExecutionMode, SignalDirection
+from src.domain.enums import ExecutionMode, ExecutionOrderType, SignalDirection
 from src.domain.interfaces import (
     HyperliquidVenueAdapter,
     OISnapshotRepositoryProtocol,
@@ -261,6 +261,54 @@ class HyperliquidClient(HyperliquidVenueAdapter):
                 )
             )
         return results
+
+    async def fetch_l2_top_of_book(
+        self,
+        coin: str,
+    ) -> Optional[Dict[str, Decimal]]:
+        """
+        Fetches Hyperliquid L2 orderbook top-of-book (`{"type": "l2Book", "coin": coin}`).
+        Returns `{"best_bid", "best_ask", "bid_sz", "ask_sz", "spread"}` or `None` on failure.
+        Performs a single fast non-retrying POST so transient L2 errors never block execution.
+        """
+        if self._external_exchange and not self._external_client:
+            return None
+        try:
+            response = await self._client.post(
+                self._settings.hyperliquid_info_url,
+                json={"type": "l2Book", "coin": coin},
+                timeout=2.0,
+            )
+            if response.status_code != 200:
+                return None
+            data = response.json()
+            if not isinstance(data, dict):
+                return None
+            levels = data.get("levels")
+            if not isinstance(levels, list) or len(levels) < 2:
+                return None
+            bids = levels[0] if isinstance(levels[0], list) else []
+            asks = levels[1] if isinstance(levels[1], list) else []
+            if not bids or not asks:
+                return None
+            top_bid = bids[0] if isinstance(bids[0], dict) else {}
+            top_ask = asks[0] if isinstance(asks[0], dict) else {}
+            best_bid = safe_decimal(top_bid.get("px"), Decimal("-1"))
+            best_ask = safe_decimal(top_ask.get("px"), Decimal("-1"))
+            bid_sz = safe_decimal(top_bid.get("sz"), Decimal("0"))
+            ask_sz = safe_decimal(top_ask.get("sz"), Decimal("0"))
+            if best_bid <= Decimal("0") or best_ask <= Decimal("0") or best_ask < best_bid:
+                return None
+            return {
+                "best_bid": best_bid,
+                "best_ask": best_ask,
+                "bid_sz": bid_sz,
+                "ask_sz": ask_sz,
+                "spread": best_ask - best_bid,
+            }
+        except Exception as exc:
+            logger.debug("[WARN] Hyperliquid l2Book fetch failed for %s: %s", coin, exc)
+            return None
 
     async def fetch_candles(
         self,
@@ -603,17 +651,183 @@ class HyperliquidClient(HyperliquidVenueAdapter):
 
         exchange = self._get_or_create_exchange()
 
-        # 1. Enforce isolated 2x leverage before entry
+        # 1. Enforce isolated leverage before entry (bounded [2, 4] from dynamic House-Money regime)
+        target_leverage = max(2, min(4, int(order.max_leverage_applied)))
         lev_resp = await asyncio.to_thread(
             exchange.update_leverage,
-            2,
+            target_leverage,
             order.symbol_or_market_id,
             False,
         )
         if isinstance(lev_resp, dict) and lev_resp.get("status") not in (None, "ok"):
             raise RuntimeError(
-                f"[ERROR] Hyperliquid update_leverage(2x isolated) failed for {order.symbol_or_market_id}: {lev_resp}"
+                f"[ERROR] Hyperliquid update_leverage({target_leverage}x isolated) failed for {order.symbol_or_market_id}: {lev_resp}"
             )
+
+        sl_limit_px_dec = self._compute_sl_limit_price(
+            sl_trigger_px=sl_px_dec,
+            is_long=is_buy,
+            sz_decimals=resolved_sz_decimals,
+        )
+
+        # 1b. BOLT v3.0 Maker-First Post-Only (Alo) Attempt on L2 Top-of-Book (LIVE only)
+        if self._settings.maker_first_enabled and hasattr(exchange, "order"):
+            top_book = await self.fetch_l2_top_of_book(order.symbol_or_market_id)
+            if top_book is not None:
+                maker_px_raw = top_book["best_bid"] if is_buy else top_book["best_ask"]
+                maker_px_dec = round_hyperliquid_price(
+                    maker_px_raw, sz_decimals=resolved_sz_decimals
+                )
+                valid_maker_bracket = (
+                    (sl_px_dec < maker_px_dec < tp_px_dec)
+                    if is_buy
+                    else (tp_px_dec < maker_px_dec < sl_px_dec)
+                ) and (
+                    entry_px_dec > Decimal("0")
+                    and abs(maker_px_dec - entry_px_dec) / entry_px_dec <= Decimal("0.005")
+                )
+                if valid_maker_bracket:
+                    maker_cloid = generate_deterministic_cloid(order.order_id, "maker")
+                    try:
+                        maker_resp = await asyncio.to_thread(
+                            exchange.order,
+                            order.symbol_or_market_id,
+                            is_buy,
+                            rounded_sz,
+                            float(maker_px_dec),
+                            {"limit": {"tif": "Alo"}},
+                            False,
+                            self._to_sdk_cloid(maker_cloid),
+                        )
+                        maker_parsed = self._extract_statuses(maker_resp)
+                        m_st = maker_parsed[0] if maker_parsed else {"state": "error"}
+                        maker_filled_sz = Decimal("0")
+                        maker_avg_px = maker_px_dec
+                        maker_oid = str(m_st.get("oid") or "")
+
+                        if m_st["state"] == "filled":
+                            maker_filled_sz = m_st.get("total_sz", Decimal("0"))
+                            maker_avg_px = m_st.get("avg_px", maker_px_dec)
+                        elif m_st["state"] == "resting" and maker_oid:
+                            deadline = time.monotonic() + float(
+                                self._settings.maker_timeout_seconds
+                            )
+                            while time.monotonic() < deadline:
+                                await asyncio.sleep(0.5)
+                                open_orders = await self.fetch_open_orders()
+                                still_resting = any(
+                                    str(o.get("oid") or "") == maker_oid
+                                    for o in open_orders
+                                )
+                                if not still_resting:
+                                    break
+                            ch_after = await self.fetch_clearinghouse_state()
+                            for item in ch_after.get("assetPositions", []) or []:
+                                pos = item.get("position", {}) if isinstance(item, dict) else {}
+                                if str(pos.get("coin") or "") == order.symbol_or_market_id:
+                                    szi = safe_decimal(pos.get("szi"), Decimal("0"))
+                                    if (is_buy and szi > Decimal("0")) or (
+                                        not is_buy and szi < Decimal("0")
+                                    ):
+                                        maker_filled_sz = abs(szi)
+                                        epx = safe_decimal(pos.get("entryPx"), maker_px_dec)
+                                        if epx > Decimal("0"):
+                                            maker_avg_px = epx
+                                        break
+                            if maker_filled_sz < (rounded_sz_dec - quantum / Decimal("2")):
+                                try:
+                                    await self.cancel_order(
+                                        order.symbol_or_market_id,
+                                        maker_oid,
+                                        execution_mode=effective_mode,
+                                    )
+                                except Exception:
+                                    pass
+
+                        if maker_filled_sz >= (rounded_sz_dec - quantum / Decimal("2")):
+                            # Attach protective reduce-only SL & TP trigger legs immediately
+                            sl_cloid_m = generate_deterministic_cloid(order.order_id, "sl")
+                            tp_cloid_m = generate_deterministic_cloid(order.order_id, "tp")
+                            sl_res = await self.replace_stop_loss_trigger(
+                                symbol=order.symbol_or_market_id,
+                                is_long=is_buy,
+                                size=maker_filled_sz,
+                                new_stop_price=sl_px_dec,
+                                sz_decimals=resolved_sz_decimals,
+                                old_sl_order_id=None,
+                                order_id=order.order_id,
+                                execution_mode=effective_mode,
+                            )
+                            tp_oid_m: Optional[str] = None
+                            try:
+                                tp_sdk_resp = await asyncio.to_thread(
+                                    exchange.order,
+                                    order.symbol_or_market_id,
+                                    not is_buy,
+                                    float(maker_filled_sz),
+                                    float(tp_px_dec),
+                                    {
+                                        "trigger": {
+                                            "triggerPx": float(tp_px_dec),
+                                            "isMarket": True,
+                                            "tpsl": "tp",
+                                        }
+                                    },
+                                    True,
+                                    self._to_sdk_cloid(tp_cloid_m),
+                                )
+                                tp_p = self._extract_statuses(tp_sdk_resp)
+                                if tp_p and tp_p[0]["state"] != "error":
+                                    tp_oid_m = str(tp_p[0].get("oid") or "") or None
+                            except Exception as tp_exc:
+                                logger.warning(
+                                    "[WARN] Maker fill TP trigger attach failed for %s: %s",
+                                    order.symbol_or_market_id,
+                                    tp_exc,
+                                )
+                            logger.info(
+                                "[ORDER] LIVE MAKER (Alo) filled on HYPERLIQUID: %s %s filled=%s avg_px=%s oid=%s sl_oid=%s tp_oid=%s",
+                                order.direction.value,
+                                order.symbol_or_market_id,
+                                maker_filled_sz,
+                                maker_avg_px,
+                                maker_oid,
+                                sl_res.get("sl_order_id"),
+                                tp_oid_m,
+                            )
+                            return {
+                                "status": "ok",
+                                "mode": "LIVE",
+                                "execution_order_type": ExecutionOrderType.MAKER.value,
+                                "order_id": order.order_id,
+                                "exchange_order_id": maker_oid,
+                                "sl_order_id": sl_res.get("sl_order_id"),
+                                "tp_order_id": tp_oid_m,
+                                "cloid": maker_cloid,
+                                "symbol": order.symbol_or_market_id,
+                                "is_buy": is_buy,
+                                "size": float(maker_filled_sz),
+                                "filled_size": float(maker_filled_sz),
+                                "limit_px": float(maker_px_dec),
+                                "avg_px": float(maker_avg_px),
+                                "sdk_response": maker_resp,
+                            }
+                        elif maker_filled_sz > Decimal("0"):
+                            # Partial maker fill -> flatten before IOC fallback so size stays exact
+                            await self.close_position_market(
+                                symbol=order.symbol_or_market_id,
+                                is_long=is_buy,
+                                size=maker_filled_sz,
+                                reference_price=maker_avg_px,
+                                sz_decimals=resolved_sz_decimals,
+                                execution_mode=effective_mode,
+                            )
+                    except Exception as maker_exc:
+                        logger.warning(
+                            "[WARN] Maker-First Alo attempt on %s fell back to IOC: %s",
+                            order.symbol_or_market_id,
+                            maker_exc,
+                        )
 
         # 2. Refresh live reference price & apply bounded IOC entry (+0.35%/-0.35%) & SL (-3%/+3%) buffers
         ref_entry_px = await self._refresh_live_entry_price(
@@ -640,11 +854,6 @@ class HyperliquidClient(HyperliquidVenueAdapter):
                 f"[ERROR] Hyperliquid live IOC entry price {ioc_entry_px_dec} for {order.symbol_or_market_id} "
                 f"drifted outside bracket (SL={sl_px_dec}, TP={tp_px_dec}); aborting order"
             )
-        sl_limit_px_dec = self._compute_sl_limit_price(
-            sl_trigger_px=sl_px_dec,
-            is_long=is_buy,
-            sz_decimals=resolved_sz_decimals,
-        )
 
         # 3. Build deterministic 128-bit cloids & atomic 3-leg normalTpsl bracket
         entry_cloid_hex = generate_deterministic_cloid(order.order_id, "entry")
@@ -816,6 +1025,7 @@ class HyperliquidClient(HyperliquidVenueAdapter):
         return {
             "status": "ok",
             "mode": "LIVE",
+            "execution_order_type": ExecutionOrderType.TAKER_FALLBACK.value,
             "order_id": order.order_id,
             "exchange_order_id": entry_oid,
             "sl_order_id": sl_oid,

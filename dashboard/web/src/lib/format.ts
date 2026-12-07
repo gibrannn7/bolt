@@ -75,12 +75,31 @@ export function shortStrategy(strategy: string): string {
       return "MOMENTUM";
     case "MEAN_REVERSION_SQUEEZE":
       return "MEAN_REV";
+    case "CROSS_SECTIONAL_ROTATION":
+      return "ROTATION";
     case "POLY_EVENT_SNIPER":
       return "PM_SNIPER";
     case "POLY_STRUCTURAL_ARB":
       return "PM_ARB";
     default:
       return strategy;
+  }
+}
+
+export function shortEngineTag(strategy: string): string {
+  switch (strategy) {
+    case "MOMENTUM_BREAKOUT":
+      return "ENG-A";
+    case "MEAN_REVERSION_SQUEEZE":
+      return "ENG-B";
+    case "CROSS_SECTIONAL_ROTATION":
+      return "ENG-C";
+    case "POLY_STRUCTURAL_ARB":
+      return "PM-ARB";
+    case "POLY_EVENT_SNIPER":
+      return "PM-EVT";
+    default:
+      return "QUANT";
   }
 }
 

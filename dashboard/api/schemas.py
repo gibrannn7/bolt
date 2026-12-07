@@ -31,6 +31,18 @@ class BtcRegimeOverview(BaseModel):
     btc_24h_chg_pct: Optional[float] = None
 
 
+class AiRadarOverview(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    macro_bias: str = "NEUTRAL"
+    volatility_alert: bool = False
+    confidence_0_to_1: float = 0.5
+    blacklist_count: int = 0
+    blacklisted_symbols: List[str] = Field(default_factory=list)
+    summary: str = ""
+    updated_at_utc: Optional[str] = None
+
+
 class SummaryMetrics(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -49,14 +61,20 @@ class SummaryMetrics(BaseModel):
     losses: int
     closed_be_count: int = 0
     closed_tp_trail_count: int = 0
+    closed_tp_runner_count: int = 0
+    active_runners_count: int = 0
     win_rate_pct: float
     profit_factor: Optional[float] = None
     mean_brier_score: Optional[float] = None
     ai_calls_24h_used: int
     ai_calls_24h_cap: int
     portfolio_open_risk_usd: float = 0.0
-    portfolio_max_risk_usd: float = 4.5
+    portfolio_max_risk_usd: float = 6.0
+    peak_equity_usd: float = 100.0
+    risk_regime_mode: str = "BASE"
+    risk_regime_base_pct: float = 1.5
     btc_regime: BtcRegimeOverview = Field(default_factory=BtcRegimeOverview)
+    ai_radar: AiRadarOverview = Field(default_factory=AiRadarOverview)
     circuit_breaker_active: bool
     circuit_breaker_reason: str = ""
     circuit_breaker_until_utc: Optional[str] = None
@@ -138,6 +156,12 @@ class OpenPositionItem(BaseModel):
     mae_pct: float
     trailing_be_activated: bool
     ratchet_stage: int = 0
+    partial_tp_taken: bool = False
+    partial_tp_eligible: bool = False
+    realized_partial_pnl_usd: float = 0.0
+    runner_peak_price: Optional[float] = None
+    execution_order_type: str = "TAKER_FALLBACK"
+    risk_regime_mode: str = "BASE"
     conviction_tier: str = "TIER_2_FULL"
     risk_multiplier: float = 1.0
     opened_at_utc: str
@@ -167,6 +191,10 @@ class TransactionItem(BaseModel):
     mae_pct: float
     close_reason: Optional[str] = None
     conviction_tier: str = "NONE"
+    execution_order_type: str = "TAKER_FALLBACK"
+    partial_tp_taken: bool = False
+    realized_partial_pnl_usd: float = 0.0
+    risk_regime_mode: str = "BASE"
     opened_at_utc: str
     closed_at_utc: Optional[str] = None
 
@@ -238,15 +266,21 @@ class OverviewResponse(BaseModel):
     db_connected: bool
     circuit_breaker: CircuitBreakerOverview
     btc_regime: BtcRegimeOverview
+    ai_radar: AiRadarOverview = Field(default_factory=AiRadarOverview)
+    risk_regime_mode: str = "BASE"
+    risk_regime_base_pct: float = 1.5
     portfolio_open_risk_usd: float
     portfolio_max_risk_usd: float
     closed_be_count: int
     closed_tp_trail_count: int
+    closed_tp_runner_count: int = 0
+    active_runners_count: int = 0
     wins: int
     losses: int
     total_closed_trades: int
     win_rate_pct: float
     equity_usd: float
+    peak_equity_usd: float = 100.0
 
 
 class CandlePoint(BaseModel):
@@ -280,5 +314,11 @@ class PositionCandlesResponse(BaseModel):
     ratchet_step1_trigger_r: Optional[float] = None
     ratchet_step2_trigger_r: Optional[float] = None
     ratchet_stage: int = 0
+    partial_tp_taken: bool = False
+    partial_tp_eligible: bool = False
+    realized_partial_pnl_usd: float = 0.0
+    runner_peak_price: Optional[float] = None
+    tp1_partial_price: Optional[float] = None
+    execution_order_type: str = "TAKER_FALLBACK"
     opened_at_utc: str
     candles: List[CandlePoint] = Field(default_factory=list)

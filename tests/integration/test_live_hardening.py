@@ -28,6 +28,8 @@ def _make_live_settings(db_path: Path, mode: ExecutionMode) -> Settings:
         POLYMARKET_FUNDER_ADDRESS="0x2222222222222222222222222222222222222222",
         POLYMARKET_PRIVATE_KEY="0x" + "22" * 32,
         POLYMARKET_SIGNATURE_TYPE=1,
+        ENABLE_POLYMARKET=True,
+        PARTIAL_TP_MIN_NOTIONAL_USD=Decimal("999.00"),
     )
 
 
@@ -740,11 +742,11 @@ async def test_live_halt_and_rule2_drawdown_cancel_orders_and_flatten_exposure(
             assert len(still_open) == 1
             assert still_open[0].symbol_or_market_id == "ETH"
 
-            # Now allow close to succeed and trip Rule 2 drawdown (-6%) via check_circuit_breaker!
+            # Now allow close to succeed and trip Rule 2 drawdown (<= -8.0%) via check_circuit_breaker!
             mock_ex.fail_close = False
             orch._latest_live_prices = {"ETH": Decimal("2760.0")}
             cb2 = await orch.gate3.check_circuit_breaker(
-                unrealized_pnl_usd=Decimal("-6.00"),
+                unrealized_pnl_usd=Decimal("-8.00"),
                 now_utc=now_utc + timedelta(minutes=15),
             )
             assert cb2.is_active is True

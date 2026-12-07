@@ -1,79 +1,73 @@
-# BOLT: Quantitative Microstructure & Adversarial AI Trading Engine
+# BOLT: Quant-First All-Weather Hyperliquid Trading Engine
 
-# Architectural & Execution Blueprint (v2.2)
+# Architectural & Execution Blueprint (v3.0.1)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
-BOLT is an automated, capital-efficient quantitative trading and prediction engine designed to operate on lean infrastructure (Single Linux VPS, SQLite WAL, Python 3.12+). It targets two high-velocity liquidity venues:
+BOLT v3.0.1 is a walk-forward validated, capital-efficient quantitative perpetuals trading engine designed to operate on lean infrastructure (2vCPU / 2GB RAM Linux VPS, SQLite WAL, Python 3.12+). Active capital and engineering focus run **100% on Hyperliquid DEX Perpetuals** (`ENABLE_POLYMARKET=false` by default, keeping all mature Polymarket modules intact behind the feature flag):
 
-1. Primary Venue (70% Allocation): Hyperliquid DEX (Crypto Spot & Perpetuals Anomaly/Narrative Sniper).
-2. Secondary Venue (30% Allocation): Polymarket CLOB (Short-Horizon Event Mispricing Sniper, resolution under 72 hours).
+1. **Primary Venue (100% Allocation when `ENABLE_POLYMARKET=false`):** Hyperliquid DEX Perpetuals running calibrated Engine A (`MOMENTUM_BREAKOUT`) and Engine B (`MEAN_REVERSION_SQUEEZE`) by default, with Engine C (`CROSS_SECTIONAL_ROTATION`) preserved behind `ENABLE_ENGINE_C=false` after walk-forward attribution.
+2. **Legacy Secondary Venue (Preserved behind `ENABLE_POLYMARKET=false`):** Polymarket CLOB Short-Horizon Event Sniper & Structural Arbitrage (`70/30` split automatically restored if `ENABLE_POLYMARKET=true`).
 
 ### Core Engineering Rules
 
-- **Clean Architecture & SOLID Principles:** Strict separation between Domain Entities/DTOs, Use Cases (Quant Filters, Risk Engine), and Infrastructure Adapters (Hyperliquid SDK, Polymarket API, LLM Routers, SQLite, Telegram).
-- **Deterministic First, AI Second:** LLMs are strictly forbidden from making raw price predictions from OHLCV arrays or deciding position sizes. Mathematical microstructure filters (Gate 1) must filter out 95%+ of noise before any LLM API call (Gate 2) is triggered.
-- **Adversarial AI Validation:** Gate 2 uses a two-step adversarial prompt pipeline (Catalyst Extractor vs. Red-Team Prosecutor) to eliminate LLM sycophancy and confirmation bias.
-- **Hard-Coded Risk Guardrails:** Gate 3 enforces mathematical position sizing (ATR-based volatility sizing for Perps/Spot; Fractional Kelly for Prediction Markets) and an automated Daily Circuit Breaker.
-- **Code Standards:** Python 3.12+, strict type hints (`typing`), Pydantic v2 DTOs for all boundary data, asynchronous I/O (`asyncio`, `httpx`), and strictly ZERO emojis inside any source code, log messages, or configuration files.
+- **Clean Architecture & SOLID Principles:** Strict separation between Domain Entities/DTOs (`src/domain/`), Use Cases (`src/use_cases/`), and Infrastructure Adapters (`src/infrastructure/`).
+- **Quant-First Execution, Async AI Defense:** Pure deterministic quant engines execute in `<500ms` with zero synchronous LLM latency in the critical path (`LEGACY_SYNC_GATE2_ENABLED=false` default). DeepSeek-V4.1-Flash runs asynchronously out-of-band (`AiRadarService`, every `35` minutes) to populate a `<1ms` O(1) Hazard Blacklist and Macro Radar Bias.
+- **Asymmetric Upside & Anti-Martingale Risk:** Gate 3 pairs volatility-adjusted ATR sizing with Anti-Martingale House-Money scaling (`DEFENSE | BASE | BEAST_1 | BEAST_2`), Net Directional Cap (`<= 3`), 8-hour Circuit Breaker recovery into `DEFENSE`, Asymmetric 50% Partial-TP1 + Uncapped ATR Chandelier Runner, and Maker-First (`Alo`) execution.
+- **Code Standards:** Python 3.12+, strict type hints (`typing`), immutable Pydantic v2 DTOs (`frozen=True`), strict `Decimal` monetary arithmetic, asynchronous I/O (`asyncio`, `httpx`), and strictly ZERO emojis inside any source code, log messages, UI, or documentation files.
 
 ---
 
-## 2. HIGH-LEVEL ARCHITECTURE (THE 3-GATE FUNNEL)
+## 2. HIGH-LEVEL ARCHITECTURE (BOLT v3.0 QUANT-FIRST PIPELINE)
 
 ```text
-[Market Data Streams: Hyperliquid WS/REST + Polymarket Gamma/CLOB API]
-                                  |
-                                  v
-+-------------------------------------------------------------------+
-| GATE 1: MULTI-REGIME QUANT & MICROSTRUCTURE FILTER (Pure Python)  |
-| - HL Engine A (MOMENTUM_BREAKOUT): HTF EMA-50/200, Score >= 76/100|
-|   Vol>=$2M, RVOL>=2.2x, OI_1h>=+1.8%, CLV>=0.65, |VWAP_z|<=2.4    |
-| - HL Engine B (MEAN_REVERSION_SQUEEZE): Vol>=$3M, RVOL>=1.4x,     |
-|   |VWAP_z|>=2.0, RSI-14<=24/>=76, CLV>=0.58, funding or OI<=+2.0% |
-| - PM Mode 1 (POLY_STRUCTURAL_ARB): ask_yes+ask_no < 0.985, >=$50  |
-| - PM Mode 2 (POLY_EVENT_SNIPER): Non-sports/vanity, 6h-72h, >=$50k|
-+-------------------------------------------------------------------+
-                                  | (Only top 2% multi-regime setups)
-                                  v
-+-------------------------------------------------------------------+
-| 4-LAYER PRE-GATE-2 COST, PACING & ANTI-SPAM SHIELD ($0 Cost)      |
-| 1. Margin, Open-Symbol & Circuit Breaker Guard (Avail>=$10, < 3)  |
-| 2. 90m Routine + Hard 30m/Same-Candle Anti-Spam Lock on Breakouts |
-| 3. Top-K Ranking per Scan (Normalized HL & PM Priority Score, K=2)|
-| 4. Adaptive Quota: 3/hr, 30/24h (6 reserve); PM Arb bypasses ($0) |
-+-------------------------------------------------------------------+
-                                  |
-                                  v
-+-------------------------------------------------------------------+
-| GATE 2: DUAL-TRACK AI + EPISODIC MEMORY + EV CONVICTION TIERS     |
-| - POLY_STRUCTURAL_ARB: Deterministic $0-AI bypass (P_win=0.99)    |
-| - Episodic Memory: <= 900 chars of last 5 closed trades injected  |
-| - Explicit CLV: raw_clv_0_to_1 + directional_close_strength_0_to_1|
-| - Step 2A (DeepSeek-V4.1-Flash `deepseek-flash`, <= 2 tools):     |
-|   Track A HL Minefield/Hazard Audit; Track B PM <= 180m Catalyst  |
-| - Step 2B (Gemini Decision-1 Free Tier $0 / deepseek-flash FB):   |
-|   EV tiers (0.5x/1.0x/1.25x), Hard Veto trap>=0.40; NO HL news    |
-|   freshness veto when catalyst_found==False                       |
-+-------------------------------------------------------------------+
-                                  | (Passes Tier 1/2/3 & Veto==False)
-                                  v
-+-------------------------------------------------------------------+
-| GATE 3: DYNAMIC CONVICTION RISK ENGINE, TIME-STOP & CIRCUIT BREAKER|
-| - Hyperliquid: 2% base risk * multiplier (0.5x/1.0x/1.25x), 2.4ATR|
-| - Engine A TP 2.0R (+1.80R BE); Engine B min(1.6R,VWAP) (+1.25RBE)|
-| - 18h Stagnation Time-Stop closes HL trades in [-0.30R, +0.40R]   |
-| - Polymarket: Quarter-Kelly (min edge 0.06) + <=5%/leg Arb sizing |
-+-------------------------------------------------------------------+
-                                  |
-                                  v
-+-------------------------------------------------------------------+
-| EXECUTION, 30-DAY BACKTESTER & TELEMETRY LAYER                    |
-| - Modes: PAPER | SEMI_AUTO | FULL_AUTO + scripts/backtest.py      |
-| - Persist state to SQLite (WAL mode) & rotating logs (logs/)      |
-| - Immediate per-trade Telegram Open/Close alerts & C2 commands    |
-| - Automated Weekly/Monthly performance digests + CSV sendDocument |
-+-------------------------------------------------------------------+
+[Hyperliquid Info REST: 15m/1h Candles, metaAndAssetCtxs, L2 Book, Funding]
+                                   |
+        +--------------------------+--------------------------+
+        |                                                     |
+        v                                                     v
++---------------------------------------------+   +---------------------------------+
+| 3-ENGINE QUANT PORTFOLIO (Pure Python)      |   | ASYNC AI HAZARD & MACRO RADAR   |
+| - Engine A (MOMENTUM_BREAKOUT, 5m):         |   | (Out-of-Band, every 35m)        |
+|   HTF EMA-50/200, Vol>=$2M, RVOL>=2.2x,     |   | - DeepSeek-Flash web_search +   |
+|   OI_1h>=+1.8%, CLV>=0.65, |VWAP_z|<=2.4,   |   |   web_fetch hazard/macro audit  |
+|   BTC 4H Regime bonus/penalty, Score>=76    |   | - Persists hazard_blacklist     |
+| - Engine B (MEAN_REVERSION_SQUEEZE, 5m):    |   |   (6h-24h TTL) & macro_radar    |
+|   Vol>=$3M, RVOL>=1.4x, |VWAP_z|>=2.0,      |   | - O(1) <1ms memory lookup;      |
+|   RSI-14<=24/>=76, CLV>=0.65, crowded fund  |   |   zero-blocking fallback on err |
+| - Engine C (CROSS_SECTIONAL_ROTATION, 4h):  |   +----------------+----------------+
+|   Top-30 liquid HL perps, 60/25/15 factors, |                    |
+|   Top LONG / Bottom SHORT, SL<=3.5%, 4h rot |                    |
++----------------------+----------------------+                    |
+                       +---------------------+---------------------+
+                                             v
++-----------------------------------------------------------------------------+
+| PRE-EXECUTION SHIELD & QUANT-FIRST FAST PATH (<500ms, $0 Sync AI Cost)      |
+| - <1ms Hazard Blacklist veto (`HAZARD_BLACKLIST`), BTC counter-trend block  |
+| - Volatility Bounds: SL < 0.5% (`TIGHT_SL`) or > 4.0% (`WIDE_SL`) rejected  |
+| - Legacy sync Gate 2 preserved behind `LEGACY_SYNC_GATE2_ENABLED=false`     |
++-----------------------------------------------------------------------------+
+                                             |
+                                             v
++-----------------------------------------------------------------------------+
+| GATE 3: HOUSE-MONEY RISK ENGINE, NET DIR CAP & ASYMMETRIC RUNNER            |
+| - Regimes: DEFENSE(1.0%/2.0x) | BASE(1.5%/2.5x) | BEAST_1(2.0%/3.0x) |      |
+|   BEAST_2(2.5%/3.5x), hard single-trade clamp <= 2.75% equity               |
+| - Max 5 open positions, Net Directional Cap <= 3 same dir (`DIR_CAP`),      |
+|   8h Circuit Breaker / -8.0% daily DD -> auto-reentry in DEFENSE mode       |
+| - Partial-TP1 + Runner (notional >= $24): +1.20R->+0.12R, +1.80R 50% harvest|
+|   + SL->+0.25R, Stage 3 ATR Chandelier 1.5*ATR (1.1*ATR > +4R) -> RUNNER    |
+| - Fallback (< $24 notional): v2.2 2-stage stepped ratchet + fixed 2.2R TP   |
++-----------------------------------------------------------------------------+
+                                             |
+                                             v
++-----------------------------------------------------------------------------+
+| MAKER-FIRST EXECUTION, 90-DAY BACKTESTER & READ-ONLY DASHBOARD v3.0         |
+| - LIVE: Post-Only (`Alo`) on L2 top-of-book (1.5 bps), 3s -> cancel + IOC   |
+| - PAPER: Realistic L2 passive maker simulation (1.5 bps, $0 slippage)       |
+| - Multi-regime backtester (`scripts/backtest_v3.py`), SQLite WAL, Telegram  |
+| - Read-Only Dashboard Sidecar (`192m` RAM, `./data:/app/data:ro`)           |
++-----------------------------------------------------------------------------+
 ```
 
 ---
@@ -700,3 +694,63 @@ BOLT v2.2 preserves the mature 3-gate funnel, SQLite WAL persistence, zero-block
 1. Export the final v2.0 audit report (`docker compose exec bolt python scripts/export_audit_report.py --db data/bolt.db --out reports/bolt_v20_baseline_final.csv`).
 2. Stop both containers (`docker compose down`) and archive the baseline ledger (`mkdir -p data/archive_v20 && mv data/bolt.db* data/telemetry_events.jsonl data/archive_v20/`), or leave `data/bolt.db` in place for automatic backward-compatible SQLite column migration.
 3. Pull BOLT v2.2 (`git pull`), add the v2.2 guardrail defaults from `.env.example` into `.env`, and rebuild/start both containers (`docker compose up -d --build`).
+
+---
+
+## 11. BOLT v3.0 SPECIFICATION — QUANT-FIRST ALL-WEATHER HYPERLIQUID BEAST
+
+BOLT v3.0 shifts **100% of active capital to Hyperliquid Perpetuals** (`ENABLE_POLYMARKET=false`, preserving all Polymarket modules intact behind the flag) and decouples LLM latency completely from the execution critical path (`LEGACY_SYNC_GATE2_ENABLED=false`).
+
+### 11.1 Asynchronous AI Hazard Blacklist & Macro Radar (`src/use_cases/ai_radar_service.py`)
+
+- Runs out-of-band on startup and every `AI_RADAR_INTERVAL_MINUTES` (default `35m`) using `DeepSeekRouter.scan_macro_and_hazards(...)` with rolling 24h Cost Shield cap (`48/24h`).
+- Persists two SQLite WAL tables:
+  - `hazard_blacklist(symbol PRIMARY KEY, reason, severity, created_at_utc, expires_at_utc)`: blocks exploits, delistings, and emergency token hazards for `6h-24h` TTL with automatic expiry and `<1ms` O(1) in-memory shield lookups (`HAZARD_BLACKLIST`).
+  - `macro_radar_state(id=1, macro_bias, volatility_alert, confidence_0_to_1, summary, source_model, updated_at_utc)`: emits `RISK_ON | NEUTRAL | RISK_OFF | PANIC`. Degrades cleanly to `NEUTRAL` if state is older than `6` hours or on API failure/timeout.
+
+### 11.2 3-Engine Multi-Strategy Hyperliquid Suite
+
+1. **Engine A (`MOMENTUM_BREAKOUT`, 5m scan):** Retains HTF EMA-50/EMA-200 alignment and adds BTC 4H Macro Regime alignment bonus (`+5 pts`) / counter-trend penalty (`-12 pts`) inside `compute_momentum_composite_score(...)`. Enforces `HL_MIN_SL_DISTANCE_PCT=0.005` (`0.5%`) and `HL_MAX_SL_DISTANCE_PCT=0.040` (`4.0%`) in Pre-Execution Shield and Gate 3.
+2. **Engine B (`MEAN_REVERSION_SQUEEZE`, 5m scan):** Tightens reversal close confirmation to `MIN_MEAN_REV_CLV_RATIO=0.65` with funding-crowding / stalling-OI safeguards.
+3. **Engine C (`CROSS_SECTIONAL_ROTATION`, 4H cycle — `src/use_cases/engine_c_cross_sectional.py`):** Ranks top 30 liquid Hyperliquid perpetuals (excluding stablecoins and active Hazard Blacklist symbols) via cross-sectional z-scores: `60%` risk-adjusted multi-horizon momentum (`24h`/`72h`), `25%` OI/4h volume liquidity expansion, `15%` funding carry edge. Emits paired Top 1-2 `LONG` and Bottom 1-2 `SHORT` legs (`SL <= 3.5%`) and closes open Engine C legs automatically when they drop out of their top/bottom quartile (or enter the Hazard Blacklist) on a 4H rebalance.
+
+### 11.3 Anti-Martingale House-Money Scaling & Portfolio Guardrails
+
+- **Dynamic Equity Regimes (`Gate3RiskEngine.resolve_risk_regime_profile`):**
+  - `DEFENSE` (equity `< 95%` start, peak DD `>= 6%`, loss streak `>= 2`, or post-CB recovery): `1.00%` risk/trade, `4.0%` max open portfolio risk, `2.0x` max leverage.
+  - `BASE` (normal band): `1.50%` risk/trade, `6.0%` max open portfolio risk, `2.5x` max leverage.
+  - `BEAST_1` (`> +5%` equity, DD `< 4%`, streak `0`): `2.00%` risk/trade, `7.5%` max open portfolio risk, `3.0x` max leverage.
+  - `BEAST_2` (`> +15%` equity, DD `< 3%`, streak `0`): `2.50%` risk/trade, `8.5%` max open portfolio risk, `3.5x` max leverage.
+  - Quant score fine-multiplier (`0.85x` / `1.00x` / `1.15x`) with an absolute single-trade risk ceiling strictly `<= 2.75%` equity.
+- **Portfolio Concurrency & Cooldowns:** `MAX_CONCURRENT_OPEN_POSITIONS=5`, `MAX_SAME_DIRECTION_POSITIONS=3` (`DIR_CAP`, allowing paired opposite-direction Engine C legs), `CIRCUIT_BREAKER_HOURS=8` (auto-reentry in `DEFENSE`), `MAX_DAILY_DRAWDOWN_PCT=0.080` (`-8.0%`).
+
+### 11.4 Asymmetric 50% Partial-TP1 + Uncapped ATR Chandelier Runner
+
+- **Notional `>= PARTIAL_TP_MIN_NOTIONAL_USD` (`$24.00`, non-Mean-Reversion):**
+  - Stage 1 (`+1.20R`): Ratchets SL to `+0.12R` (`ratchet_stage=1`).
+  - Stage 2 (`+1.80R`): Executes 50% partial close (`PARTIAL_TP1_FILLED`), credits realized partial PnL to `account_ledger` and releases 50% locked margin atomically, moves SL to `+0.25R` (`ratchet_stage=2`), sets `partial_tp_taken=1`, and activates the uncapped Runner.
+  - Stage 3 (Uncapped Runner): Updates `runner_peak_price` and trails SL monotonically behind peak by `1.5 * ATR_15m` (`RUNNER_ATR_MULTIPLIER=1.5`), tightening to `1.1 * ATR_15m` once unrealized profit exceeds `+4.0R`, floored at `+0.25R`. Exits cleanly as `OrderStatus.CLOSED_TP_RUNNER` (`TRAILING_RUNNER_HIT`, Brier `actual_outcome=1`) with exact zero-double-count equity reconciliation.
+- **Notional `< $24.00`:** Preserves the v2.2 2-stage stepped ratchet SL + fixed `2.2R` TP fallback.
+
+### 11.5 Maker-First Execution (`Alo`) & Multi-Regime Backtester (`scripts/backtest_v3.py`)
+
+- **LIVE Mode (`HyperliquidClient.place_order`):** Probes L2 top-of-book (`fetch_l2_top_of_book`, single fast non-retrying POST) and submits Post-Only `{"limit": {"tif": "Alo"}}` (`1.5 bps` maker fee). If resting past `MAKER_TIMEOUT_SECONDS=3.0`, cancels cleanly and falls back to the atomic IOC `normalTpsl` bracket (`4.5 bps` taker fee).
+- **PAPER Mode:** Simulates passive L2 maker fills (`1.5 bps` fee, `$0` spread slippage) with strict bracket and drift validation, falling back to `TAKER_FALLBACK` (`4.5 bps` + half-spread slippage) if top-of-book jumps adversely `> 0.15%`.
+- **SQLite Backward-Compatible Migrations:** Adds `account_ledger.peak_equity_usd` and 7 new `trades` columns (`partial_tp_taken`, `initial_position_units`, `realized_partial_pnl_usd`, `runner_peak_price`, `entry_atr_15m`, `execution_order_type`, `risk_regime_mode`), plus `hazard_blacklist` and `macro_radar_state` tables automatically on startup.
+- **Dashboard v3.0 Sidecar:** Exposes `risk_regime_mode` and `ai_radar` on `/api/v1/overview`, runner/maker fields on `/api/v1/snapshot`, and `tp1_partial_price` / `runner_peak_price` overlays on `/api/v1/positions/{order_id}/candles` + `PositionChartDrawer.tsx` inside the existing `192m` RAM read-only container.
+
+### 11.6 BOLT v3.0.1 Strategy Alpha Calibration & Walk-Forward Validation
+
+Forensic per-engine attribution on live Hyperliquid historical data (`49.9` days across 12 coins: `BTC, ETH, SOL, XRP, DOGE, SUI, NEAR, BCH, BNB, AVAX, JUP, LTC`) identified three structural leaks in uncalibrated v3.0 (`-22.68%`, `PF 0.880`, `499` trades) and resolved them with textbook, non-overfit CTA rules validated chronologically across 60% In-Sample (`30.0d`) and 40% unseen Out-of-Sample (`20.0d`):
+
+1. **Engine A Chop & Late-Chasing Elimination (`src/use_cases/gate1_quant_filter.py`):**
+   - Fetches `72h` (`288` closed 15m bars = `72` 1H + `18` 4H bars) in a single REST call per candidate with zero extra API overhead.
+   - Adds closed-candle Wilder `ADX-14 >= 25.0` (`HL_MIN_ADX_15M=25.0`), higher-timeframe `1H EMA20 > EMA50` (`<` for SHORT) plus `4H EMA20` 3-bar slope guard (`HL_REQUIRE_1H_EMA_TREND=true`), and 20-bar Donchian structure breakout confirmation (`HL_DONCHIAN_BREAKOUT_BARS=20`), turning Engine A independently profitable in both IS (`PF 1.200`) and OOS (`PF 1.339`, Payoff `1.925x`, Full `PF 1.241`).
+2. **Engine B Real Hyperliquid Funding Calibration:**
+   - Hyperliquid's baseline neutral funding caps at `+0.125 bps/hr` (`0.0000125/hr`), so the legacy `0.00003/hr` floor silenced all squeezes. Recalibrating `MIN_MEAN_REV_CROWDED_FUNDING_HOURLY` to `0.000010` (`0.10 bps/hr`) unlocked Engine B with `75.0%` WR, `PF 7.267`, `+0.809R` expectancy across live `fundingHistory`.
+3. **Engine C Anti-Churn Hardening & Opt-In Default (`ENABLE_ENGINE_C=false`):**
+   - Upgraded `EngineCCrossSectional` to `ENGINE_C_INTERVAL_HOURS=12`, `ENGINE_C_MIN_HOLD_HOURS=24`, `ENGINE_C_HOLD_TOP_K=5` hysteresis, `ENGINE_C_MIN_ZSCORE_SPREAD=1.0`, and exempted Engine C + active runners from the 18h momentum stagnation stop. Because standalone Engine C still yielded OOS `PF < 1.0` (`0.885`, Full `PF 0.867`), `ENABLE_ENGINE_C` defaults to `false` to protect portfolio alpha.
+4. **Daily Trade Frequency Ceiling (`MAX_DAILY_NEW_TRADES=6`):**
+   - `TradeRepository.count_trades_opened_since(...)` and `Gate3RiskEngine` enforce a hard ceiling of `6` newly opened trades per UTC calendar day (`DAILY_TRADE_CAP`), cutting total trade churn from `10.0/day` down to `2.5/day`.
+5. **Rate-Limit-Polite Live Backtester & Walk-Forward Gate (`scripts/backtest_v3.py`):**
+   - Single-semaphore polite `candleSnapshot` + `fundingHistory` loader fetches all 12 coins (including `LTC`) with zero HTTP 429s and outputs Full-Period (`v3.0.1 Maker-First`: `+18.75%`, `PF 1.304`, `Payoff 1.522x`, `Exp +0.161R`, `DD 15.27%`, `Sharpe 2.68`), Walk-Forward (`IS +8.84% / PF 1.252`, `OOS +10.25% / PF 1.416 / DD 10.86%`), and Per-Engine Attribution tables.

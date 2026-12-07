@@ -6,6 +6,7 @@ import {
   formatPct,
   formatPrice,
   formatUsd,
+  shortEngineTag,
   shortStrategy,
   shortSymbol,
 } from "../lib/format";
@@ -111,6 +112,17 @@ export const PositionChartDrawer: React.FC<PositionChartDrawerProps> = ({
   const step2Px = data?.ratchet_step2_price ?? null;
   const step1R = data?.ratchet_step1_trigger_r ?? 1.25;
   const step2R = data?.ratchet_step2_trigger_r ?? 1.6;
+  const isRunnerActive = Boolean(position.partial_tp_taken || data?.partial_tp_taken);
+  const isPartialEligible = Boolean(
+    position.partial_tp_eligible || data?.partial_tp_eligible || isRunnerActive
+  );
+  const partialLockedPnl =
+    position.realized_partial_pnl_usd ?? data?.realized_partial_pnl_usd ?? 0;
+  const runnerPeakPx =
+    position.runner_peak_price ?? data?.runner_peak_price ?? null;
+  const tp1PartialPx = data?.tp1_partial_price ?? (isPartialEligible ? tpPx : null);
+  const execOrderType =
+    position.execution_order_type ?? data?.execution_order_type ?? "TAKER_FALLBACK";
   const liveMarkPx = live?.markPrice ?? null;
 
   // SVG chart dimensions (viewBox coordinates)
@@ -128,7 +140,10 @@ export const PositionChartDrawer: React.FC<PositionChartDrawerProps> = ({
     data?.chart_mode === "BINARY_BRACKET" || position.venue === "POLYMARKET";
 
   const priceDomain = useMemo(() => {
-    const vals: number[] = [entryPx, activeSl, tpPx];
+    const vals: number[] = [entryPx, activeSl];
+    if (!isRunnerActive && tpPx > 0) vals.push(tpPx);
+    if (tp1PartialPx !== null && tp1PartialPx > 0) vals.push(tp1PartialPx);
+    if (runnerPeakPx !== null && runnerPeakPx > 0) vals.push(runnerPeakPx);
     if (step1Px !== null && step1Px > 0) vals.push(step1Px);
     if (step2Px !== null && step2Px > 0) vals.push(step2Px);
     if (liveMarkPx !== null && liveMarkPx > 0) vals.push(liveMarkPx);
@@ -149,7 +164,19 @@ export const PositionChartDrawer: React.FC<PositionChartDrawerProps> = ({
     }
     if (hi <= lo) hi = lo + 1;
     return { min: lo, max: hi };
-  }, [candles, entryPx, activeSl, tpPx, step1Px, step2Px, liveMarkPx, isBinaryBracket]);
+  }, [
+    candles,
+    entryPx,
+    activeSl,
+    tpPx,
+    tp1PartialPx,
+    runnerPeakPx,
+    isRunnerActive,
+    step1Px,
+    step2Px,
+    liveMarkPx,
+    isBinaryBracket,
+  ]);
 
   const yOf = (px: number): number => {
     const frac = (px - priceDomain.min) / (priceDomain.max - priceDomain.min);
@@ -178,14 +205,38 @@ export const PositionChartDrawer: React.FC<PositionChartDrawerProps> = ({
       dash?: string;
       solidPill?: boolean;
       width?: number;
-    }> = [
-      {
+    }> = [];
+
+    if (isRunnerActive) {
+      if (runnerPeakPx !== null && runnerPeakPx > 0) {
+        raw.push({
+          key: "PEAK",
+          label: "PEAK",
+          price: runnerPeakPx,
+          color: "#10B981",
+          dash: "3 2",
+          width: 1.2,
+        });
+      }
+    } else if (isPartialEligible && !isBinaryBracket && tp1PartialPx !== null && tp1PartialPx > 0) {
+      raw.push({
+        key: "TP1",
+        label: "TP1 1.8R",
+        price: tp1PartialPx,
+        color: "#10B981",
+        dash: "5 3",
+      });
+    } else {
+      raw.push({
         key: "TP",
         label: "TP",
         price: tpPx,
         color: "#10B981",
         dash: "5 3",
-      },
+      });
+    }
+
+    raw.push(
       {
         key: "ENT",
         label: "ENT",
@@ -195,13 +246,21 @@ export const PositionChartDrawer: React.FC<PositionChartDrawerProps> = ({
       },
       {
         key: "SL",
-        label: ratchetStage >= 2 ? "SL S2" : ratchetStage === 1 ? "SL BE" : "SL",
+        label: isRunnerActive
+          ? "ATR SL"
+          : ratchetStage >= 2
+          ? "SL S2"
+          : ratchetStage === 1
+          ? "SL BE"
+          : "SL",
         price: activeSl,
-        color: ratchetStage >= 2 ? "#10B981" : "#EF4444",
-        dash: "5 3",
-      },
-    ];
-    if (!isBinaryBracket && step2Px !== null && step2Px > 0) {
+        color: isRunnerActive || ratchetStage >= 2 ? "#10B981" : "#EF4444",
+        dash: isRunnerActive ? "4 2" : "5 3",
+        width: isRunnerActive ? 1.3 : 1,
+      }
+    );
+
+    if (!isBinaryBracket && !isRunnerActive && !isPartialEligible && step2Px !== null && step2Px > 0) {
       raw.push({
         key: "R2",
         label: `+${step2R}R`,
@@ -210,10 +269,10 @@ export const PositionChartDrawer: React.FC<PositionChartDrawerProps> = ({
         dash: "2 3",
       });
     }
-    if (!isBinaryBracket && step1Px !== null && step1Px > 0) {
+    if (!isBinaryBracket && !isRunnerActive && step1Px !== null && step1Px > 0) {
       raw.push({
         key: "R1",
-        label: `+${step1R}R`,
+        label: isPartialEligible ? "+1.2R" : `+${step1R}R`,
         price: step1Px,
         color: "#D97706",
         dash: "2 3",
@@ -238,6 +297,10 @@ export const PositionChartDrawer: React.FC<PositionChartDrawerProps> = ({
     return raw.map((item) => ({ ...item, y: yOf(item.price) }));
   }, [
     tpPx,
+    tp1PartialPx,
+    runnerPeakPx,
+    isRunnerActive,
+    isPartialEligible,
     entryPx,
     activeSl,
     step1Px,
@@ -303,10 +366,26 @@ export const PositionChartDrawer: React.FC<PositionChartDrawerProps> = ({
             <span className="font-semibold text-[#E6EDF3]">
               {shortSymbol(position.symbol, 22)}
             </span>
+            <span className="px-1.5 py-0.25 text-[9px] border border-[#30363D] bg-[#0A0C0F] text-[#E6EDF3] rounded-[2px]">
+              {shortEngineTag(position.strategy)}
+            </span>
             <span className="text-[10px] text-[#848D97]">
               {shortStrategy(position.strategy)}
             </span>
-            {ratchetStage >= 2 ? (
+            <span
+              className={`px-1.5 py-0.25 text-[9px] border rounded-[2px] ${
+                execOrderType === "MAKER"
+                  ? "border-[#10B981]/50 bg-[#10B981]/10 text-[#10B981]"
+                  : "border-[#222832] bg-[#0A0C0F] text-[#848D97]"
+              }`}
+            >
+              {execOrderType === "MAKER" ? "MAKER" : "TAKER"}
+            </span>
+            {isRunnerActive ? (
+              <span className="px-1.5 py-0.25 text-[9px] border border-[#10B981]/70 bg-[#10B981]/15 text-[#10B981] rounded-[2px] tabular-nums">
+                RUNNER ACTIVE (50% LOCKED {formatUsd(partialLockedPnl, true)})
+              </span>
+            ) : ratchetStage >= 2 ? (
               <span className="px-1.5 py-0.25 text-[9px] border border-[#10B981]/60 bg-[#10B981]/15 text-[#10B981] rounded-[2px]">
                 RATCHET S2
               </span>
@@ -574,9 +653,17 @@ export const PositionChartDrawer: React.FC<PositionChartDrawerProps> = ({
           {/* Structured Price Level Legend */}
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
             <div className="px-2.5 py-2 bg-[#0A0C0F] border border-[#222832] rounded-[2px]">
-              <div className="text-[9px] uppercase text-[#848D97]">TP TARGET</div>
+              <div className="text-[9px] uppercase text-[#848D97]">
+                {isRunnerActive
+                  ? "RUNNER PEAK (UNCAPPED)"
+                  : isPartialEligible
+                  ? "TP1 PARTIAL (50% @ +1.8R)"
+                  : "TP TARGET"}
+              </div>
               <div className="text-[#10B981] font-semibold">
-                {formatPrice(tpPx)}
+                {isRunnerActive
+                  ? formatPrice(runnerPeakPx ?? tpPx)
+                  : formatPrice(tp1PartialPx ?? tpPx)}
               </div>
             </div>
             <div className="px-2.5 py-2 bg-[#0A0C0F] border border-[#222832] rounded-[2px]">
@@ -587,11 +674,15 @@ export const PositionChartDrawer: React.FC<PositionChartDrawerProps> = ({
             </div>
             <div className="px-2.5 py-2 bg-[#0A0C0F] border border-[#222832] rounded-[2px]">
               <div className="text-[9px] uppercase text-[#848D97]">
-                ACTIVE SL {ratchetStage > 0 ? `(STAGE ${ratchetStage})` : ""}
+                {isRunnerActive
+                  ? "ATR CHANDELIER TRAIL SL"
+                  : `ACTIVE SL ${ratchetStage > 0 ? `(STAGE ${ratchetStage})` : ""}`}
               </div>
               <div
                 className={`font-semibold ${
-                  ratchetStage >= 2 ? "text-[#10B981]" : "text-[#EF4444]"
+                  isRunnerActive || ratchetStage >= 2
+                    ? "text-[#10B981]"
+                    : "text-[#EF4444]"
                 }`}
               >
                 {formatPrice(activeSl)}

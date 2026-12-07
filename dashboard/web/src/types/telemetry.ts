@@ -4,6 +4,16 @@ export interface BtcRegimeOverview {
   btc_24h_chg_pct: number | null;
 }
 
+export interface AiRadarOverview {
+  macro_bias: "RISK_ON" | "NEUTRAL" | "RISK_OFF" | "PANIC" | string;
+  volatility_alert: boolean;
+  confidence_0_to_1: number;
+  blacklist_count: number;
+  blacklisted_symbols: string[];
+  summary: string;
+  updated_at_utc: string | null;
+}
+
 export interface SummaryMetrics {
   equity_usd: number;
   starting_equity_usd: number;
@@ -20,6 +30,8 @@ export interface SummaryMetrics {
   losses: number;
   closed_be_count?: number;
   closed_tp_trail_count?: number;
+  closed_tp_runner_count?: number;
+  active_runners_count?: number;
   win_rate_pct: number;
   profit_factor: number | null;
   mean_brier_score: number | null;
@@ -27,7 +39,11 @@ export interface SummaryMetrics {
   ai_calls_24h_cap: number;
   portfolio_open_risk_usd?: number;
   portfolio_max_risk_usd?: number;
+  peak_equity_usd?: number;
+  risk_regime_mode?: "DEFENSE" | "BASE" | "BEAST_1" | "BEAST_2" | string;
+  risk_regime_base_pct?: number;
   btc_regime?: BtcRegimeOverview;
+  ai_radar?: AiRadarOverview;
   circuit_breaker_active: boolean;
   circuit_breaker_reason: string;
   circuit_breaker_until_utc: string | null;
@@ -99,6 +115,12 @@ export interface OpenPositionItem {
   mae_pct: number;
   trailing_be_activated: boolean;
   ratchet_stage?: number;
+  partial_tp_taken?: boolean;
+  partial_tp_eligible?: boolean;
+  realized_partial_pnl_usd?: number;
+  runner_peak_price?: number | null;
+  execution_order_type?: string;
+  risk_regime_mode?: string;
   conviction_tier: string;
   risk_multiplier: number;
   opened_at_utc: string;
@@ -126,6 +148,10 @@ export interface TransactionItem {
   mae_pct: number;
   close_reason: string | null;
   conviction_tier: string;
+  execution_order_type?: string;
+  partial_tp_taken?: boolean;
+  realized_partial_pnl_usd?: number;
+  risk_regime_mode?: string;
   opened_at_utc: string;
   closed_at_utc: string | null;
 }
@@ -259,6 +285,12 @@ export interface PositionCandlesResponse {
   ratchet_step1_trigger_r: number | null;
   ratchet_step2_trigger_r: number | null;
   ratchet_stage: number;
+  partial_tp_taken?: boolean;
+  partial_tp_eligible?: boolean;
+  realized_partial_pnl_usd?: number;
+  runner_peak_price?: number | null;
+  tp1_partial_price?: number | null;
+  execution_order_type?: string;
   opened_at_utc: string;
   candles: CandlePoint[];
 }

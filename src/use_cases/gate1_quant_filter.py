@@ -6,7 +6,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from src.domain.dtos import (
@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 _FIFTEEN_MIN_MS: int = 900_000
 _MIN_FORMING_ELAPSED_MS: int = 180_000
 _ONE_DAY_MS: int = 86_400_000
-_HTF_LOOKBACK_MS: int = 60 * 3_600_000  # 60h = 240 closed 15m bars for EMA-200 warmup
+_HTF_LOOKBACK_MS: int = 72 * 3_600_000  # 72h = 288 closed 15m bars (72 1H + 18 4H bars)
 
 _PM_SPORTS_NOISE_RE = re.compile(
     r"(?i)(?:"
@@ -571,7 +571,149 @@ def evaluate_btc_macro_regime(
     return True
 
 
+_ONE_HOUR_MS: int = 3_600_000
 _FOUR_HOUR_MS: int = 4 * 3_600_000
+
+
+def calculate_adx_14(candles: Sequence[CandleDTO], period: int = 14) -> Optional[float]:
+    """
+    Computes closed-candle Wilder ADX-14 trend strength indicator (`0.0 - 100.0`).
+    Returns `None` when fewer than `2 * period + 1` (29) candles are provided.
+    """
+    if len(candles) < (2 * period + 1):
+        return None
+    ordered = sorted(candles, key=lambda c: c.timestamp_open_ms)
+    highs = np.asarray([float(c.high) for c in ordered], dtype=np.float64)
+    lows = np.asarray([float(c.low) for c in ordered], dtype=np.float64)
+    closes = np.asarray([float(c.close) for c in ordered], dtype=np.float64)
+    if not (
+        np.all(np.isfinite(highs))
+        and np.all(np.isfinite(lows))
+        and np.all(np.isfinite(closes))
+    ):
+        return None
+
+    prev_c = np.roll(closes, 1)
+    prev_c[0] = closes[0]
+    tr = np.maximum(highs - lows, np.maximum(np.abs(highs - prev_c), np.abs(lows - prev_c)))
+    up_move = np.diff(highs)
+    down_move = -np.diff(lows)
+    plus_dm = np.where((up_move > down_move) & (up_move > 0.0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0.0), down_move, 0.0)
+    tr_d = tr[1:]
+    if len(tr_d) < 2 * period:
+        return None
+
+    sm_tr = float(np.sum(tr_d[:period]))
+    sm_pdm = float(np.sum(plus_dm[:period]))
+    sm_mdm = float(np.sum(minus_dm[:period]))
+    dx_vals: List[float] = []
+    adx_cur: Optional[float] = None
+    for i in range(period, len(tr_d)):
+        if i > period:
+            sm_tr = sm_tr - (sm_tr / float(period)) + float(tr_d[i])
+            sm_pdm = sm_pdm - (sm_pdm / float(period)) + float(plus_dm[i])
+            sm_mdm = sm_mdm - (sm_mdm / float(period)) + float(minus_dm[i])
+        pdi = (100.0 * sm_pdm / sm_tr) if sm_tr > 1e-12 else 0.0
+        mdi = (100.0 * sm_mdm / sm_tr) if sm_tr > 1e-12 else 0.0
+        denom = pdi + mdi
+        dx = (100.0 * abs(pdi - mdi) / denom) if denom > 1e-12 else 0.0
+        dx_vals.append(dx)
+        if len(dx_vals) == period:
+            adx_cur = float(np.mean(dx_vals))
+        elif len(dx_vals) > period and adx_cur is not None:
+            adx_cur = ((adx_cur * float(period - 1)) + dx) / float(period)
+    return round(adx_cur, 2) if (adx_cur is not None and math.isfinite(adx_cur)) else None
+
+
+def aggregate_15m_to_1h_candles(candles_15m: Sequence[CandleDTO]) -> List[CandleDTO]:
+    """
+    Aggregates ordered 15m candles into UTC-aligned 1h candles without any extra REST calls.
+    """
+    if not candles_15m:
+        return []
+    ordered = sorted(candles_15m, key=lambda c: c.timestamp_open_ms)
+    buckets: Dict[int, List[CandleDTO]] = {}
+    for c in ordered:
+        b_open = (c.timestamp_open_ms // _ONE_HOUR_MS) * _ONE_HOUR_MS
+        buckets.setdefault(b_open, []).append(c)
+    out: List[CandleDTO] = []
+    for b_open in sorted(buckets.keys()):
+        grp = buckets[b_open]
+        out.append(
+            CandleDTO(
+                timestamp_open_ms=b_open,
+                timestamp_close_ms=b_open + _ONE_HOUR_MS,
+                symbol=grp[0].symbol,
+                interval="1h",
+                open=grp[0].open,
+                high=max(c.high for c in grp),
+                low=min(c.low for c in grp),
+                close=grp[-1].close,
+                volume=sum((c.volume for c in grp), Decimal("0")),
+                num_trades=sum(c.num_trades for c in grp),
+            )
+        )
+    return out
+
+
+def check_htf_1h_4h_trend_alignment(
+    closed_candles_15m: Sequence[CandleDTO],
+) -> Tuple[bool, bool, bool]:
+    """
+    Checks higher-timeframe 1H EMA20/EMA50 alignment plus 4H EMA20 3-bar slope guard
+    purely from closed 15m candles (zero extra REST calls).
+    Returns `(ready, long_ok, short_ok)`.
+    """
+    bars_1h = aggregate_15m_to_1h_candles(closed_candles_15m)
+    if len(bars_1h) < 51:
+        return False, False, False
+    closes_1h = [c.close for c in bars_1h]
+    ema20_1h = calculate_ema_series(closes_1h, 20)
+    ema50_1h = calculate_ema_series(closes_1h, 50)
+    if ema20_1h.size == 0 or ema50_1h.size == 0:
+        return False, False, False
+    e20 = float(ema20_1h[-1])
+    e50 = float(ema50_1h[-1])
+    if not (math.isfinite(e20) and math.isfinite(e50)):
+        return False, False, False
+    long_ok = e20 > e50
+    short_ok = e20 < e50
+
+    bars_4h = aggregate_1h_to_4h_candles(bars_1h)
+    if len(bars_4h) >= 4:
+        ema20_4h = calculate_ema_series([c.close for c in bars_4h], 20)
+        if ema20_4h.size >= 4:
+            e4_now = float(ema20_4h[-1])
+            e4_prev = float(ema20_4h[-4])
+            if math.isfinite(e4_now) and math.isfinite(e4_prev) and e4_prev > 0.0:
+                slope_4h = (e4_now - e4_prev) / e4_prev
+                if slope_4h < -0.010:
+                    long_ok = False
+                if slope_4h > 0.010:
+                    short_ok = False
+    return True, long_ok, short_ok
+
+
+def check_donchian_breakout(
+    closed_candles: Sequence[CandleDTO],
+    direction: SignalDirection,
+    lookback: int = 20,
+) -> bool:
+    """
+    Confirms the closed trigger candle breaks outside the prior `lookback`-bar Donchian channel
+    (`close > max(high[-lookback-1:-1])` for LONG; `close < min(low[-lookback-1:-1])` for SHORT).
+    """
+    if lookback <= 0 or len(closed_candles) <= lookback:
+        return True
+    ordered = sorted(closed_candles, key=lambda c: c.timestamp_open_ms)
+    trigger = ordered[-1]
+    prior = ordered[-(lookback + 1) : -1]
+    if direction == SignalDirection.LONG:
+        return trigger.close > max(c.high for c in prior)
+    if direction == SignalDirection.SHORT:
+        return trigger.close < min(c.low for c in prior)
+    return False
 
 
 def aggregate_1h_to_4h_candles(candles_1h: Sequence[CandleDTO]) -> List[CandleDTO]:
@@ -733,11 +875,14 @@ class Gate1QuantFilter:
     MIN_MEAN_REV_24H_VOLUME_USD: Decimal = Decimal("3000000")
     MIN_MEAN_REV_RVOL_RATIO: float = 1.4
     MIN_MEAN_REV_ABS_VWAP_ZSCORE: float = 2.0
-    MIN_MEAN_REV_CLV_RATIO: float = 0.58
-    MIN_MEAN_REV_CROWDED_FUNDING_HOURLY: float = 0.00003
+    MIN_MEAN_REV_CLV_RATIO: float = 0.65
+    MIN_MEAN_REV_CROWDED_FUNDING_HOURLY: float = 0.000010
     MAX_MEAN_REV_OI_DELTA_1H_PCT: float = 0.02
     MEAN_REV_LONG_MAX_RSI: float = 24.0
     MEAN_REV_SHORT_MIN_RSI: float = 76.0
+    MIN_HL_SL_DISTANCE_PCT: Decimal = Decimal("0.005")
+    MAX_HL_SL_DISTANCE_PCT: Decimal = Decimal("0.040")
+    DEFAULT_HL_SL_ATR_MULTIPLIER: Decimal = Decimal("2.4")
 
     MIN_PM_HOURS: float = 6.0
     MAX_PM_HOURS: float = 72.0
@@ -774,6 +919,7 @@ class Gate1QuantFilter:
         vwap_zscore: Optional[float],
         funding_hourly: float,
         direction: SignalDirection,
+        btc_regime: Optional[BtcMacroRegimeDTO] = None,
     ) -> Decimal:
         """
         Engine A (`MOMENTUM_BREAKOUT`) deterministic 0-100 composite quant score:
@@ -783,6 +929,7 @@ class Gate1QuantFilter:
         - VWAP positioning (0-10 pts): rewards early breakouts closer to VWAP within |z| <= 2.4
         - Squeeze funding bonus (0-15 pts): rewards opposing funding (negative funding on LONG,
           positive funding on SHORT) signaling trapped counter-trend positioning.
+        - BTC 4H Macro Regime alignment bonus/penalty (+5 pts aligned, -12 pts counter-trend).
         """
         rvol_pts = min(35.0, max(0.0, 18.0 + ((rvol_ratio - 1.6) / 2.4) * 17.0))
         if oi_delta_1h_pct is None or not math.isfinite(oi_delta_1h_pct):
@@ -804,7 +951,29 @@ class Gate1QuantFilter:
         else:
             squeeze_pts = max(0.0, 5.0 * (1.0 - (abs(funding_hourly) / 0.00005)))
 
-        total = min(100.0, max(0.0, rvol_pts + oi_pts + clv_pts + vwap_pts + squeeze_pts))
+        regime_adj = 0.0
+        if btc_regime is not None:
+            if (
+                btc_regime.state == BtcRegimeState.SEVERE_BULL
+                and direction == SignalDirection.LONG
+            ) or (
+                btc_regime.state == BtcRegimeState.SEVERE_BEAR
+                and direction == SignalDirection.SHORT
+            ):
+                regime_adj = 5.0
+            elif (
+                btc_regime.state == BtcRegimeState.SEVERE_BEAR
+                and direction == SignalDirection.LONG
+            ) or (
+                btc_regime.state == BtcRegimeState.SEVERE_BULL
+                and direction == SignalDirection.SHORT
+            ):
+                regime_adj = -12.0
+
+        total = min(
+            100.0,
+            max(0.0, rvol_pts + oi_pts + clv_pts + vwap_pts + squeeze_pts + regime_adj),
+        )
         return Decimal(f"{total:.2f}")
 
     @classmethod
@@ -867,6 +1036,12 @@ class Gate1QuantFilter:
         hl_mean_rev_min_clv: Optional[float] = None,
         hl_mean_rev_long_max_rsi: Optional[float] = None,
         hl_mean_rev_short_min_rsi: Optional[float] = None,
+        hl_sl_atr_multiplier: Optional[Decimal] = None,
+        hl_min_sl_distance_pct: Optional[Decimal] = None,
+        hl_max_sl_distance_pct: Optional[Decimal] = None,
+        hl_min_adx_15m: float = 0.0,
+        hl_require_1h_ema_trend: bool = False,
+        hl_donchian_breakout_bars: int = 0,
         telemetry_bus: Optional[TelemetryEventBusProtocol] = None,
     ) -> None:
         self._hl_client = hyperliquid_client
@@ -918,6 +1093,24 @@ class Gate1QuantFilter:
             if hl_mean_rev_short_min_rsi is not None
             else self.MEAN_REV_SHORT_MIN_RSI
         )
+        self._hl_sl_atr_multiplier = (
+            hl_sl_atr_multiplier
+            if hl_sl_atr_multiplier is not None
+            else self.DEFAULT_HL_SL_ATR_MULTIPLIER
+        )
+        self._hl_min_sl_distance_pct = (
+            hl_min_sl_distance_pct
+            if hl_min_sl_distance_pct is not None
+            else self.MIN_HL_SL_DISTANCE_PCT
+        )
+        self._hl_max_sl_distance_pct = (
+            hl_max_sl_distance_pct
+            if hl_max_sl_distance_pct is not None
+            else self.MAX_HL_SL_DISTANCE_PCT
+        )
+        self._hl_min_adx_15m = max(0.0, float(hl_min_adx_15m))
+        self._hl_require_1h_ema_trend = bool(hl_require_1h_ema_trend)
+        self._hl_donchian_breakout_bars = max(0, int(hl_donchian_breakout_bars))
         self.last_hl_scanned_count: int = 0
         self.last_pm_scanned_count: int = 0
         self.latest_btc_regime: BtcMacroRegimeDTO = BtcMacroRegimeDTO()
@@ -1243,13 +1436,29 @@ class Gate1QuantFilter:
             )
         )
 
+        adx_14 = calculate_adx_14(closed_candles, period=14)
+        engine_a_adx_ok = (
+            self._hl_min_adx_15m <= 0.0
+            or (adx_14 is not None and adx_14 >= self._hl_min_adx_15m)
+        )
+        htf_1h_long_ok = True
+        htf_1h_short_ok = True
+        if self._hl_require_1h_ema_trend:
+            htf_1h_ready, htf_1h_long_ok, htf_1h_short_ok = check_htf_1h_4h_trend_alignment(
+                closed_candles
+            )
+            if not htf_1h_ready:
+                htf_1h_long_ok = False
+                htf_1h_short_ok = False
+
         if (
             self._enable_engine_a
             and rvol >= self._min_rvol_ratio
             and engine_a_oi_ok
             and engine_a_liq_ok
+            and engine_a_adx_ok
         ):
-            # Check LONG Momentum Breakout (requires HTF close > EMA50 > EMA200 & rising EMA50)
+            # Check LONG Momentum Breakout (requires HTF close > EMA50 > EMA200, optional 1H/4H EMA & Donchian)
             long_diff_dec = current_px - daily_vwap
             long_vwap_ok = (
                 long_diff_dec > Decimal("0")
@@ -1260,8 +1469,15 @@ class Gate1QuantFilter:
                 spot_perp_basis_pct is None
                 or spot_perp_basis_pct <= self.MAX_ABS_SPOT_PERP_BASIS_PCT
             )
+            long_donch_ok = check_donchian_breakout(
+                closed_candles,
+                SignalDirection.LONG,
+                lookback=self._hl_donchian_breakout_bars,
+            )
             if (
                 htf_long_ok
+                and htf_1h_long_ok
+                and long_donch_ok
                 and long_vwap_ok
                 and long_basis_ok
                 and asset_1h_ret > 0.0
@@ -1288,6 +1504,7 @@ class Gate1QuantFilter:
                         vwap_zscore=vwap_zscore,
                         funding_hourly=asset.funding_hourly,
                         direction=SignalDirection.LONG,
+                        btc_regime=self.latest_btc_regime,
                     )
                     if score_a >= self._min_momentum_score:
                         direction = SignalDirection.LONG
@@ -1307,8 +1524,15 @@ class Gate1QuantFilter:
                     spot_perp_basis_pct is None
                     or spot_perp_basis_pct >= -self.MAX_ABS_SPOT_PERP_BASIS_PCT
                 )
+                short_donch_ok = check_donchian_breakout(
+                    closed_candles,
+                    SignalDirection.SHORT,
+                    lookback=self._hl_donchian_breakout_bars,
+                )
                 if (
                     htf_short_ok
+                    and htf_1h_short_ok
+                    and short_donch_ok
                     and short_vwap_ok
                     and short_basis_ok
                     and asset_1h_ret < 0.0
@@ -1327,6 +1551,7 @@ class Gate1QuantFilter:
                             vwap_zscore=vwap_zscore,
                             funding_hourly=asset.funding_hourly,
                             direction=SignalDirection.SHORT,
+                            btc_regime=self.latest_btc_regime,
                         )
                         if score_a >= self._min_momentum_score:
                             direction = SignalDirection.SHORT
@@ -1368,6 +1593,12 @@ class Gate1QuantFilter:
                 oi_1h_finite
                 and float(oi_delta_1h_pct) <= self.MAX_MEAN_REV_OI_DELTA_1H_PCT  # type: ignore[arg-type]
             )
+            # Funding-crowding safeguard: never fade a squeeze when funding strongly opposes the fade
+            anti_fade_squeeze = (
+                asset.funding_hourly <= -self.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY
+                if reversal_dir == SignalDirection.SHORT
+                else asset.funding_hourly >= self.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY
+            )
             btc_ok = evaluate_btc_macro_regime(
                 btc_1h_return_pct=btc_1h_return_pct,
                 asset_1h_return_pct=asset_1h_ret,
@@ -1377,6 +1608,7 @@ class Gate1QuantFilter:
                 rsi_exhaustion_ok
                 and rev_clv is not None
                 and rev_clv >= self._mean_rev_min_clv
+                and not anti_fade_squeeze
                 and (crowded_funding or stalling_or_declining_oi)
                 and btc_ok
             ):

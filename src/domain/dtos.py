@@ -5,7 +5,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.domain.enums import (
     BtcRegimeState,
     ExecutionMode,
+    ExecutionOrderType,
+    MacroBias,
     OrderStatus,
+    RiskRegimeMode,
     SignalDirection,
     StrategyType,
     VenueType,
@@ -270,6 +273,22 @@ class ApprovedOrderDTO(BaseModel):
         ge=0,
         description="Wall-clock delay in milliseconds from anomaly detection to execution",
     )
+    execution_order_type: str = Field(
+        ExecutionOrderType.TAKER_FALLBACK.value,
+        description="Fill execution route: MAKER or TAKER_FALLBACK",
+    )
+    risk_regime_mode: str = Field(
+        RiskRegimeMode.BASE.value,
+        description="Active House-Money risk regime mode at sizing time",
+    )
+    partial_tp_eligible: bool = Field(
+        False,
+        description="True when notional >= PARTIAL_TP_MIN_NOTIONAL_USD enabling 50% TP1 + ATR Runner",
+    )
+    max_leverage_applied: Decimal = Field(
+        Decimal("2.5"),
+        description="Effective dynamic leverage ceiling applied by active House-Money regime",
+    )
 
 
 class AccountLedgerDTO(BaseModel):
@@ -280,6 +299,7 @@ class AccountLedgerDTO(BaseModel):
     locked_margin_usd: Decimal = Decimal("0.0")
     realized_pnl_cumulative_usd: Decimal = Decimal("0.0")
     total_fees_paid_usd: Decimal = Decimal("0.0")
+    peak_equity_usd: Optional[Decimal] = None
     updated_at_utc: datetime
 
 
@@ -374,6 +394,13 @@ class TradeRecordDTO(BaseModel):
     macro_theme: Optional[str] = None
     quote_drift_pct: Optional[float] = None
     total_exec_delay_ms: Optional[int] = None
+    partial_tp_taken: bool = False
+    initial_position_units: Optional[Decimal] = None
+    realized_partial_pnl_usd: Decimal = Decimal("0.0")
+    runner_peak_price: Optional[Decimal] = None
+    entry_atr_15m: Optional[Decimal] = None
+    execution_order_type: str = ExecutionOrderType.TAKER_FALLBACK.value
+    risk_regime_mode: str = RiskRegimeMode.BASE.value
 
 
 class PendingApprovalDTO(BaseModel):
@@ -478,3 +505,49 @@ class BtcMacroRegimeDTO(BaseModel):
     btc_6h_chg_pct: Optional[float] = None
     btc_24h_chg_pct: Optional[float] = None
     updated_at_utc: Optional[datetime] = None
+
+
+class HazardBlacklistEntryDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    symbol: str
+    reason: str
+    severity: str = "HIGH"
+    created_at_utc: datetime
+    expires_at_utc: datetime
+
+
+class MacroRadarStateDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    macro_bias: MacroBias = MacroBias.NEUTRAL
+    volatility_alert: bool = False
+    confidence_0_to_1: float = Field(0.5, ge=0.0, le=1.0)
+    summary: str = ""
+    source_model: str = "DEFAULT"
+    updated_at_utc: Optional[datetime] = None
+
+
+class RiskRegimeProfileDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    mode: RiskRegimeMode = RiskRegimeMode.BASE
+    base_risk_pct: Decimal = Decimal("0.015")
+    max_portfolio_open_risk_pct: Decimal = Decimal("0.060")
+    max_leverage: Decimal = Decimal("2.5")
+    drawdown_from_peak_pct: float = 0.0
+    reason: str = "NORMAL_BAND"
+
+
+class EngineCRankEntryDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    coin: str
+    composite_score: float
+    momentum_score: float
+    oi_volume_score: float
+    funding_carry_score: float
+    return_24h_pct: float
+    return_72h_pct: float
+    realized_vol_pct: float
+    rank: int = 1

@@ -102,12 +102,12 @@ class DashboardConfig:
     access_token: str
     cors_origins: List[str]
     max_daily_ai_calls: int = 30
-    max_concurrent_positions: int = 3
+    max_concurrent_positions: int = 5
     default_initial_equity_usd: float = 100.0
     default_execution_mode: str = "PAPER"
     hl_ws_url: str = DEFAULT_HL_WS_URL
     hl_info_url: str = DEFAULT_HL_INFO_URL
-    max_portfolio_open_risk_pct: float = 0.045
+    max_portfolio_open_risk_pct: float = 0.060
     watchlist_symbols: Tuple[str, ...] = DEFAULT_WATCHLIST_SYMBOLS
 
     @classmethod
@@ -181,7 +181,7 @@ class DashboardConfig:
         resolved_max_risk_pct = (
             float(max_portfolio_open_risk_pct)
             if max_portfolio_open_risk_pct is not None
-            else _safe_float("MAX_PORTFOLIO_OPEN_RISK_PCT", 0.045)
+            else _safe_float("MAX_PORTFOLIO_OPEN_RISK_PCT", 0.060)
         )
 
         return cls(
@@ -190,7 +190,7 @@ class DashboardConfig:
             access_token=token,
             cors_origins=origins,
             max_daily_ai_calls=_safe_int("MAX_DAILY_AI_CALLS", 30),
-            max_concurrent_positions=_safe_int("MAX_CONCURRENT_OPEN_POSITIONS", 3),
+            max_concurrent_positions=_safe_int("MAX_CONCURRENT_OPEN_POSITIONS", 5),
             default_initial_equity_usd=_safe_float("PAPER_INITIAL_EQUITY_USD", 100.0),
             default_execution_mode=os.environ.get("EXECUTION_MODE", "PAPER").strip().upper() or "PAPER",
             hl_ws_url=ws_url,

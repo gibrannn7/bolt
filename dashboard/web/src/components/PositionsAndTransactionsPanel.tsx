@@ -10,6 +10,7 @@ import {
   formatPct,
   formatPrice,
   formatUsd,
+  shortEngineTag,
   shortStrategy,
   shortSymbol,
 } from "../lib/format";
@@ -132,13 +133,23 @@ export const PositionsAndTransactionsPanel: React.FC<
                       <span className="font-semibold text-[#E6EDF3]">
                         {shortSymbol(pos.symbol, 16)}
                       </span>
-                      <span className="text-[10px] text-[#848D97]">
-                        {shortStrategy(pos.strategy)}
+                      <span className="px-1.5 py-0.25 text-[9px] border border-[#30363D] bg-[#0A0C0F] text-[#E6EDF3] rounded-[2px]">
+                        {shortEngineTag(pos.strategy)}
                       </span>
-                      <span className="px-1.5 py-0.25 text-[9px] border border-[#222832] bg-[#161B22] text-[#848D97] rounded-[2px]">
-                        {pos.conviction_tier}
+                      <span
+                        className={`px-1.5 py-0.25 text-[9px] border rounded-[2px] ${
+                          pos.execution_order_type === "MAKER"
+                            ? "border-[#10B981]/50 bg-[#10B981]/10 text-[#10B981]"
+                            : "border-[#222832] bg-[#161B22] text-[#848D97]"
+                        }`}
+                      >
+                        {pos.execution_order_type === "MAKER" ? "MAKER" : "TAKER"}
                       </span>
-                      {ratchetStage >= 2 ? (
+                      {pos.partial_tp_taken ? (
+                        <span className="px-1.5 py-0.25 text-[9px] border border-[#10B981]/70 bg-[#10B981]/15 text-[#10B981] rounded-[2px] tabular-nums">
+                          RUNNER ACTIVE (50% LOCKED {formatUsd(pos.realized_partial_pnl_usd ?? 0, true)})
+                        </span>
+                      ) : ratchetStage >= 2 ? (
                         <span className="px-1.5 py-0.25 text-[9px] border border-[#10B981]/60 bg-[#10B981]/15 text-[#10B981] rounded-[2px]">
                           RATCHET S2
                         </span>
@@ -260,14 +271,16 @@ export const PositionsAndTransactionsPanel: React.FC<
                       )}
                     </div>
                     <div className="flex items-center justify-between font-mono text-[10px] tabular-nums">
-                      <span className="text-[#EF4444]">
-                        SL {formatPrice(pos.stop_loss_price)} (MAE -{pos.mae_pct.toFixed(2)}%)
+                      <span className={pos.partial_tp_taken ? "text-[#10B981]" : "text-[#EF4444]"}>
+                        {pos.partial_tp_taken ? "TRAIL SL" : "SL"} {formatPrice(pos.stop_loss_price)} (MAE -{pos.mae_pct.toFixed(2)}%)
                       </span>
                       <span className="text-[#E6EDF3]">
                         ENT {formatPrice(pos.entry_price)}
                       </span>
                       <span className="text-[#10B981]">
-                        TP {formatPrice(pos.take_profit_price)} (MFE +{pos.mfe_pct.toFixed(2)}%)
+                        {pos.partial_tp_taken
+                          ? `PEAK ${formatPrice(pos.runner_peak_price ?? pos.take_profit_price)} (UNCAPPED)`
+                          : `${pos.partial_tp_eligible ? "TP1 50%" : "TP"} ${formatPrice(pos.take_profit_price)} (MFE +${pos.mfe_pct.toFixed(2)}%)`}
                       </span>
                     </div>
                   </div>

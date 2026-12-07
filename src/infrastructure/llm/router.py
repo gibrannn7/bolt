@@ -4,6 +4,7 @@ import logging
 import math
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 import httpx
@@ -22,6 +23,8 @@ from src.infrastructure.llm.prompts import (
     STEP2A_SYSTEM_PROMPT,
     STEP2B_JSON_SCHEMA,
     THESIS_QUALITY_RUBRIC_ANCHORS,
+    build_ai_radar_system_prompt,
+    build_ai_radar_user_prompt,
     build_gemini_decision_questions,
     build_step2a_system_prompt,
     build_step2a_user_prompt,
@@ -1152,6 +1155,99 @@ class DeepSeekRouter(XAIResponsesRouter):
                 self.last_step2b_latency_ms,
                 anomaly.symbol_or_market_id,
             )
+
+    async def scan_macro_and_hazards(
+        self,
+        top_symbols: List[str],
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        BOLT v3.0 Async AI Radar scan via DeepSeek-Flash (out of critical execution path).
+        Never raises on missing/MOCK API key — returns clean NEUTRAL fallback cleanly.
+        """
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if not self._is_deepseek_active():
+            return {
+                "macro_bias": "NEUTRAL",
+                "volatility_alert": False,
+                "confidence_0_to_1": 0.5,
+                "summary": "AI Radar inactive (no live DEEPSEEK_API_KEY configured); neutral fallback.",
+                "hazards": [],
+                "source_model": "MOCK_FALLBACK",
+            }
+
+        max_tools = min(2, max(0, int(self._settings.deepseek_max_search_calls)))
+        messages: List[Dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": build_ai_radar_system_prompt(max_search_calls=max_tools),
+            },
+            {
+                "role": "user",
+                "content": build_ai_radar_user_prompt(
+                    top_symbols=top_symbols,
+                    now_utc_iso=ref_now.isoformat(),
+                ),
+            },
+        ]
+        tool_calls_used = 0
+        max_turns = max_tools + 2
+        for _ in range(max_turns):
+            include_tools = tool_calls_used < max_tools
+            payload = self.build_deepseek_step2a_payload(
+                messages=messages,
+                model=self._settings.deepseek_model,
+                include_tools=include_tools,
+            )
+            response_json = await self._post_json(
+                url=self._deepseek_chat_url(),
+                headers=self._deepseek_headers(),
+                payload=payload,
+                provider_label="DeepSeek AI Radar",
+            )
+            msg = self._extract_choice_message(response_json)
+            clean_content, _ = self._extract_content_and_reasoning(msg)
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                assistant_msg: Dict[str, Any] = {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": tool_calls,
+                }
+                if isinstance(msg.get("reasoning_content"), str):
+                    assistant_msg["reasoning_content"] = msg["reasoning_content"]
+                messages.append(assistant_msg)
+                for idx, tc in enumerate(tool_calls):
+                    tc_dict = tc if isinstance(tc, dict) else {}
+                    tc_id = str(tc_dict.get("id") or f"radar_call_{tool_calls_used}_{idx}")
+                    fn_obj = tc_dict.get("function")
+                    fn_name = str(fn_obj.get("name") or "") if isinstance(fn_obj, dict) else ""
+                    fn_args = fn_obj.get("arguments") if isinstance(fn_obj, dict) else "{}"
+                    if tool_calls_used < max_tools:
+                        tool_calls_used += 1
+                        tool_output = await self._execute_deepseek_tool(fn_name, fn_args)
+                    else:
+                        tool_output = json.dumps(
+                            {"error": "Radar search budget reached. Return final JSON now."}
+                        )
+                    messages.append(
+                        {"role": "tool", "tool_call_id": tc_id, "content": tool_output}
+                    )
+                continue
+
+            raw_json_str = self._extract_json_object(clean_content)
+            parsed = json.loads(raw_json_str)
+            if not isinstance(parsed, dict):
+                raise ValueError("[ERROR] AI Radar output must be a JSON object")
+            parsed.setdefault("macro_bias", "NEUTRAL")
+            parsed.setdefault("volatility_alert", False)
+            parsed.setdefault("confidence_0_to_1", 0.5)
+            parsed.setdefault("summary", "")
+            parsed.setdefault("hazards", [])
+            parsed["source_model"] = self._settings.deepseek_model
+            return parsed
+
+        raise ValueError("[ERROR] DeepSeek AI Radar exhausted turns without final JSON")
 
 
 LLMRouter = DeepSeekRouter

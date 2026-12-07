@@ -12,7 +12,9 @@ from src.domain.dtos import (
     CircuitBreakerStateDTO,
     FunnelMetricsDTO,
     GeminiDecisionOutputDTO,
+    HazardBlacklistEntryDTO,
     HyperliquidAssetContextDTO,
+    MacroRadarStateDTO,
     MarketAnomalyDTO,
     OISnapshotDTO,
     PendingApprovalDTO,
@@ -313,6 +315,8 @@ class TradeRepositoryProtocol(Protocol):
 
     async def count_closed_trades(self, exclude_be: bool = False) -> int: ...
 
+    async def count_trades_opened_since(self, since_utc_iso: str) -> int: ...
+
     async def cancel_all_open_trades(
         self,
         closed_at_utc_iso: str,
@@ -459,6 +463,12 @@ class HyperliquidVenueAdapter(ABC):
     ) -> List[Dict[str, Any]]:
         return []
 
+    async def fetch_l2_top_of_book(
+        self,
+        coin: str,
+    ) -> Optional[Dict[str, Decimal]]:
+        return None
+
     @abstractmethod
     async def place_order(
         self,
@@ -499,6 +509,26 @@ class HyperliquidVenueAdapter(ABC):
             "filled_size": float(size),
             "avg_px": float(reference_price),
         }
+
+    async def close_partial_position_market(
+        self,
+        symbol: str,
+        is_long: bool,
+        size: Decimal,
+        reference_price: Decimal,
+        sz_decimals: int = 2,
+        slippage_pct: Decimal = Decimal("0.02"),
+        execution_mode: Optional[ExecutionMode] = None,
+    ) -> Dict[str, Any]:
+        return await self.close_position_market(
+            symbol=symbol,
+            is_long=is_long,
+            size=size,
+            reference_price=reference_price,
+            sz_decimals=sz_decimals,
+            slippage_pct=slippage_pct,
+            execution_mode=execution_mode,
+        )
 
     async def replace_stop_loss_trigger(
         self,
@@ -612,8 +642,63 @@ class LLMRouterAdapter(ABC):
     ) -> tuple[AIVerificationResultDTO, str]:
         raise NotImplementedError
 
+    async def scan_macro_and_hazards(
+        self,
+        top_symbols: List[str],
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "macro_bias": "NEUTRAL",
+            "volatility_alert": False,
+            "confidence_0_to_1": 0.5,
+            "summary": "Default neutral radar fallback",
+            "hazards": [],
+            "source_model": "DEFAULT",
+        }
+
 
 LLMRouterPort = LLMRouterAdapter
+
+
+@runtime_checkable
+class HazardBlacklistRepositoryProtocol(Protocol):
+    async def upsert_hazards(
+        self,
+        entries: List[HazardBlacklistEntryDTO],
+    ) -> None: ...
+
+    async def list_active_hazards(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> List[HazardBlacklistEntryDTO]: ...
+
+    async def prune_expired_hazards(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> int: ...
+
+
+@runtime_checkable
+class MacroRadarRepositoryProtocol(Protocol):
+    async def save_state(self, state: MacroRadarStateDTO) -> None: ...
+
+    async def get_latest_state(self) -> Optional[MacroRadarStateDTO]: ...
+
+
+@runtime_checkable
+class AiRadarServiceProtocol(Protocol):
+    def is_symbol_blacklisted(
+        self,
+        symbol: str,
+        now_utc: Optional[datetime] = None,
+    ) -> tuple[bool, Optional[str]]: ...
+
+    def get_macro_state(self) -> MacroRadarStateDTO: ...
+
+    def get_active_blacklist(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> List[HazardBlacklistEntryDTO]: ...
 
 
 @runtime_checkable

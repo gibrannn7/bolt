@@ -190,6 +190,12 @@ class PositionCandleCache:
         init_sl_opt = pos.get("initial_stop_loss_price")
         init_atr_opt = pos.get("initial_atr_14")
         ratchet_stage = int(pos.get("ratchet_stage") or 0)
+        partial_tp_taken = bool(pos.get("partial_tp_taken", False))
+        partial_tp_eligible = bool(pos.get("partial_tp_eligible", False))
+        realized_partial_pnl = _safe_f(pos.get("realized_partial_pnl_usd"), 0.0)
+        runner_peak_opt = pos.get("runner_peak_price")
+        runner_peak_px = float(runner_peak_opt) if runner_peak_opt is not None else None
+        exec_order_type = str(pos.get("execution_order_type") or "TAKER_FALLBACK")
 
         init_sl, step1_px, step2_px, step1_r, step2_r = compute_ratchet_levels(
             venue=venue,
@@ -200,6 +206,14 @@ class PositionCandleCache:
             initial_stop_loss_price=float(init_sl_opt) if init_sl_opt is not None else None,
             initial_atr_14=float(init_atr_opt) if init_atr_opt is not None else None,
         )
+        r_dist = abs(entry_px - init_sl)
+        tp1_partial_px: Optional[float] = None
+        if venue == "HYPERLIQUID" and r_dist > 1e-12 and (partial_tp_eligible or partial_tp_taken):
+            is_long = direction.upper() == "LONG"
+            tp1_partial_px = round(
+                (entry_px + 1.80 * r_dist) if is_long else max(0.0, entry_px - 1.80 * r_dist),
+                8,
+            )
 
         if venue != "HYPERLIQUID":
             return PositionCandlesResponse(
@@ -249,6 +263,12 @@ class PositionCandleCache:
                     ratchet_step1_trigger_r=step1_r,
                     ratchet_step2_trigger_r=step2_r,
                     ratchet_stage=ratchet_stage,
+                    partial_tp_taken=partial_tp_taken,
+                    partial_tp_eligible=partial_tp_eligible,
+                    realized_partial_pnl_usd=round(realized_partial_pnl, 4),
+                    runner_peak_price=runner_peak_px,
+                    tp1_partial_price=tp1_partial_px,
+                    execution_order_type=exec_order_type,
                     opened_at_utc=str(pos.get("opened_at_utc") or ""),
                     candles=cached_candles,
                 )
@@ -297,6 +317,12 @@ class PositionCandleCache:
             ratchet_step1_trigger_r=step1_r,
             ratchet_step2_trigger_r=step2_r,
             ratchet_stage=ratchet_stage,
+            partial_tp_taken=partial_tp_taken,
+            partial_tp_eligible=partial_tp_eligible,
+            realized_partial_pnl_usd=round(realized_partial_pnl, 4),
+            runner_peak_price=runner_peak_px,
+            tp1_partial_price=tp1_partial_px,
+            execution_order_type=exec_order_type,
             opened_at_utc=str(pos.get("opened_at_utc") or ""),
             candles=candles,
         )

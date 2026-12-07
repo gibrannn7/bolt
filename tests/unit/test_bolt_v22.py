@@ -377,12 +377,17 @@ async def test_v22_stepped_ratchet_sl_monotonicity_and_closed_be_tp_trail_brier_
         brier_repo = BrierRepository(client)
         now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
         await ledger_repo.initialize_ledger(Decimal("100.00"), now_utc=now)
-        settings = Settings(_env_file=None, SQLITE_DB_PATH=str(tmp_path / "ratchet_lifecycle.db"))  # type: ignore[call-arg]
+        settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            SQLITE_DB_PATH=str(tmp_path / "ratchet_lifecycle.db"),
+            PARTIAL_TP_MIN_NOTIONAL_USD=Decimal("999.00"),
+        )
         engine = Gate3RiskEngine(
             trade_repo=trade_repo,
             ledger_repo=ledger_repo,
             brier_repo=brier_repo,
             starting_daily_equity_usd=Decimal("100.00"),
+            partial_tp_min_notional_usd=Decimal("999.00"),
         )
         pmgr = PortfolioManager(
             settings=settings,
@@ -494,13 +499,19 @@ async def test_v22_polymarket_guardrails_rr_max_entry_esports_stale_cooldown_and
         now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
         await ledger_repo.initialize_ledger(Decimal("100.00"), now_utc=now)
 
-        settings = Settings(_env_file=None, SQLITE_DB_PATH=str(tmp_path / "pm_v22.db"))  # type: ignore[call-arg]
+        settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            SQLITE_DB_PATH=str(tmp_path / "pm_v22.db"),
+            ENABLE_POLYMARKET=True,
+        )
         engine = Gate3RiskEngine(
             trade_repo=trade_repo,
             ledger_repo=ledger_repo,
             risk_state_repo=risk_repo,
             starting_daily_equity_usd=Decimal("100.00"),
             max_concurrent_open_positions=4,
+            max_same_direction_positions=2,
+            enable_polymarket=True,
         )
         pmgr = PortfolioManager(
             settings=settings,
@@ -556,11 +567,11 @@ async def test_v22_polymarket_guardrails_rr_max_entry_esports_stale_cooldown_and
         assert ord_s1 is not None
         await pmgr.execute_approved_order(ord_s1, verification=_verif("hl-s1"), now_utc=now)
 
-        # 3rd concurrent bearish crypto bet (HL ETH SHORT) MUST be blocked by Rule B CORR_LOCK!
+        # 3rd concurrent bearish crypto bet (HL ETH SHORT) MUST be blocked by Rule B Directional Cap!
         hl_short_2 = _hl_anom("hl-s2", symbol="ETH", direction=SignalDirection.SHORT, now=now)
         blocked_3rd_bear = await engine.evaluate_and_size(hl_short_2, _verif("hl-s2"), now_utc=now)
         assert blocked_3rd_bear is None
-        assert engine.last_rejection_code == "CORR_LOCK"
+        assert engine.last_rejection_code in ("CORR_LOCK", "DIR_CAP")
 
         # 5. Adaptive 240m cooldown on step2a-short-circuit vs 90m normal cooldown
         pm_stale = _pm_anom("pm-stale-0", market_id="mkt-stale-1", question="Will Fed cut rates?", price=Decimal("0.30"), now=now)
@@ -733,6 +744,9 @@ async def test_v22_parallel_gate2_semaphore_and_live_requote_chase_guard(tmp_pat
         MAX_HOURLY_AI_CALLS=6,
         MAX_DAILY_AI_CALLS=20,
         XAI_API_KEY="MOCK",
+        LEGACY_SYNC_GATE2_ENABLED=True,
+        ENABLE_POLYMARKET=True,
+        PARTIAL_TP_MIN_NOTIONAL_USD=Decimal("999.00"),
     )
     orch = BoltEngineOrchestrator(settings=settings)
     await orch.initialize()
@@ -787,11 +801,11 @@ async def test_v22_parallel_gate2_semaphore_and_live_requote_chase_guard(tmp_pat
         assert "SUI" in approved_syms
         assert "STALE_PRICE_ABORT" in tel_file.read_text(encoding="utf-8")
 
-        # SOL realistic PAPER fill MUST use fresh live quote $100.20 with rebased SL ($96.60) & TP ($107.40)!
+        # SOL realistic PAPER fill MUST use fresh live quote $100.20 with rebased SL ($96.60) & v3.0 2.2R fallback TP ($108.12)!
         sol_order = next(o for o in approved if o.symbol_or_market_id == "SOL")
         assert sol_order.entry_price_limit == Decimal("100.2")
         assert sol_order.stop_loss_price == Decimal("96.6")
-        assert sol_order.take_profit_price == Decimal("107.4")
+        assert sol_order.take_profit_price == Decimal("108.12")
         assert sol_order.quote_drift_pct == pytest.approx(0.20, abs=0.01)
         assert sol_order.total_exec_delay_ms is not None and sol_order.total_exec_delay_ms >= 100
 

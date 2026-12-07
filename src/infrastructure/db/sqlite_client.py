@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS account_ledger (
     locked_margin_usd TEXT NOT NULL DEFAULT '0.000000',
     realized_pnl_cumulative_usd TEXT NOT NULL DEFAULT '0.000000',
     total_fees_paid_usd TEXT NOT NULL DEFAULT '0.000000',
+    peak_equity_usd TEXT,
     updated_at_utc TEXT NOT NULL
 );
 
@@ -160,6 +161,13 @@ CREATE TABLE IF NOT EXISTS trades (
     macro_theme TEXT,
     quote_drift_pct REAL,
     total_exec_delay_ms INTEGER,
+    partial_tp_taken INTEGER DEFAULT 0,
+    initial_position_units TEXT,
+    realized_partial_pnl_usd TEXT DEFAULT '0.0',
+    runner_peak_price TEXT,
+    entry_atr_15m TEXT,
+    execution_order_type TEXT DEFAULT 'TAKER_FALLBACK',
+    risk_regime_mode TEXT DEFAULT 'BASE',
     FOREIGN KEY(anomaly_id) REFERENCES anomalies(anomaly_id)
 );
 
@@ -200,6 +208,26 @@ CREATE TABLE IF NOT EXISTS funnel_metrics (
     gate2_approved INTEGER NOT NULL DEFAULT 0,
     gate2_vetoed INTEGER NOT NULL DEFAULT 0,
     trades_opened INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS hazard_blacklist (
+    symbol TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'HIGH',
+    created_at_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_hazard_blacklist_exp ON hazard_blacklist(expires_at_utc);
+
+CREATE TABLE IF NOT EXISTS macro_radar_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    macro_bias TEXT NOT NULL DEFAULT 'NEUTRAL',
+    volatility_alert INTEGER NOT NULL DEFAULT 0,
+    confidence_0_to_1 REAL NOT NULL DEFAULT 0.5,
+    summary TEXT NOT NULL DEFAULT '',
+    source_model TEXT NOT NULL DEFAULT 'DEFAULT',
+    updated_at_utc TEXT NOT NULL
 );
 """
 
@@ -286,6 +314,13 @@ class SQLiteClient:
             )
             await self._ensure_table_columns(
                 self._conn,
+                "account_ledger",
+                [
+                    ("peak_equity_usd", "TEXT"),
+                ],
+            )
+            await self._ensure_table_columns(
+                self._conn,
                 "risk_state",
                 [
                     ("last_weekly_digest_utc", "TEXT"),
@@ -319,6 +354,13 @@ class SQLiteClient:
                     ("macro_theme", "TEXT"),
                     ("quote_drift_pct", "REAL"),
                     ("total_exec_delay_ms", "INTEGER"),
+                    ("partial_tp_taken", "INTEGER DEFAULT 0"),
+                    ("initial_position_units", "TEXT"),
+                    ("realized_partial_pnl_usd", "TEXT DEFAULT '0.0'"),
+                    ("runner_peak_price", "TEXT"),
+                    ("entry_atr_15m", "TEXT"),
+                    ("execution_order_type", "TEXT DEFAULT 'TAKER_FALLBACK'"),
+                    ("risk_regime_mode", "TEXT DEFAULT 'BASE'"),
                 ],
             )
             await self._conn.execute(
@@ -342,6 +384,7 @@ class SQLiteClient:
             "pm_market_snapshots",
             "anomalies",
             "ai_verifications",
+            "account_ledger",
             "risk_state",
             "trades",
         ):

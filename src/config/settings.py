@@ -80,14 +80,72 @@ class Settings(BaseSettings):
         alias="MAX_MARGIN_ALLOCATION_PER_TRADE_PCT",
     )
     max_portfolio_open_risk_pct: Decimal = Field(
-        default=Decimal("0.045"),
+        default=Decimal("0.060"),
         gt=Decimal("0"),
         lt=Decimal("1"),
         alias="MAX_PORTFOLIO_OPEN_RISK_PCT",
     )
     max_concurrent_open_positions: int = Field(
-        default=3,
+        default=5,
         alias="MAX_CONCURRENT_OPEN_POSITIONS",
+    )
+    max_same_direction_positions: int = Field(
+        default=3,
+        ge=1,
+        alias="MAX_SAME_DIRECTION_POSITIONS",
+    )
+    enable_polymarket: bool = Field(
+        default=False,
+        alias="ENABLE_POLYMARKET",
+    )
+    legacy_sync_gate2_enabled: bool = Field(
+        default=False,
+        alias="LEGACY_SYNC_GATE2_ENABLED",
+    )
+    ai_radar_interval_minutes: int = Field(
+        default=35,
+        ge=5,
+        alias="AI_RADAR_INTERVAL_MINUTES",
+    )
+    enable_engine_c: bool = Field(
+        default=False,
+        alias="ENABLE_ENGINE_C",
+    )
+    engine_c_interval_hours: int = Field(
+        default=12,
+        ge=1,
+        alias="ENGINE_C_INTERVAL_HOURS",
+    )
+    engine_c_min_hold_hours: int = Field(
+        default=24,
+        ge=0,
+        alias="ENGINE_C_MIN_HOLD_HOURS",
+    )
+    engine_c_hold_top_k: int = Field(
+        default=5,
+        ge=2,
+        alias="ENGINE_C_HOLD_TOP_K",
+    )
+    engine_c_min_zscore_spread: float = Field(
+        default=1.0,
+        ge=0.0,
+        alias="ENGINE_C_MIN_ZSCORE_SPREAD",
+    )
+    max_daily_new_trades: int = Field(
+        default=6,
+        ge=1,
+        alias="MAX_DAILY_NEW_TRADES",
+    )
+    circuit_breaker_hours: int = Field(
+        default=8,
+        ge=1,
+        alias="CIRCUIT_BREAKER_HOURS",
+    )
+    max_daily_drawdown_pct: Decimal = Field(
+        default=Decimal("0.080"),
+        gt=Decimal("0"),
+        lt=Decimal("1"),
+        alias="MAX_DAILY_DRAWDOWN_PCT",
     )
     anomaly_cooldown_minutes: int = Field(
         default=90,
@@ -133,8 +191,23 @@ class Settings(BaseSettings):
         alias="HYPERLIQUID_PRIVATE_KEY",
     )
     hl_taker_fee_bps: Decimal = Field(
-        default=Decimal("3.5"),
+        default=Decimal("4.5"),
         alias="HL_TAKER_FEE_BPS",
+    )
+    hl_maker_fee_bps: Decimal = Field(
+        default=Decimal("1.5"),
+        ge=Decimal("0"),
+        alias="HL_MAKER_FEE_BPS",
+    )
+    maker_first_enabled: bool = Field(
+        default=True,
+        alias="MAKER_FIRST_ENABLED",
+    )
+    maker_timeout_seconds: float = Field(
+        default=3.0,
+        ge=0.1,
+        le=30.0,
+        alias="MAKER_TIMEOUT_SECONDS",
     )
     hl_min_order_usd: Decimal = Field(
         default=Decimal("10.00"),
@@ -150,16 +223,48 @@ class Settings(BaseSettings):
         ge=Decimal("0"),
         alias="HL_MIN_OI_DELTA_1H",
     )
+    hl_min_adx_15m: float = Field(
+        default=25.0,
+        ge=0.0,
+        le=60.0,
+        alias="HL_MIN_ADX_15M",
+    )
+    hl_require_1h_ema_trend: bool = Field(
+        default=True,
+        alias="HL_REQUIRE_1H_EMA_TREND",
+    )
+    hl_donchian_breakout_bars: int = Field(
+        default=20,
+        ge=0,
+        le=100,
+        alias="HL_DONCHIAN_BREAKOUT_BARS",
+    )
     hl_sl_atr_multiplier: Decimal = Field(
         default=Decimal("2.4"),
         gt=Decimal("0"),
         alias="HL_SL_ATR_MULTIPLIER",
+    )
+    hl_min_sl_distance_pct: Decimal = Field(
+        default=Decimal("0.005"),
+        gt=Decimal("0"),
+        lt=Decimal("1"),
+        alias="HL_MIN_SL_DISTANCE_PCT",
     )
     hl_max_sl_distance_pct: Decimal = Field(
         default=Decimal("0.040"),
         gt=Decimal("0"),
         lt=Decimal("1"),
         alias="HL_MAX_SL_DISTANCE_PCT",
+    )
+    partial_tp_min_notional_usd: Decimal = Field(
+        default=Decimal("24.00"),
+        ge=Decimal("10.00"),
+        alias="PARTIAL_TP_MIN_NOTIONAL_USD",
+    )
+    runner_atr_multiplier: Decimal = Field(
+        default=Decimal("1.5"),
+        gt=Decimal("0"),
+        alias="RUNNER_ATR_MULTIPLIER",
     )
     tp_sl_ratio: Decimal = Field(
         default=Decimal("2.0"),

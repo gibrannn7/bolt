@@ -710,6 +710,8 @@ async def test_engine_pipeline_emits_telemetry_events_end_to_end(tmp_path: Path)
         TELEMETRY_EVENTS_PATH=str(events_file),
         LOGS_DIR=str(tmp_path / "logs"),
         DEEPSEEK_API_KEY="MOCK",
+        LEGACY_SYNC_GATE2_ENABLED=True,
+        PARTIAL_TP_MIN_NOTIONAL_USD=Decimal("999.00"),
     )
     orch = BoltEngineOrchestrator(settings=settings)
     await orch.initialize()

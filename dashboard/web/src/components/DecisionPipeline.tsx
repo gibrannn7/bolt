@@ -101,6 +101,7 @@ function mapEventToBeam(ev: TelemetryEventItem): Omit<ActiveBeam, "id"> {
             targetNode: "SINK",
             event: ev,
           };
+    case "GATE2_AI":
     case "GATE2_STEP2A":
     case "GATE2_STEP2B":
       return isPass
@@ -150,7 +151,13 @@ function stageMatchesNode(stage: string, node: NodeId): boolean {
   if (node === "SOURCE_HL" || node === "SOURCE_PM") return stage === "GATE1_SCAN";
   if (node === "GATE1") return stage === "GATE1_SCAN" || stage === "GATE1_FILTER";
   if (node === "SHIELD") return stage === "SHIELD";
-  if (node === "GATE2") return stage === "GATE2_STEP2A" || stage === "GATE2_STEP2B";
+  if (node === "GATE2")
+    return (
+      stage === "GATE2_AI" ||
+      stage === "GATE2_STEP2A" ||
+      stage === "GATE2_STEP2B" ||
+      stage === "AI_RADAR_UPDATE"
+    );
   if (node === "GATE3") return stage === "GATE3_RISK";
   if (node === "EXECUTION") return stage === "EXECUTION";
   return false;
@@ -185,7 +192,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
   }, []);
 
   const fireBeam = useCallback((ev: TelemetryEventItem) => {
-    if (ev.stage === "REGIME_STATUS") return;
+    if (ev.stage === "REGIME_STATUS" || ev.stage === "AI_RADAR_UPDATE") return;
     const mapped = mapEventToBeam(ev);
     const seq = ++beamSeqRef.current;
     const beamId = `beam-${seq}-${ev.event_id}`;
@@ -222,7 +229,9 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
 
   // Build replayable cycle trace (prefers recent_events; falls back to recent_decisions if JSONL is empty)
   const replayTrace = useMemo<TelemetryEventItem[]>(() => {
-    const pipelineEvents = events.filter((e) => e.stage !== "REGIME_STATUS");
+    const pipelineEvents = events.filter(
+      (e) => e.stage !== "REGIME_STATUS" && e.stage !== "AI_RADAR_UPDATE"
+    );
     if (pipelineEvents.length > 0) {
       return pipelineEvents.slice(-12);
     }
@@ -380,9 +389,26 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
     return {
       passCount,
       dropCount,
-      topCodesLabel: topCodes.length > 0 ? topCodes.join(" / ") : "4.5% CAP / 2.4ATR",
+      topCodesLabel: topCodes.length > 0 ? topCodes.join(" / ") : "BETA<=3 / 4% SL",
     };
   }, [events, funnel24h.trades_opened]);
+
+  const latestExecLatencyMs = useMemo<number | null>(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const m = events[i].metrics;
+      if (typeof m?.total_exec_delay_ms === "number" && Number.isFinite(m.total_exec_delay_ms)) {
+        return Math.round(m.total_exec_delay_ms);
+      }
+      if (
+        events[i].stage === "GATE2_AI" &&
+        typeof m?.latency_ms === "number" &&
+        Number.isFinite(m.latency_ms)
+      ) {
+        return Math.round(m.latency_ms);
+      }
+    }
+    return null;
+  }, [events]);
 
   const rejectionPills = useMemo(() => {
     const drops = events
@@ -668,7 +694,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontWeight="600"
               letterSpacing="0.08em"
             >
-              STAGE 01 // DETERMINISTIC
+              STAGE 01 // 3-ENGINE QUANT
             </text>
             <text
               x="248"
@@ -678,7 +704,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontFamily="JetBrains Mono, monospace"
               fontWeight="600"
             >
-              GATE 1 QUANT (A/B)
+              GATE 1 (ENG A/B/C)
             </text>
             <text
               x="248"
@@ -687,7 +713,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontSize="9.5"
               fontFamily="JetBrains Mono, monospace"
             >
-              HTF EMA + RSI14 + ARB
+              EMA + RSI14 + 4H ROT
             </text>
             <text
               x="248"
@@ -726,7 +752,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontWeight="600"
               letterSpacing="0.08em"
             >
-              STAGE 02 // $0 GUARD
+              STAGE 02 // &lt;1ms GUARD
             </text>
             <text
               x="446"
@@ -736,7 +762,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontFamily="JetBrains Mono, monospace"
               fontWeight="600"
             >
-              4-LAYER SHIELD
+              HAZARD SHIELD
             </text>
             <text
               x="446"
@@ -745,7 +771,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontSize="9.5"
               fontFamily="JetBrains Mono, monospace"
             >
-              CD / QUOTA / SLOTS
+              BLACKLIST / CD / SLOTS
             </text>
             <text
               x="446"
@@ -784,7 +810,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontWeight="600"
               letterSpacing="0.08em"
             >
-              STAGE 03 // ADVERSARIAL
+              STAGE 03 // &lt;1ms CACHE
             </text>
             <text
               x="634"
@@ -794,7 +820,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontFamily="JetBrains Mono, monospace"
               fontWeight="600"
             >
-              GATE 2 AI VERIFIER
+              RADAR &amp; QUANT
             </text>
             <text
               x="634"
@@ -803,7 +829,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontSize="9.5"
               fontFamily="JetBrains Mono, monospace"
             >
-              DEEPSEEK + GEMINI-1
+              ASYNC RADAR + SCORE
             </text>
             <text
               x="634"
@@ -845,7 +871,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontWeight="600"
               letterSpacing="0.08em"
             >
-              STAGE 04 // EV SIZER
+              STAGE 04 // HOUSE-MONEY
             </text>
             <text
               x="840"
@@ -855,7 +881,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontFamily="JetBrains Mono, monospace"
               fontWeight="600"
             >
-              GATE 3 RISK
+              GATE 3 &amp; BETA CAP
             </text>
             <text
               x="840"
@@ -906,7 +932,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontWeight="600"
               letterSpacing="0.08em"
             >
-              STAGE 05 // WAL
+              STAGE 05 // MAKER-FIRST
             </text>
             <text
               x="1018"
@@ -916,7 +942,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontFamily="JetBrains Mono, monospace"
               fontWeight="600"
             >
-              EXECUTION
+              MAKER-FIRST EXEC
             </text>
             <text
               x="1018"
@@ -925,7 +951,7 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontSize="9.5"
               fontFamily="JetBrains Mono, monospace"
             >
-              BRACKET + LEDGER
+              Alo / RUNNER + WAL
             </text>
             <text
               x="1018"
@@ -934,7 +960,8 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
               fontSize="10"
               fontFamily="JetBrains Mono, monospace"
             >
-              OPENED 24H: {funnel24h.trades_opened}
+              OPENED: {funnel24h.trades_opened}
+              {latestExecLatencyMs !== null ? ` (${latestExecLatencyMs}ms)` : ""}
             </text>
           </g>
 
@@ -975,36 +1002,36 @@ export const DecisionPipeline: React.FC<DecisionPipelineProps> = ({
           },
           {
             id: "GATE1" as NodeId,
-            kicker: "STAGE 01",
-            title: "GATE 1 QUANT (A/B)",
+            kicker: "STAGE 01 // 3-ENGINE",
+            title: "GATE 1 (ENG A/B/C)",
             stat: `PASS 24H: ${gate1PassCount}`,
             accent: "text-[#10B981]",
           },
           {
             id: "SHIELD" as NodeId,
-            kicker: "STAGE 02",
-            title: "4-LAYER SHIELD",
+            kicker: "STAGE 02 // <1ms",
+            title: "HAZARD SHIELD",
             stat: `BLOCKED: ${shieldDropCount}`,
             accent: "text-[#D97706]",
           },
           {
             id: "GATE2" as NodeId,
-            kicker: "STAGE 03",
-            title: "GATE 2 AI VERIFIER",
+            kicker: "STAGE 03 // <1ms CACHE",
+            title: "RADAR & QUANT",
             stat: `${funnel24h.gate2_approved} PASS / ${funnel24h.gate2_vetoed} VETO`,
             accent: "text-[#E6EDF3]",
           },
           {
             id: "GATE3" as NodeId,
-            kicker: "STAGE 04",
-            title: "GATE 3 EV RISK",
+            kicker: "STAGE 04 // HOUSE-MONEY",
+            title: "GATE 3 RISK & BETA CAP",
             stat: `${gate3Stats.passCount} PASS / ${gate3Stats.dropCount} DROP`,
             accent: gate3Stats.dropCount > 0 ? "text-[#D97706]" : "text-[#E6EDF3]",
           },
           {
             id: "EXECUTION" as NodeId,
-            kicker: "STAGE 05",
-            title: "EXECUTION LEDGER",
+            kicker: "STAGE 05 // MAKER-FIRST",
+            title: "MAKER-FIRST EXECUTION",
             stat: `OPENED 24H: ${funnel24h.trades_opened}`,
             accent: "text-[#10B981]",
           },

@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from dashboard.api.auth import DashboardConfig
 from dashboard.api.schemas import (
+    AiRadarOverview,
     BtcRegimeOverview,
     CandlePoint,
     CircuitBreakerOverview,
@@ -39,10 +40,13 @@ _ALLOWED_TABLES: Set[str] = {
     "brier_tracking",
     "funnel_metrics",
     "pm_market_snapshots",
+    "hazard_blacklist",
+    "macro_radar_state",
 }
 _CLOSED_STATUSES: Tuple[str, ...] = (
     "CLOSED_TP",
     "CLOSED_TP_TRAIL",
+    "CLOSED_TP_RUNNER",
     "CLOSED_BE",
     "CLOSED_SL",
     "CLOSED_MANUAL",
@@ -431,6 +435,12 @@ class ReadOnlyTelemetryReader:
                     self._sel(trade_cols, "initial_atr_14"),
                     self._sel(trade_cols, "trailing_be_activated", default_sql="0"),
                     self._sel(trade_cols, "ratchet_stage", default_sql="0"),
+                    self._sel(trade_cols, "position_size_usd", default_sql="0.0"),
+                    self._sel(trade_cols, "partial_tp_taken", default_sql="0"),
+                    self._sel(trade_cols, "realized_partial_pnl_usd", default_sql="0.0"),
+                    self._sel(trade_cols, "runner_peak_price"),
+                    self._sel(trade_cols, "entry_atr_15m"),
+                    self._sel(trade_cols, "execution_order_type", default_sql="'TAKER_FALLBACK'"),
                     self._sel(trade_cols, "opened_at_utc", default_sql="''"),
                 ]
             )
@@ -443,6 +453,8 @@ class ReadOnlyTelemetryReader:
             ratchet_stage = _safe_int(row["ratchet_stage"], 0)
             if ratchet_stage == 0 and bool(_safe_int(row["trailing_be_activated"], 0)):
                 ratchet_stage = 1
+            partial_taken = bool(_safe_int(row["partial_tp_taken"], 0))
+            size_usd = _safe_float(row["position_size_usd"], 0.0)
             return {
                 "order_id": str(row["order_id"]),
                 "venue": str(row["venue"] or "HYPERLIQUID"),
@@ -453,8 +465,13 @@ class ReadOnlyTelemetryReader:
                 "stop_loss_price": _safe_float(row["stop_loss_price"]),
                 "initial_stop_loss_price": _safe_opt_float(row["initial_stop_loss_price"]),
                 "take_profit_price": _safe_float(row["take_profit_price"]),
-                "initial_atr_14": _safe_opt_float(row["initial_atr_14"]),
+                "initial_atr_14": _safe_opt_float(row["entry_atr_15m"]) or _safe_opt_float(row["initial_atr_14"]),
                 "ratchet_stage": ratchet_stage,
+                "partial_tp_taken": partial_taken,
+                "partial_tp_eligible": partial_taken or size_usd >= 24.0,
+                "realized_partial_pnl_usd": _safe_float(row["realized_partial_pnl_usd"], 0.0),
+                "runner_peak_price": _safe_opt_float(row["runner_peak_price"]),
+                "execution_order_type": str(row["execution_order_type"] or "TAKER_FALLBACK"),
                 "opened_at_utc": str(row["opened_at_utc"] or ""),
             }
         except Exception as exc:
@@ -509,15 +526,21 @@ class ReadOnlyTelemetryReader:
                 resume_at_utc=s.circuit_breaker_until_utc,
             ),
             btc_regime=s.btc_regime,
+            ai_radar=s.ai_radar,
+            risk_regime_mode=s.risk_regime_mode,
+            risk_regime_base_pct=s.risk_regime_base_pct,
             portfolio_open_risk_usd=s.portfolio_open_risk_usd,
             portfolio_max_risk_usd=s.portfolio_max_risk_usd,
             closed_be_count=s.closed_be_count,
             closed_tp_trail_count=s.closed_tp_trail_count,
+            closed_tp_runner_count=s.closed_tp_runner_count,
+            active_runners_count=s.active_runners_count,
             wins=s.wins,
             losses=s.losses,
             total_closed_trades=s.total_closed_trades,
             win_rate_pct=s.win_rate_pct,
             equity_usd=s.equity_usd,
+            peak_equity_usd=s.peak_equity_usd,
         )
 
     def build_snapshot(self, now_utc: Optional[datetime] = None) -> SnapshotResponse:
@@ -591,9 +614,12 @@ class ReadOnlyTelemetryReader:
             verif_cols = self._get_table_columns(conn, "ai_verifications")
             brier_cols = self._get_table_columns(conn, "brier_tracking")
             funnel_cols = self._get_table_columns(conn, "funnel_metrics")
+            hazard_cols = self._get_table_columns(conn, "hazard_blacklist")
+            radar_cols = self._get_table_columns(conn, "macro_radar_state")
 
             # 1. Account Ledger
             equity_usd = self._config.default_initial_equity_usd
+            peak_equity_usd = equity_usd
             avail_margin = equity_usd
             locked_margin = 0.0
             cum_pnl_ledger: Optional[float] = None
@@ -607,16 +633,76 @@ class ReadOnlyTelemetryReader:
                     f"{self._sel(ledger_cols, 'locked_margin_usd', default_sql='0.0')}, "
                     f"{self._sel(ledger_cols, 'realized_pnl_cumulative_usd', default_sql='0.0')}, "
                     f"{self._sel(ledger_cols, 'total_fees_paid_usd', default_sql='0.0')}, "
+                    f"{self._sel(ledger_cols, 'peak_equity_usd')}, "
                     f"{self._sel(ledger_cols, 'updated_at_utc')} "
                     "FROM account_ledger WHERE id = 1"
                 ).fetchone()
                 if l_row is not None:
                     equity_usd = _safe_float(l_row["equity_usd"], equity_usd)
+                    peak_opt = _safe_opt_float(l_row["peak_equity_usd"])
+                    peak_equity_usd = max(equity_usd, peak_opt if peak_opt is not None else equity_usd)
                     avail_margin = _safe_float(l_row["available_margin_usd"], equity_usd)
                     locked_margin = _safe_float(l_row["locked_margin_usd"], 0.0)
                     cum_pnl_ledger = _safe_float(l_row["realized_pnl_cumulative_usd"], 0.0)
                     total_fees = _safe_float(l_row["total_fees_paid_usd"], 0.0)
                     ledger_updated = str(l_row["updated_at_utc"]) if l_row["updated_at_utc"] else None
+
+            # 1b. Async AI Radar State & Active Hazard Blacklist (v3.0, schema-resilient)
+            radar_bias = "NEUTRAL"
+            radar_vol_alert = False
+            radar_conf = 0.5
+            radar_summary = ""
+            radar_updated: Optional[str] = None
+            blacklisted_symbols: List[str] = []
+            if radar_cols and "macro_bias" in radar_cols:
+                try:
+                    m_select = ", ".join(
+                        [
+                            self._sel(radar_cols, "macro_bias", default_sql="'NEUTRAL'"),
+                            self._sel(radar_cols, "volatility_alert", default_sql="0"),
+                            self._sel(radar_cols, "confidence_0_to_1", default_sql="0.5"),
+                            self._sel(radar_cols, "summary", default_sql="''"),
+                            self._sel(radar_cols, "updated_at_utc"),
+                        ]
+                    )
+                    m_row = conn.execute(
+                        f"SELECT {m_select} FROM macro_radar_state WHERE id = 1"
+                    ).fetchone()
+                    if m_row is not None:
+                        radar_bias = str(m_row["macro_bias"] or "NEUTRAL").upper()
+                        radar_vol_alert = bool(_safe_int(m_row["volatility_alert"], 0))
+                        radar_conf = _safe_float(m_row["confidence_0_to_1"], 0.5)
+                        radar_summary = str(m_row["summary"] or "")[:240]
+                        radar_updated = str(m_row["updated_at_utc"]) if m_row["updated_at_utc"] else None
+                except Exception:
+                    pass
+            if hazard_cols and {"symbol", "expires_at_utc"}.issubset(hazard_cols):
+                try:
+                    now_iso_cmp = ref_now.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+                    h_rows = conn.execute(
+                        "SELECT symbol, expires_at_utc FROM hazard_blacklist ORDER BY symbol ASC"
+                    ).fetchall()
+                    for hr in h_rows:
+                        exp_dt = _parse_iso_dt(hr["expires_at_utc"])
+                        if exp_dt is not None and exp_dt > ref_now:
+                            sym_s = str(hr["symbol"] or "").strip().upper()
+                            if sym_s:
+                                blacklisted_symbols.append(sym_s)
+                        elif str(hr["expires_at_utc"] or "") > now_iso_cmp:
+                            sym_s = str(hr["symbol"] or "").strip().upper()
+                            if sym_s:
+                                blacklisted_symbols.append(sym_s)
+                except Exception:
+                    pass
+            ai_radar_overview = AiRadarOverview(
+                macro_bias=radar_bias,
+                volatility_alert=radar_vol_alert,
+                confidence_0_to_1=round(radar_conf, 3),
+                blacklist_count=len(blacklisted_symbols),
+                blacklisted_symbols=blacklisted_symbols,
+                summary=radar_summary,
+                updated_at_utc=radar_updated,
+            )
 
             # 2. Risk State / Circuit Breaker
             cb_active = False
@@ -682,6 +768,11 @@ class ReadOnlyTelemetryReader:
                         self._sel(trade_cols, "ratchet_stage", default_sql="0", prefix="t."),
                         self._sel(trade_cols, "margin_locked_usd", default_sql="0.0", prefix="t."),
                         self._sel(trade_cols, "strategy_type", default_sql="'MOMENTUM_BREAKOUT'", prefix="t."),
+                        self._sel(trade_cols, "partial_tp_taken", default_sql="0", prefix="t."),
+                        self._sel(trade_cols, "realized_partial_pnl_usd", default_sql="0.0", prefix="t."),
+                        self._sel(trade_cols, "runner_peak_price", prefix="t."),
+                        self._sel(trade_cols, "execution_order_type", default_sql="'TAKER_FALLBACK'", prefix="t."),
+                        self._sel(trade_cols, "risk_regime_mode", default_sql="'BASE'", prefix="t."),
                         tier_expr,
                         mult_expr,
                     ]
@@ -717,6 +808,7 @@ class ReadOnlyTelemetryReader:
                     r_stage = _safe_int(row["ratchet_stage"], 0)
                     if r_stage == 0 and trailing_flag:
                         r_stage = 1
+                    partial_taken = bool(_safe_int(row["partial_tp_taken"], 0))
                     open_positions.append(
                         OpenPositionItem(
                             order_id=str(row["order_id"]),
@@ -738,6 +830,12 @@ class ReadOnlyTelemetryReader:
                             mae_pct=round(_safe_float(row["max_adverse_excursion_pct"]), 2),
                             trailing_be_activated=trailing_flag,
                             ratchet_stage=r_stage,
+                            partial_tp_taken=partial_taken,
+                            partial_tp_eligible=partial_taken or (venue_val == "HYPERLIQUID" and size_usd >= 24.0),
+                            realized_partial_pnl_usd=round(_safe_float(row["realized_partial_pnl_usd"]), 4),
+                            runner_peak_price=_safe_opt_float(row["runner_peak_price"]),
+                            execution_order_type=str(row["execution_order_type"] or "TAKER_FALLBACK"),
+                            risk_regime_mode=str(row["risk_regime_mode"] or "BASE"),
                             conviction_tier=str(row["conviction_tier"] or "TIER_2_FULL"),
                             risk_multiplier=_safe_float(row["risk_multiplier"], 1.0),
                             opened_at_utc=str(row["opened_at_utc"] or ""),
@@ -756,6 +854,7 @@ class ReadOnlyTelemetryReader:
             losses = 0
             closed_be_count = 0
             closed_tp_trail_count = 0
+            closed_tp_runner_count = 0
             gross_profit = 0.0
             gross_loss = 0.0
             sum_closed_pnl = 0.0
@@ -773,6 +872,11 @@ class ReadOnlyTelemetryReader:
                         gross_profit += pnl
                     elif pnl < 0.0:
                         gross_loss += abs(pnl)
+                elif row_status == "CLOSED_TP_RUNNER":
+                    closed_tp_runner_count += 1
+                    wins += 1
+                    if pnl > 0.0:
+                        gross_profit += pnl
                 elif row_status == "CLOSED_TP_TRAIL":
                     closed_tp_trail_count += 1
                     wins += 1
@@ -870,15 +974,57 @@ class ReadOnlyTelemetryReader:
                     else:
                         portfolio_open_risk_usd += pos.position_size_usd
             portfolio_open_risk_usd = round(portfolio_open_risk_usd, 2)
-            portfolio_max_risk_usd = round(
-                equity_usd * self._config.max_portfolio_open_risk_pct, 2
-            )
-
             cum_net_pnl = cum_pnl_ledger if cum_pnl_ledger is not None else sum_closed_pnl
             starting_equity = equity_usd - cum_net_pnl
             if starting_equity <= 0.0:
                 starting_equity = self._config.default_initial_equity_usd
             cum_net_pnl_pct = round((cum_net_pnl / starting_equity) * 100.0, 2) if starting_equity > 0 else 0.0
+
+            # Compute active House-Money Risk Regime Mode from equity, peak equity & trailing losses
+            eff_peak_eq = max(peak_equity_usd, starting_equity, equity_usd)
+            dd_from_peak = ((eff_peak_eq - equity_usd) / eff_peak_eq) if eff_peak_eq > 0.0 else 0.0
+            recent_loss_streak = 0
+            for c_row in reversed(closed_rows[-5:]):
+                c_st = str(c_row["status"] or "")
+                c_pnl = _safe_float(c_row["realized_pnl_usd"])
+                if c_st == "CLOSED_BE":
+                    break
+                if c_pnl < -(0.002 * starting_equity):
+                    recent_loss_streak += 1
+                else:
+                    break
+
+            if (
+                equity_usd < starting_equity * 0.95
+                or dd_from_peak >= 0.06
+                or recent_loss_streak >= 2
+            ):
+                risk_regime_mode = "DEFENSE"
+                risk_regime_base_pct = 1.0
+                regime_max_risk_pct = 0.040
+            elif (
+                equity_usd > starting_equity * 1.15
+                and dd_from_peak < 0.03
+                and recent_loss_streak == 0
+            ):
+                risk_regime_mode = "BEAST_2"
+                risk_regime_base_pct = 2.5
+                regime_max_risk_pct = 0.085
+            elif (
+                equity_usd > starting_equity * 1.05
+                and dd_from_peak < 0.04
+                and recent_loss_streak == 0
+            ):
+                risk_regime_mode = "BEAST_1"
+                risk_regime_base_pct = 2.0
+                regime_max_risk_pct = 0.075
+            else:
+                risk_regime_mode = "BASE"
+                risk_regime_base_pct = 1.5
+                regime_max_risk_pct = max(0.045, self._config.max_portfolio_open_risk_pct)
+
+            portfolio_max_risk_usd = round(equity_usd * regime_max_risk_pct, 2)
+            active_runners_count = sum(1 for p in open_positions if p.partial_tp_taken)
 
             # Equity curve (strictly increasing unix timestamps for lightweight-charts)
             equity_curve: List[EquityPoint] = []
@@ -1086,6 +1232,10 @@ class ReadOnlyTelemetryReader:
                         mae_pct=round(_safe_float(row["max_adverse_excursion_pct"]), 2),
                         close_reason=str(row["close_reason"]) if row["close_reason"] else None,
                         conviction_tier=str(row["conviction_tier"] or "NONE"),
+                        execution_order_type=str(row["execution_order_type"] or "TAKER_FALLBACK"),
+                        partial_tp_taken=bool(_safe_int(row["partial_tp_taken"], 0)),
+                        realized_partial_pnl_usd=round(_safe_float(row["realized_partial_pnl_usd"]), 4),
+                        risk_regime_mode=str(row["risk_regime_mode"] or "BASE"),
                         opened_at_utc=str(row["opened_at_utc"] or ""),
                         closed_at_utc=str(row["closed_at_utc"]) if row["closed_at_utc"] else None,
                     )
@@ -1185,6 +1335,8 @@ class ReadOnlyTelemetryReader:
                 losses=losses,
                 closed_be_count=closed_be_count,
                 closed_tp_trail_count=closed_tp_trail_count,
+                closed_tp_runner_count=closed_tp_runner_count,
+                active_runners_count=active_runners_count,
                 win_rate_pct=win_rate_pct,
                 profit_factor=profit_factor,
                 mean_brier_score=mean_brier,
@@ -1192,7 +1344,11 @@ class ReadOnlyTelemetryReader:
                 ai_calls_24h_cap=self._config.max_daily_ai_calls,
                 portfolio_open_risk_usd=portfolio_open_risk_usd,
                 portfolio_max_risk_usd=portfolio_max_risk_usd,
+                peak_equity_usd=round(eff_peak_eq, 2),
+                risk_regime_mode=risk_regime_mode,
+                risk_regime_base_pct=risk_regime_base_pct,
                 btc_regime=btc_regime,
+                ai_radar=ai_radar_overview,
                 circuit_breaker_active=cb_active,
                 circuit_breaker_reason=cb_reason,
                 circuit_breaker_until_utc=cb_until,

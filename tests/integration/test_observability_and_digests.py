@@ -202,6 +202,7 @@ async def test_funnel_metrics_ai_latency_vetoed_csv_export_and_legacy_migration(
         LOGS_DIR=str(logs_dir),
         XAI_API_KEY="test-xai-key",
         GEMINI_API_KEY="test-gemini-key",
+        LEGACY_SYNC_GATE2_ENABLED=True,
     )
 
     def llm_handler(request: httpx.Request) -> httpx.Response:
@@ -394,6 +395,8 @@ async def test_telegram_per_trade_notifications_send_document_and_digest_idempot
         TELEGRAM_BOT_TOKEN=secret_token,
         TELEGRAM_CHAT_ID="555001",
         TELEGRAM_ALLOWED_USER_ID="777001",
+        ENABLE_POLYMARKET=True,
+        PARTIAL_TP_MIN_NOTIONAL_USD=Decimal("999.00"),
     )
 
     sent_messages: List[str] = []

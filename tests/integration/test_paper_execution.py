@@ -31,6 +31,9 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
         SQLITE_DB_PATH=str(db_path),
         XAI_API_KEY="test-xai-key",
         GEMINI_API_KEY="test-gemini-key",
+        LEGACY_SYNC_GATE2_ENABLED=True,
+        PARTIAL_TP_MIN_NOTIONAL_USD=Decimal("999.00"),
+        MAKER_FIRST_ENABLED=False,
     )
 
     orchestrator = BoltEngineOrchestrator(settings=settings)
@@ -115,7 +118,7 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
             assert approved_order is not None
             assert approved_order.symbol_or_market_id == "HYPE"
             assert approved_order.stop_loss_price == Decimal("24.04")
-            assert approved_order.take_profit_price == Decimal("26.92")
+            assert approved_order.take_profit_price == Decimal("27.112")
             # BOLT v2.2 TIER_3_HIGH locked at 1.50% ($1.50 / 0.96 = 1.56 units -> $39.00 notional) while N < 20
             assert approved_order.conviction_tier == "TIER_3_HIGH"
             assert approved_order.risk_multiplier == Decimal("1.00")
@@ -145,9 +148,9 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
             assert updated[0].max_favorable_excursion_pct == pytest.approx(5.0)
             assert updated[0].max_adverse_excursion_pct == pytest.approx(2.0)
 
-            # Price reaches Take-Profit ($27.10 >= $26.92)
+            # Price reaches Take-Profit ($27.20 >= $27.112)
             closed = await orchestrator.portfolio.reconcile_open_positions(
-                live_prices={"HYPE": Decimal("27.10")},
+                live_prices={"HYPE": Decimal("27.20")},
                 now_utc=now_utc + timedelta(minutes=30),
             )
             assert len(closed) == 1
@@ -222,6 +225,8 @@ async def test_polymarket_buy_no_reconciliation_and_gap_sl_accounting(
         PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
         SQLITE_DB_PATH=str(db_path),
         XAI_API_KEY="MOCK",
+        ENABLE_POLYMARKET=True,
+        MAKER_FIRST_ENABLED=False,
     )
 
     def pm_handler(request: httpx.Request) -> httpx.Response:
@@ -501,6 +506,7 @@ async def test_pre_gate2_four_layer_cost_and_margin_shield_and_fair_hl_pm_rankin
         SQLITE_DB_PATH=str(db_path),
         XAI_API_KEY="MOCK",
         GEMINI_API_KEY="",
+        ENABLE_POLYMARKET=True,
     )
 
     orchestrator = BoltEngineOrchestrator(settings=settings)
@@ -530,7 +536,7 @@ async def test_pre_gate2_four_layer_cost_and_margin_shield_and_fair_hl_pm_rankin
         )
         btc_order = await orchestrator.process_anomaly_through_funnel(tight_btc)
         assert btc_order is not None
-        assert btc_order.position_size_usd <= Decimal("70.00")
+        assert btc_order.position_size_usd <= Decimal("87.50")
 
         ledger_after_btc = await orchestrator.ledger_repo.get_ledger()
         assert ledger_after_btc.locked_margin_usd <= Decimal("35.00")
@@ -717,7 +723,7 @@ async def test_unrealized_pnl_triggers_rule2_and_graceful_stop_and_paper_overrid
     )
 
     def hl_drop_handler(request: httpx.Request) -> httpx.Response:
-        # Mark price dropped from 100.0 to 90.0 (-10% on $70 notional = -$7.00 unrealized = -7% drawdown <= -5%!)
+        # Mark price dropped from 100.0 to 87.0 (-13% on $70 notional = -$9.10 unrealized = -9.1% <= -8.0%!)
         return httpx.Response(
             200,
             json=[
@@ -727,9 +733,9 @@ async def test_unrealized_pnl_triggers_rule2_and_graceful_stop_and_paper_overrid
                         "dayNtlVlm": "50000000",
                         "funding": "0.00001",
                         "openInterest": "100000",
-                        "markPx": "90.0",
-                        "midPx": "90.0",
-                        "oraclePx": "90.0",
+                        "markPx": "87.0",
+                        "midPx": "87.0",
+                        "oraclePx": "87.0",
                         "prevDayPx": "100.0",
                     }
                 ],
@@ -840,6 +846,8 @@ async def test_v112_reconcile_funnel_lock_and_pending_margin_reservation(
         PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
         SQLITE_DB_PATH=str(db_path),
         XAI_API_KEY="MOCK",
+        ENABLE_POLYMARKET=True,
+        PARTIAL_TP_MIN_NOTIONAL_USD=Decimal("999.00"),
     )
     now_utc = datetime(2026, 11, 20, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -917,7 +925,7 @@ async def test_v112_reconcile_funnel_lock_and_pending_margin_reservation(
                 update={
                     "order_id": f"ord-pend-{idx}",
                     "symbol_or_market_id": f"PEND{idx}",
-                    "position_size_usd": Decimal("70.00"),  # margin = 70 / 2 = $35 each -> $70 total
+                    "position_size_usd": Decimal("87.50"),  # margin = 87.50 / 2.5 = $35 each -> $70 total
                 }
             )
             await orch.pending_approval_repo.save_pending(
@@ -1030,6 +1038,7 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
         DEEPSEEK_API_KEY="sk-ds-startup-test",
         XAI_API_KEY="",
         GEMINI_API_KEY="",
+        ENABLE_POLYMARKET=True,
     )
     assert settings.max_daily_ai_calls == 30
     assert settings.daily_ai_breakout_reserve == 6
@@ -1040,12 +1049,12 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
     orch = BoltEngineOrchestrator(settings=settings)
     with caplog.at_level("INFO"):
         await orch.initialize()
-    assert any(
-        "search_model=deepseek-flash" in rec.getMessage()
-        for rec in caplog.records
-    )
 
     try:
+        assert any(
+            "search_model=deepseek-flash" in rec.getMessage()
+            for rec in caplog.records
+        )
         base_now = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
 
         async def _record_paid_call(
