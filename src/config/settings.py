@@ -239,6 +239,31 @@ class Settings(BaseSettings):
         le=100,
         alias="HL_DONCHIAN_BREAKOUT_BARS",
     )
+    hl_max_climax_rvol: float = Field(
+        default=8.0,
+        gt=0.0,
+        alias="HL_MAX_CLIMAX_RVOL",
+    )
+    hl_unconditional_climax_rvol: float = Field(
+        default=10.0,
+        gt=0.0,
+        alias="HL_UNCONDITIONAL_CLIMAX_RVOL",
+    )
+    radar_counter_bias_min_score: Decimal = Field(
+        default=Decimal("92"),
+        ge=Decimal("0"),
+        le=Decimal("100"),
+        alias="RADAR_COUNTER_BIAS_MIN_SCORE",
+    )
+    enable_fast_counter_radar_ai_check: bool = Field(
+        default=False,
+        alias="ENABLE_FAST_COUNTER_RADAR_AI_CHECK",
+    )
+    symbol_sl_cooldown_hours: int = Field(
+        default=6,
+        ge=0,
+        alias="SYMBOL_SL_COOLDOWN_HOURS",
+    )
     hl_prefilter_top_liquid_coins: int = Field(
         default=30,
         ge=0,
@@ -267,10 +292,41 @@ class Settings(BaseSettings):
         ge=Decimal("10.00"),
         alias="PARTIAL_TP_MIN_NOTIONAL_USD",
     )
+    ratchet_be_trigger_r: Decimal = Field(
+        default=Decimal("0.95"),
+        gt=Decimal("0"),
+        alias="RATCHET_BE_TRIGGER_R",
+    )
+    ratchet_be_lock_r: Decimal = Field(
+        default=Decimal("0.10"),
+        ge=Decimal("0"),
+        alias="RATCHET_BE_LOCK_R",
+    )
+    partial_tp1_trigger_r: Decimal = Field(
+        default=Decimal("1.00"),
+        gt=Decimal("0"),
+        alias="PARTIAL_TP1_TRIGGER_R",
+    )
+    partial_tp1_fraction: Decimal = Field(
+        default=Decimal("0.50"),
+        gt=Decimal("0"),
+        lt=Decimal("1"),
+        alias="PARTIAL_TP1_FRACTION",
+    )
+    runner_floor_lock_r: Decimal = Field(
+        default=Decimal("0.30"),
+        ge=Decimal("0"),
+        alias="RUNNER_FLOOR_LOCK_R",
+    )
     runner_atr_multiplier: Decimal = Field(
-        default=Decimal("1.5"),
+        default=Decimal("1.2"),
         gt=Decimal("0"),
         alias="RUNNER_ATR_MULTIPLIER",
+    )
+    runner_exhaustion_atr_multiplier: Decimal = Field(
+        default=Decimal("0.75"),
+        gt=Decimal("0"),
+        alias="RUNNER_EXHAUSTION_ATR_MULTIPLIER",
     )
     tp_sl_ratio: Decimal = Field(
         default=Decimal("2.0"),

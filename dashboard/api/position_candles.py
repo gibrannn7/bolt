@@ -16,11 +16,12 @@ ALLOWED_INTERVAL_MS: Dict[str, int] = {
     "1h": 3_600_000,
 }
 
-# Matches BOLT v2.2 Engine A & Engine B Stepped Ratchet SL triggers
-_ENGINE_A_STEP1_R = 1.25
+# Matches BOLT v3.1 Calibrated Early-Lock Stage 1 / Stage 2 Ratchet & Partial-TP1
+_ENGINE_A_STEP1_R = 0.95
 _ENGINE_A_STEP2_R = 1.60
-_ENGINE_B_STEP1_R = 1.00
+_ENGINE_B_STEP1_R = 0.95
 _ENGINE_B_STEP2_R = 1.35
+_PARTIAL_TP1_TRIGGER_R = 1.00
 _DEFAULT_ATR_SL_MULT = 2.4
 
 
@@ -211,7 +212,9 @@ class PositionCandleCache:
         if venue == "HYPERLIQUID" and r_dist > 1e-12 and (partial_tp_eligible or partial_tp_taken):
             is_long = direction.upper() == "LONG"
             tp1_partial_px = round(
-                (entry_px + 1.80 * r_dist) if is_long else max(0.0, entry_px - 1.80 * r_dist),
+                (entry_px + _PARTIAL_TP1_TRIGGER_R * r_dist)
+                if is_long
+                else max(0.0, entry_px - _PARTIAL_TP1_TRIGGER_R * r_dist),
                 8,
             )
 

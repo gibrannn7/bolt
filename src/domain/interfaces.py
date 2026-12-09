@@ -258,6 +258,12 @@ class TradeRepositoryProtocol(Protocol):
         venue: Optional[VenueType] = None,
     ) -> List[TradeRecordDTO]: ...
 
+    async def get_last_stop_loss_closed_at(
+        self,
+        symbol_or_market_id: str,
+        venue: Optional[VenueType] = None,
+    ) -> Optional[datetime]: ...
+
     async def update_stop_loss(
         self,
         order_id: str,

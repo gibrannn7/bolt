@@ -354,6 +354,74 @@ class PortfolioManager:
                     )
                     continue
 
+                # BOLT v3.1: Macro Radar Alignment Guard ($0 cost; defers RISK_OFF/RISK_ON only if fast AI check is enabled)
+                radar_state = self._ai_radar.get_macro_state(now_utc=ref_now)
+                radar_ok, radar_reason = Gate3RiskEngine.check_macro_radar_alignment(
+                    anomaly=anom,
+                    macro_radar_state=radar_state,
+                    btc_regime=btc_regime,
+                    min_override_score=self._settings.radar_counter_bias_min_score,
+                )
+                if not radar_ok and (
+                    radar_reason.startswith("MACRO_PANIC_BLOCK")
+                    or not self._settings.enable_fast_counter_radar_ai_check
+                ):
+                    logger.info(
+                        "[INFO] Pre-Gate-2 Shield: Skipping %s %s (%s).",
+                        anom.symbol_or_market_id,
+                        anom.proposed_direction.value,
+                        radar_reason,
+                    )
+                    self._emit_shield_event(
+                        anom,
+                        "DROP",
+                        radar_reason,
+                        ref_now,
+                        extra_metrics={
+                            "macro_bias": radar_state.macro_bias.value,
+                            "quant_score": float(anom.quant_composite_score),
+                        },
+                    )
+                    continue
+
+            # BOLT v3.1: Per-Symbol Post-SL Whipsaw Cooldown (blocks re-entering same symbol in either direction)
+            if (
+                anom.venue == VenueType.HYPERLIQUID
+                and self._settings.symbol_sl_cooldown_hours > 0
+                and hasattr(self._trade_repo, "get_last_stop_loss_closed_at")
+            ):
+                try:
+                    last_sl_dt = await self._trade_repo.get_last_stop_loss_closed_at(
+                        symbol_or_market_id=anom.symbol_or_market_id,
+                        venue=anom.venue,
+                    )
+                except Exception:
+                    last_sl_dt = None
+                if last_sl_dt is not None:
+                    sl_elapsed_h = (ref_now - last_sl_dt).total_seconds() / 3600.0
+                    if 0.0 <= sl_elapsed_h < float(self._settings.symbol_sl_cooldown_hours):
+                        logger.info(
+                            "[INFO] Pre-Gate-2 Shield: Skipping %s %s (SL_WHIPSAW_COOLDOWN: %.1fh < %dh).",
+                            anom.symbol_or_market_id,
+                            anom.proposed_direction.value,
+                            sl_elapsed_h,
+                            self._settings.symbol_sl_cooldown_hours,
+                        )
+                        self._emit_shield_event(
+                            anom,
+                            "DROP",
+                            (
+                                f"SL_WHIPSAW_COOLDOWN ({sl_elapsed_h:.1f}h "
+                                f"< {self._settings.symbol_sl_cooldown_hours}h post-SL)"
+                            ),
+                            ref_now,
+                            extra_metrics={
+                                "sl_cooldown_hours": self._settings.symbol_sl_cooldown_hours,
+                                "elapsed_hours": round(sl_elapsed_h, 2),
+                            },
+                        )
+                        continue
+
             # BOLT v2.2: Pre-Gate-2 Adaptive BTC Macro Regime Filter ($0 AI cost)
             if anom.venue == VenueType.HYPERLIQUID and btc_regime is not None:
                 is_counter_bear = (
@@ -1984,16 +2052,18 @@ class PortfolioManager:
             if trade.filled_units is not None and trade.filled_units > Decimal("0")
             else trade.position_size_units
         )
-        closed_units = (total_units * Decimal("0.5")).quantize(quantum, rounding=ROUND_DOWN)
+        partial_frac = self._settings.partial_tp1_fraction
+        closed_units = (total_units * partial_frac).quantize(quantum, rounding=ROUND_DOWN)
         remaining_units = (total_units - closed_units).quantize(quantum, rounding=ROUND_DOWN)
         if closed_units <= Decimal("0") or remaining_units <= Decimal("0"):
             return None
 
         partial_exit_px = current_px
+        floor_lock_r = self._settings.runner_floor_lock_r
         new_sl_raw = (
-            trade.entry_price + (Gate3RiskEngine.RUNNER_FLOOR_LOCK_R * initial_r_dist)
+            trade.entry_price + (floor_lock_r * initial_r_dist)
             if is_long
-            else trade.entry_price - (Gate3RiskEngine.RUNNER_FLOOR_LOCK_R * initial_r_dist)
+            else trade.entry_price - (floor_lock_r * initial_r_dist)
         )
         new_sl = round_hyperliquid_price(new_sl_raw, sz_decimals=sz_dec)
         if (is_long and new_sl <= trade.stop_loss_price) or (
@@ -2170,8 +2240,8 @@ class PortfolioManager:
                 outcome="PASS",
                 direction=trade.direction.value,
                 reason=(
-                    f"PARTIAL_TP1_FILLED: 50% locked ${partial_net_pnl:+.2f} @ {partial_exit_px} | "
-                    f"Runner SL -> {new_sl}"
+                    f"PARTIAL_TP1_FILLED: {int(round(float(partial_frac) * 100))}% locked "
+                    f"${partial_net_pnl:+.2f} @ {partial_exit_px} | Runner SL -> {new_sl}"
                 ),
                 metrics={
                     "event": "PARTIAL_TP1_FILLED",
@@ -2198,6 +2268,7 @@ class PortfolioManager:
         hl_user_fills: Optional[List[Dict[str, Any]]] = None,
         pm_positions: Optional[List[Dict[str, Any]]] = None,
         pm_open_orders: Optional[List[Dict[str, Any]]] = None,
+        exhaustion_by_symbol: Optional[Dict[str, bool]] = None,
     ) -> List[TradeRecordDTO]:
         """
         Monitors all OPEN positions across Hyperliquid and Polymarket (both PAPER and LIVE):
@@ -2517,7 +2588,7 @@ class PortfolioManager:
                         if trade.direction == SignalDirection.LONG
                         else (trade.entry_price - current_px)
                     )
-                    if (fav_move / init_r) >= Gate3RiskEngine.PARTIAL_TP1_TRIGGER_R:
+                    if (fav_move / init_r) >= self._settings.partial_tp1_trigger_r:
                         harvested = await self._harvest_partial_tp1_and_activate_runner(
                             trade=trade,
                             current_px=current_px,
@@ -2690,6 +2761,10 @@ class PortfolioManager:
                     or (initial_r_dist / self._settings.hl_sl_atr_multiplier)
                 )
                 if initial_r_dist > Decimal("0") and atr_ref > Decimal("0"):
+                    is_exhausted = bool(
+                        exhaustion_by_symbol
+                        and exhaustion_by_symbol.get(trade.symbol_or_market_id, False)
+                    )
                     new_peak, new_runner_sl = Gate3RiskEngine.compute_runner_chandelier_stop(
                         entry_price=trade.entry_price,
                         current_price=current_px,
@@ -2699,7 +2774,10 @@ class PortfolioManager:
                         atr_15m=atr_ref,
                         direction=trade.direction,
                         runner_atr_multiplier=self._settings.runner_atr_multiplier,
+                        floor_lock_r=self._settings.runner_floor_lock_r,
                         sz_decimals=trade.sz_decimals,
+                        exhaustion_detected=is_exhausted,
+                        exhaustion_atr_multiplier=self._settings.runner_exhaustion_atr_multiplier,
                     )
                     peak_changed = (
                         trade.runner_peak_price is None or new_peak != trade.runner_peak_price
@@ -2775,7 +2853,7 @@ class PortfolioManager:
                         self._settings.hl_taker_fee_bps * Decimal("2")
                     ) / Decimal("10000")
                     if is_runner_eligible:
-                        # Stage 1 pre-TP1 ratchet: >= +1.20R -> SL = entry +/- 0.12R
+                        # Stage 1 pre-TP1 ratchet: >= RATCHET_BE_TRIGGER_R -> SL = entry +/- RATCHET_BE_LOCK_R
                         ratchet_res: Optional[tuple[Decimal, int]] = None
                         if effective_ratchet_stage < 1:
                             fav_move = (
@@ -2785,9 +2863,9 @@ class PortfolioManager:
                             )
                             if fav_move > Decimal("0") and (
                                 fav_move / initial_r_dist
-                            ) >= Gate3RiskEngine.PARTIAL_STAGE1_TRIGGER_R:
+                            ) >= self._settings.ratchet_be_trigger_r:
                                 lock_off = max(
-                                    Gate3RiskEngine.PARTIAL_STAGE1_LOCK_R * initial_r_dist,
+                                    self._settings.ratchet_be_lock_r * initial_r_dist,
                                     trade.entry_price
                                     * (roundtrip_fee_rate + Gate3RiskEngine.TRAILING_BE_SLIPPAGE_BUFFER),
                                 )
@@ -2807,10 +2885,11 @@ class PortfolioManager:
                                 ):
                                     ratchet_res = (cand_sl, 1)
                     else:
-                        step1_mult = (
+                        step1_mult = min(
+                            self._settings.ratchet_be_trigger_r,
                             self._settings.trailing_be_multiplier_mean_rev
                             if trade.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
-                            else self._settings.trailing_be_multiplier
+                            else self._settings.trailing_be_multiplier,
                         )
                         ratchet_res = Gate3RiskEngine.compute_stepped_ratchet_stop(
                             entry_price=trade.entry_price,
@@ -2824,6 +2903,7 @@ class PortfolioManager:
                             slippage_buffer=Gate3RiskEngine.TRAILING_BE_SLIPPAGE_BUFFER,
                             sz_decimals=trade.sz_decimals,
                             step1_trigger_r=step1_mult,
+                            step1_lock_r=self._settings.ratchet_be_lock_r,
                         )
                     if ratchet_res is not None:
                         new_sl, new_stage = ratchet_res

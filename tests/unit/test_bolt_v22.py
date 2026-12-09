@@ -753,7 +753,7 @@ async def test_v22_parallel_gate2_semaphore_and_live_requote_chase_guard(tmp_pat
     try:
         now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
 
-        # 1. Parallel Gate-2 timing check (3 candidates * 0.15s delay -> concurrent < 0.36s!)
+        # 1. Parallel Gate-2 timing check (3 candidates * 0.25s delay -> concurrent < 0.65s vs 0.75s sequential)
         orig_verify = orch.gate2.verify_anomaly
         in_flight = 0
         max_concurrent = 0
@@ -762,7 +762,7 @@ async def test_v22_parallel_gate2_semaphore_and_live_requote_chase_guard(tmp_pat
             nonlocal in_flight, max_concurrent
             in_flight += 1
             max_concurrent = max(max_concurrent, in_flight)
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.25)
             try:
                 return await orig_verify(anom)
             finally:
@@ -792,7 +792,7 @@ async def test_v22_parallel_gate2_semaphore_and_live_requote_chase_guard(tmp_pat
         elapsed = time.monotonic() - t0
 
         assert max_concurrent >= 2
-        assert elapsed < 0.42  # Strictly faster than 3 * 0.15s sequential!
+        assert elapsed < 0.65  # Strictly faster than 3 * 0.25s sequential!
 
         # ETH (+0.90% > 0.60% max chase) MUST have been aborted with STALE_PRICE_ABORT!
         approved_syms = {o.symbol_or_market_id for o in approved}
@@ -1030,7 +1030,7 @@ async def test_v22_dashboard_position_candles_cache_auth_and_overview_endpoint(
         assert j1["chart_mode"] == "CANDLES"
         assert j1["cached"] is False
         assert len(j1["candles"]) == 10
-        assert j1["ratchet_step1_price"] == pytest.approx(104.50, abs=0.01)
+        assert j1["ratchet_step1_price"] == pytest.approx(103.42, abs=0.01)
         assert j1["ratchet_step2_price"] == pytest.approx(105.76, abs=0.01)
         assert fetch_calls == 1
 

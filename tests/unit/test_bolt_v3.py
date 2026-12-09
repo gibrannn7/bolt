@@ -14,12 +14,14 @@ from src.config.settings import Settings
 from src.domain.dtos import (
     AIVerificationResultDTO,
     ApprovedOrderDTO,
+    BtcMacroRegimeDTO,
     CandleDTO,
     HyperliquidAssetContextDTO,
     MarketAnomalyDTO,
     TradeRecordDTO,
 )
 from src.domain.enums import (
+    BtcRegimeState,
     ExecutionMode,
     ExecutionOrderType,
     MacroBias,
@@ -244,8 +246,12 @@ async def test_v30_ai_radar_service_blacklist_ttl_and_zero_blocking_fallback(
             ai_radar=radar,
             telemetry_bus=tel_bus,
         )
-        hack_anom = _make_hl_anomaly("a-hack", symbol="HACKCOIN", now=now + timedelta(minutes=5))
-        sol_anom = _make_hl_anomaly("a-sol", symbol="SOL", now=now + timedelta(minutes=5))
+        hack_anom = _make_hl_anomaly(
+            "a-hack", symbol="HACKCOIN", direction=SignalDirection.SHORT, now=now + timedelta(minutes=5)
+        )
+        sol_anom = _make_hl_anomaly(
+            "a-sol", symbol="SOL", direction=SignalDirection.SHORT, now=now + timedelta(minutes=5)
+        )
         passed = await pmgr.filter_anomalies_pre_gate2(
             [hack_anom, sol_anom],
             risk_engine=engine,
@@ -492,27 +498,27 @@ async def test_v30_asymmetric_partial_tp_runner_lifecycle_and_small_notional_fal
         assert order is not None
         assert order.partial_tp_eligible is True
         assert order.stop_loss_price == Decimal("96.4")
-        assert order.take_profit_price == Decimal("106.48")
+        assert order.take_profit_price == Decimal("103.6")
 
         opened = await pmgr.execute_approved_order(order, verification=verif, now_utc=now)
         initial_units = opened.position_size_units
         initial_margin = opened.margin_locked_usd
 
-        # Stage 1: +1.20R ($104.32) -> SL moves to +0.12R ($100.43)
+        # Stage 1: +0.95R ($103.42) -> SL moves to +0.10R ($100.36)
         await pmgr.reconcile_open_positions(
-            live_prices={"SOL": Decimal("104.40")},
+            live_prices={"SOL": Decimal("103.50")},
             atr_by_symbol={"SOL": Decimal("1.50")},
             now_utc=now + timedelta(minutes=10),
         )
         t_s1 = await trade_repo.get_trade(opened.order_id)
         assert t_s1 is not None
         assert t_s1.ratchet_stage == 1
-        assert t_s1.stop_loss_price == Decimal("100.43")
+        assert t_s1.stop_loss_price == Decimal("100.36")
         assert t_s1.partial_tp_taken is False
 
-        # Stage 2: +1.80R ($106.48) -> 50% harvest + SL moves to +0.25R ($100.90) + Runner activated
+        # Stage 2: +1.00R ($103.60) -> 50% harvest + SL moves to +0.30R ($101.08) + Runner activated
         await pmgr.reconcile_open_positions(
-            live_prices={"SOL": Decimal("106.50")},
+            live_prices={"SOL": Decimal("103.80")},
             atr_by_symbol={"SOL": Decimal("1.50")},
             now_utc=now + timedelta(minutes=20),
         )
@@ -523,8 +529,8 @@ async def test_v30_asymmetric_partial_tp_runner_lifecycle_and_small_notional_fal
         assert t_s2.position_size_units < initial_units
         assert t_s2.margin_locked_usd < initial_margin
         assert t_s2.realized_partial_pnl_usd > Decimal("0")
-        assert t_s2.stop_loss_price == Decimal("100.9")
-        assert t_s2.runner_peak_price == Decimal("106.50")
+        assert t_s2.stop_loss_price == Decimal("101.08")
+        assert t_s2.runner_peak_price == Decimal("103.80")
 
         ledger_mid = await ledger_repo.get_ledger()
         assert ledger_mid.equity_usd > Decimal("100.00")
@@ -1073,7 +1079,7 @@ async def test_v30_quant_first_end_to_end_and_dashboard_v30_api(
         cdl_data = cdl.json()
         assert cdl_data["partial_tp_taken"] is True
         assert cdl_data["runner_peak_price"] == pytest.approx(107.20, abs=0.01)
-        assert cdl_data["tp1_partial_price"] == pytest.approx(106.48, abs=0.02)
+        assert cdl_data["tp1_partial_price"] == pytest.approx(103.60, abs=0.02)
 
 
 @pytest.mark.asyncio
@@ -1714,5 +1720,601 @@ async def test_v302_ai_radar_retry_gemini_fallback_and_dashboard_quota_sync(
             snap = tc.get("/api/v1/snapshot", headers=headers)
             assert snap.status_code == 200
             assert snap.json()["summary"]["ai_calls_24h_used"] == 1
+    finally:
+        await client.close()
+
+
+def test_v31_engine_b_strict_directional_funding_aave_short_replay() -> None:
+    """
+    BOLT v3.1 Regression 1 (Exact Day-1 AAVE SHORT Funding-Direction Bug Replay):
+    1. Engine B SHORT mean-reversion (`vwap_z >= +2.0`, `RSI >= 76`, `rev_clv >= 0.65`, stalling OI)
+       MUST BE REJECTED when `funding_hourly = -0.000008` (negative funding = crowded shorts / short squeeze).
+    2. Engine B SHORT MUST BE REJECTED when `funding_hourly < 0` and `funding_rate_1h_delta > 0`
+       (active short-squeeze unwind).
+    3. Flipping to crowded longs (`funding_hourly = +0.000015 >= +0.000010`) MUST BE ACCEPTED.
+    4. Symmetric LONG mean-reversion rejects positive funding (`+0.000008`) and accepts crowded shorts (`-0.000015`).
+    """
+    # Anchor at 00:00 UTC so all 96 session bars sit in one UTC day, keeping VWAP near 200
+    # while the final 10 bars spike > +2.5 SD above VWAP with RSI >= 80
+    day_midnight_ms = (1_765_000_000_000 // 86_400_000) * 86_400_000
+    candles_short: List[CandleDTO] = []
+    px = 200.0
+    for i in range(95):
+        if i < 82:
+            o = 200.0
+            c = 200.0 + (0.15 if i % 2 == 0 else -0.15)
+            h = max(o, c) + 0.30
+            l = min(o, c) - 0.30
+            vol = "2000.0" if i < 65 else "1000.0"
+        else:
+            o = px
+            c = px * 1.0065
+            h = c * 1.0010
+            l = o * 0.9995
+            vol = "1000.0"
+        candles_short.append(
+            CandleDTO(
+                timestamp_open_ms=day_midnight_ms + i * 900_000,
+                timestamp_close_ms=day_midnight_ms + (i + 1) * 900_000,
+                symbol="AAVE",
+                interval="15m",
+                open=Decimal(f"{o:.4f}"),
+                high=Decimal(f"{h:.4f}"),
+                low=Decimal(f"{l:.4f}"),
+                close=Decimal(f"{c:.4f}"),
+                volume=Decimal(vol),
+                num_trades=100,
+            )
+        )
+        px = c
+    # Final blow-off exhaustion bar with strong upper wick -> rev_clv for SHORT ~0.82
+    candles_short.append(
+        CandleDTO(
+            timestamp_open_ms=day_midnight_ms + 95 * 900_000,
+            timestamp_close_ms=day_midnight_ms + 96 * 900_000,
+            symbol="AAVE",
+            interval="15m",
+            open=Decimal(f"{px * 1.005:.4f}"),
+            high=Decimal(f"{px * 1.018:.4f}"),
+            low=Decimal(f"{px * 1.000:.4f}"),
+            close=Decimal(f"{px * 1.003:.4f}"),
+            volume=Decimal("2600.0"),
+            num_trades=260,
+        )
+    )
+    now_ms = candles_short[-1].timestamp_close_ms + 5_000
+    last_px = candles_short[-1].close
+
+    def _mk_asset(funding_h: float, px_d: Decimal) -> HyperliquidAssetContextDTO:
+        return HyperliquidAssetContextDTO(
+            coin="AAVE",
+            asset_index=5,
+            sz_decimals=2,
+            max_leverage=10,
+            day_ntl_vlm=Decimal("45000000"),
+            funding_hourly=funding_h,
+            open_interest=3_000_000.0,
+            mark_px=px_d,
+            mid_px=px_d,
+            oracle_px=px_d,
+            prev_day_px=Decimal("200.00"),
+        )
+
+    gate1 = Gate1QuantFilter(hl_enable_engine_a=False, hl_enable_engine_b=True)
+
+    # 1. Exact Day-1 AAVE SHORT bug replay: negative funding (-0.000008) + stalling OI (0.0%) -> MUST REJECT!
+    res_neg = gate1.evaluate_hyperliquid_asset(
+        asset=_mk_asset(-0.000008, last_px),
+        candles_15m=candles_short,
+        oi_delta_1h_pct=0.0,
+        oi_delta_15m_pct=0.0,
+        btc_1h_return_pct=0.0,
+        funding_rate_1h_delta=0.0,
+        now_ms=now_ms,
+    )
+    assert res_neg is None
+    assert "mr_funding_misaligned" in gate1._last_drop_reasons.get("AAVE", "")
+
+    # 2. Active short-squeeze unwind (funding < 0 and rising delta > 0) -> MUST REJECT!
+    res_unwind = gate1.evaluate_hyperliquid_asset(
+        asset=_mk_asset(-0.000004, last_px),
+        candles_15m=candles_short,
+        oi_delta_1h_pct=-0.01,
+        oi_delta_15m_pct=0.0,
+        btc_1h_return_pct=0.0,
+        funding_rate_1h_delta=0.000010,
+        now_ms=now_ms,
+    )
+    assert res_unwind is None
+
+    # 3. Crowded longs (+0.000015 >= +0.000010) -> MUST ACCEPT as MEAN_REVERSION_SQUEEZE SHORT!
+    res_ok = gate1.evaluate_hyperliquid_asset(
+        asset=_mk_asset(0.000015, last_px),
+        candles_15m=candles_short,
+        oi_delta_1h_pct=0.0,
+        oi_delta_15m_pct=0.0,
+        btc_1h_return_pct=0.0,
+        funding_rate_1h_delta=0.0,
+        now_ms=now_ms,
+    )
+    assert res_ok is not None
+    assert res_ok.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+    assert res_ok.proposed_direction == SignalDirection.SHORT
+
+    # 4. Symmetric LONG mean-reversion: oversold dump with hammer wick
+    candles_long: List[CandleDTO] = []
+    px_l = 200.0
+    for i in range(95):
+        if i < 82:
+            o = 200.0
+            c = 200.0 + (-0.15 if i % 2 == 0 else 0.15)
+            h = max(o, c) + 0.30
+            l = min(o, c) - 0.30
+            vol = "2000.0" if i < 65 else "1000.0"
+        else:
+            o = px_l
+            c = px_l * 0.9935
+            h = o * 1.0005
+            l = c * 0.9990
+            vol = "1000.0"
+        candles_long.append(
+            CandleDTO(
+                timestamp_open_ms=day_midnight_ms + i * 900_000,
+                timestamp_close_ms=day_midnight_ms + (i + 1) * 900_000,
+                symbol="AAVE",
+                interval="15m",
+                open=Decimal(f"{o:.4f}"),
+                high=Decimal(f"{h:.4f}"),
+                low=Decimal(f"{l:.4f}"),
+                close=Decimal(f"{c:.4f}"),
+                volume=Decimal(vol),
+                num_trades=100,
+            )
+        )
+        px_l = c
+    candles_long.append(
+        CandleDTO(
+            timestamp_open_ms=day_midnight_ms + 95 * 900_000,
+            timestamp_close_ms=day_midnight_ms + 96 * 900_000,
+            symbol="AAVE",
+            interval="15m",
+            open=Decimal(f"{px_l * 0.995:.4f}"),
+            high=Decimal(f"{px_l * 1.000:.4f}"),
+            low=Decimal(f"{px_l * 0.982:.4f}"),
+            close=Decimal(f"{px_l * 0.997:.4f}"),
+            volume=Decimal("2600.0"),
+            num_trades=260,
+        )
+    )
+    last_px_l = candles_long[-1].close
+    res_long_bad = gate1.evaluate_hyperliquid_asset(
+        asset=_mk_asset(0.000008, last_px_l),
+        candles_15m=candles_long,
+        oi_delta_1h_pct=0.0,
+        oi_delta_15m_pct=0.0,
+        btc_1h_return_pct=0.0,
+        now_ms=now_ms,
+    )
+    assert res_long_bad is None
+    res_long_ok = gate1.evaluate_hyperliquid_asset(
+        asset=_mk_asset(-0.000015, last_px_l),
+        candles_15m=candles_long,
+        oi_delta_1h_pct=0.0,
+        oi_delta_15m_pct=0.0,
+        btc_1h_return_pct=0.0,
+        now_ms=now_ms,
+    )
+    assert res_long_ok is not None
+    assert res_long_ok.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+    assert res_long_ok.proposed_direction == SignalDirection.LONG
+
+
+@pytest.mark.asyncio
+async def test_v31_climax_blowoff_cap_counter_radar_guard_and_6h_sl_whipsaw_cooldown(
+    tmp_path: Path,
+) -> None:
+    """
+    BOLT v3.1 Regression 2 (Exact Day-1 AAVE LONG Climax + RISK_OFF Counter-Trend + 6h Post-SL Cooldown):
+    1. Engine A rejects `RVOL=11.71x, CLV=0.67` (and `RVOL=8.5x, CLV=0.72 < 0.80` or `RVOL=10.5x, CLV=0.95`),
+       while allowing `RVOL=8.5x, CLV=0.88 >= 0.80` (`<= 10.0x`).
+    2. Macro Radar Guard (`RADAR_COUNTER_BIAS_MIN_SCORE=92`):
+       - `RISK_OFF` blocks counter-trend `LONG` with `score=84` (or `NEUTRAL` BTC regime) in Shield & Gate 3.
+       - `RISK_OFF` allows `LONG` ONLY when `score >= 92` AND `btc_regime == SEVERE_BULL` (at `0.75x` scale).
+       - Symmetric `RISK_ON` blocks counter-trend `SHORT` unless `score >= 92` AND `btc_regime == SEVERE_BEAR`.
+    3. Per-Symbol 6h Post-SL Whipsaw Cooldown (`SYMBOL_SL_COOLDOWN_HOURS=6`):
+       - After `AAVE SHORT` closes at `STOP_LOSS_HIT`, re-entering `AAVE` in EITHER direction within 6h is blocked,
+         while unrelated symbol `SOL` passes, and `AAVE` unlocks cleanly at `6h + 1m`.
+    """
+    # 1. Engine A Climax Blow-Off Rejection (AAVE LONG RVOL=11.71x, CLV=0.67)
+    base_candles = _make_100h_breakout_15m_candles(symbol="AAVE", bars=400, last_vol_mult=11.71)
+    # Adjust final candle so directional CLV = 0.67 (upper rejection wick on climax spike!)
+    c_last = base_candles[-1]
+    lo_f = float(c_last.low)
+    hi_f = float(c_last.close) + (float(c_last.close) - lo_f) * (0.33 / 0.67)
+    climax_candles = base_candles[:-1] + [
+        c_last.model_copy(update={"high": Decimal(f"{hi_f:.4f}")})
+    ]
+    now_ms = climax_candles[-1].timestamp_close_ms + 5_000
+    aave_asset = HyperliquidAssetContextDTO(
+        coin="AAVE",
+        asset_index=5,
+        sz_decimals=2,
+        max_leverage=10,
+        day_ntl_vlm=Decimal("60000000"),
+        funding_hourly=-0.00001,
+        open_interest=4_000_000.0,
+        mark_px=climax_candles[-1].close,
+        mid_px=climax_candles[-1].close,
+        oracle_px=climax_candles[-1].close,
+        prev_day_px=climax_candles[-96].close,
+    )
+    gate1 = Gate1QuantFilter(
+        hl_min_adx_15m=25.0,
+        hl_require_1h_ema_trend=True,
+        hl_donchian_breakout_bars=20,
+        hl_max_climax_rvol=8.0,
+        hl_unconditional_climax_rvol=10.0,
+        hl_enable_engine_b=False,
+    )
+    dropped_climax = gate1.evaluate_hyperliquid_asset(
+        asset=aave_asset,
+        candles_15m=climax_candles,
+        oi_delta_1h_pct=0.02,
+        oi_delta_15m_pct=0.005,
+        btc_1h_return_pct=0.005,
+        now_ms=now_ms,
+    )
+    assert dropped_climax is None
+    assert "climax_blowoff" in gate1._last_drop_reasons.get("AAVE", "")
+
+    # RVOL=8.5x with strong close (CLV >= 0.85) passes (<= 10x unconditional cap)
+    strong_candles = _make_100h_breakout_15m_candles(symbol="AAVE", bars=400, last_vol_mult=8.5)
+    aave_strong_asset = aave_asset.model_copy(
+        update={
+            "mark_px": strong_candles[-1].close,
+            "mid_px": strong_candles[-1].close,
+            "oracle_px": strong_candles[-1].close,
+        }
+    )
+    passed_strong = gate1.evaluate_hyperliquid_asset(
+        asset=aave_strong_asset,
+        candles_15m=strong_candles,
+        oi_delta_1h_pct=0.02,
+        oi_delta_15m_pct=0.005,
+        btc_1h_return_pct=0.005,
+        now_ms=strong_candles[-1].timestamp_close_ms + 5_000,
+    )
+    assert passed_strong is not None
+    assert passed_strong.proposed_direction == SignalDirection.LONG
+
+    # RVOL=10.5x even with high CLV (~0.88) MUST STILL REJECT (unconditional > 10.0x cap)
+    blowoff_candles = _make_100h_breakout_15m_candles(symbol="AAVE", bars=400, last_vol_mult=10.5)
+    dropped_uncond = gate1.evaluate_hyperliquid_asset(
+        asset=aave_asset.model_copy(
+            update={
+                "mark_px": blowoff_candles[-1].close,
+                "mid_px": blowoff_candles[-1].close,
+                "oracle_px": blowoff_candles[-1].close,
+            }
+        ),
+        candles_15m=blowoff_candles,
+        oi_delta_1h_pct=0.02,
+        oi_delta_15m_pct=0.005,
+        btc_1h_return_pct=0.005,
+        now_ms=blowoff_candles[-1].timestamp_close_ms + 5_000,
+    )
+    assert dropped_uncond is None
+    assert "climax_blowoff" in gate1._last_drop_reasons.get("AAVE", "")
+
+    # 2. Macro Radar Alignment Guard + 3. Per-Symbol 6h Post-SL Whipsaw Cooldown
+    db_file = tmp_path / "v31_guards.db"
+    client = SQLiteClient(str(db_file))
+    await client.initialize()
+    try:
+        trade_repo = TradeRepository(client)
+        ledger_repo = AccountLedgerRepository(client)
+        anom_repo = AnomalyRepository(client)
+        verif_repo = AIVerificationRepository(client)
+        hazard_repo = HazardBlacklistRepository(client)
+        macro_repo = MacroRadarRepository(client)
+        now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=timezone.utc)
+        await ledger_repo.initialize_ledger(Decimal("100.00"), now_utc=now)
+
+        class _RiskOffRouter:
+            async def scan_macro_and_hazards(self, top_symbols: Any, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
+                return {
+                    "macro_bias": "RISK_OFF",
+                    "volatility_alert": False,
+                    "confidence_0_to_1": 0.85,
+                    "summary": "Macro headwinds",
+                    "source_model": "deepseek-flash",
+                    "hazards": [],
+                }
+
+        radar = AiRadarService(
+            llm_router=_RiskOffRouter(),  # type: ignore[arg-type]
+            hazard_repo=hazard_repo,
+            macro_repo=macro_repo,
+        )
+        risk_off_state = await radar.refresh_once(["BTC", "AAVE", "SOL"], now_utc=now)
+        settings = Settings(_env_file=None, SQLITE_DB_PATH=str(db_file))  # type: ignore[call-arg]
+        engine = Gate3RiskEngine(
+            trade_repo=trade_repo,
+            ledger_repo=ledger_repo,
+            starting_daily_equity_usd=Decimal("100.00"),
+        )
+        pmgr = PortfolioManager(
+            settings=settings,
+            trade_repo=trade_repo,
+            ledger_repo=ledger_repo,
+            anomaly_repo=anom_repo,
+            verification_repo=verif_repo,
+            ai_radar=radar,
+        )
+
+        aave_long_84 = _make_hl_anomaly(
+            "a-long-84", symbol="AAVE", direction=SignalDirection.LONG, now=now
+        ).model_copy(update={"quant_composite_score": Decimal("84")})
+        aave_long_94 = _make_hl_anomaly(
+            "a-long-94", symbol="AAVE", direction=SignalDirection.LONG, now=now
+        ).model_copy(update={"quant_composite_score": Decimal("94")})
+        btc_neutral = BtcMacroRegimeDTO(state=BtcRegimeState.NEUTRAL)
+        btc_severe_bull = BtcMacroRegimeDTO(state=BtcRegimeState.SEVERE_BULL)
+
+        # Counter-trend LONG in RISK_OFF with score=84 -> BLOCKED in Shield & Gate 3
+        shield_blocked = await pmgr.filter_anomalies_pre_gate2(
+            [aave_long_84], risk_engine=engine, now_utc=now, btc_regime=btc_severe_bull
+        )
+        assert shield_blocked == []
+        g3_blocked = await engine.evaluate_and_size(
+            aave_long_84,
+            _make_verif("a-long-84", prob=0.70, score=84),
+            now_utc=now,
+            btc_regime=btc_severe_bull,
+            macro_radar_state=risk_off_state,
+        )
+        assert g3_blocked is None
+        assert engine.last_rejection_code == "RADAR_COUNTER_BIAS_BLOCK"
+
+        # Score >= 92 WITHOUT SEVERE_BULL -> STILL BLOCKED
+        g3_no_bull = await engine.evaluate_and_size(
+            aave_long_94,
+            _make_verif("a-long-94", prob=0.70, score=94),
+            now_utc=now,
+            btc_regime=btc_neutral,
+            macro_radar_state=risk_off_state,
+        )
+        assert g3_no_bull is None
+        assert engine.last_rejection_code == "RADAR_COUNTER_BIAS_BLOCK"
+
+        # Score >= 92 WITH SEVERE_BULL -> ALLOWED!
+        g3_override = await engine.evaluate_and_size(
+            aave_long_94,
+            _make_verif("a-long-94", prob=0.70, score=94),
+            now_utc=now,
+            btc_regime=btc_severe_bull,
+            macro_radar_state=risk_off_state,
+        )
+        assert g3_override is not None
+
+        # Symmetric RISK_ON blocks SHORT unless score >= 92 AND SEVERE_BEAR
+        risk_on_state = risk_off_state.model_copy(update={"macro_bias": MacroBias.RISK_ON})
+        sol_short_88 = _make_hl_anomaly(
+            "a-short-88", symbol="SOL", direction=SignalDirection.SHORT, now=now
+        ).model_copy(update={"quant_composite_score": Decimal("88")})
+        sol_short_93 = _make_hl_anomaly(
+            "a-short-93", symbol="SOL", direction=SignalDirection.SHORT, now=now
+        ).model_copy(update={"quant_composite_score": Decimal("93")})
+        assert (
+            await engine.evaluate_and_size(
+                sol_short_88,
+                _make_verif("a-short-88", prob=0.70, score=88),
+                now_utc=now,
+                btc_regime=BtcMacroRegimeDTO(state=BtcRegimeState.SEVERE_BEAR),
+                macro_radar_state=risk_on_state,
+            )
+            is None
+        )
+        assert (
+            await engine.evaluate_and_size(
+                sol_short_93,
+                _make_verif("a-short-93", prob=0.70, score=93),
+                now_utc=now,
+                btc_regime=BtcMacroRegimeDTO(state=BtcRegimeState.SEVERE_BEAR),
+                macro_radar_state=risk_on_state,
+            )
+            is not None
+        )
+
+        # 3. 6h Post-SL Whipsaw Cooldown: insert AAVE SHORT closed by STOP_LOSS_HIT at `now`
+        await anom_repo.save_anomaly(aave_long_94, passed_gate2=True)
+        await trade_repo.create_trade(
+            TradeRecordDTO(
+                order_id="ord-aave-sl-1",
+                anomaly_id=aave_long_94.anomaly_id,
+                venue=VenueType.HYPERLIQUID,
+                symbol_or_market_id="AAVE",
+                execution_mode=ExecutionMode.PAPER,
+                direction=SignalDirection.SHORT,
+                status=OrderStatus.CLOSED_SL,
+                entry_price=Decimal("200.00"),
+                exit_price=Decimal("206.00"),
+                stop_loss_price=Decimal("206.00"),
+                take_profit_price=Decimal("194.00"),
+                position_size_usd=Decimal("40.00"),
+                position_size_units=Decimal("0.20"),
+                realized_pnl_usd=Decimal("-1.25"),
+                close_reason="STOP_LOSS_HIT",
+                opened_at_utc=now - timedelta(hours=1),
+                closed_at_utc=now,
+            )
+        )
+
+        # 2h later: AAVE in BOTH LONG and SHORT directions MUST BE BLOCKED; SOL passes!
+        t_2h = now + timedelta(hours=2)
+        aave_short_2h = _make_hl_anomaly(
+            "a-aave-2h", symbol="AAVE", direction=SignalDirection.SHORT, now=t_2h
+        ).model_copy(update={"quant_composite_score": Decimal("86")})
+        sol_short_2h = _make_hl_anomaly(
+            "a-sol-2h", symbol="SOL", direction=SignalDirection.SHORT, now=t_2h
+        ).model_copy(update={"quant_composite_score": Decimal("86")})
+        passed_2h = await pmgr.filter_anomalies_pre_gate2(
+            [aave_short_2h, sol_short_2h], risk_engine=engine, now_utc=t_2h, btc_regime=btc_neutral
+        )
+        assert [a.symbol_or_market_id for a in passed_2h] == ["SOL"]
+
+        g3_whipsaw = await engine.evaluate_and_size(
+            aave_long_94.model_copy(update={"timestamp_utc": t_2h}),
+            _make_verif("a-long-94", prob=0.70, score=94),
+            now_utc=t_2h,
+            btc_regime=btc_severe_bull,
+            macro_radar_state=risk_off_state,
+        )
+        assert g3_whipsaw is None
+        assert engine.last_rejection_code == "SL_WHIPSAW_COOLDOWN"
+
+        # 6h + 1m later: AAVE cooldown expired -> ALLOWED!
+        t_6h1m = now + timedelta(hours=6, minutes=1)
+        g3_unlocked = await engine.evaluate_and_size(
+            aave_short_2h.model_copy(update={"timestamp_utc": t_6h1m}),
+            _make_verif("a-aave-2h", prob=0.70, score=86),
+            now_utc=t_6h1m,
+            btc_regime=btc_neutral,
+            macro_radar_state=risk_off_state,
+        )
+        assert g3_unlocked is not None
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_v31_early_be_partial_tp1_and_runner_exhaustion_tightening(
+    tmp_path: Path,
+) -> None:
+    """
+    BOLT v3.1 Regression 3 (LIT SHORT Early BE Lock + +1.00R Partial-TP1 + 0.75x ATR Exhaustion Runner):
+    1. Stage 1 Early Profit Lock (`0.95R -> +0.10R`) protects a winning SHORT from reversing into a full `-1.0R` SL
+       (closing as `CLOSED_BE` with `realized_pnl_usd >= 0`).
+    2. Stage 2 Early Partial-TP1 (`+1.00R`) harvests 50%, unlocks 50% margin, and locks remaining runner floor to `+0.30R`.
+    3. Stage 3 Dynamic Runner (`1.2x ATR`) + Momentum Exhaustion Tighten (`0.75x ATR` past `+2.0R` when 15m RSI
+       hits extreme `<= 18` for SHORT / `>= 82` for LONG with opposing rejection wick `dir_clv < 0.30`).
+    """
+    # Verify exhaustion detector directly
+    assert Gate3RiskEngine.detect_runner_exhaustion(SignalDirection.LONG, rsi_14=83.5, directional_clv=0.22) is True
+    assert Gate3RiskEngine.detect_runner_exhaustion(SignalDirection.LONG, rsi_14=83.5, directional_clv=0.55) is False
+    assert Gate3RiskEngine.detect_runner_exhaustion(SignalDirection.SHORT, rsi_14=16.5, directional_clv=0.25) is True
+    assert Gate3RiskEngine.detect_runner_exhaustion(SignalDirection.SHORT, rsi_14=25.0, directional_clv=0.18) is False
+
+    db_file = tmp_path / "v31_runner.db"
+    client = SQLiteClient(str(db_file))
+    await client.initialize()
+    try:
+        anom_repo = AnomalyRepository(client)
+        trade_repo = TradeRepository(client)
+        ledger_repo = AccountLedgerRepository(client)
+        brier_repo = BrierRepository(client)
+        now = datetime(2026, 12, 7, 14, 0, 0, tzinfo=timezone.utc)
+        await ledger_repo.initialize_ledger(Decimal("100.00"), now_utc=now)
+
+        settings = Settings(_env_file=None, SQLITE_DB_PATH=str(db_file))  # type: ignore[call-arg]
+        engine = Gate3RiskEngine(
+            trade_repo=trade_repo,
+            ledger_repo=ledger_repo,
+            brier_repo=brier_repo,
+            starting_daily_equity_usd=Decimal("100.00"),
+        )
+        pmgr = PortfolioManager(
+            settings=settings,
+            trade_repo=trade_repo,
+            brier_repo=brier_repo,
+            ledger_repo=ledger_repo,
+            anomaly_repo=anom_repo,
+        )
+
+        # Part A: LIT SHORT reaches +0.97R then reverses -> closes at Stage 1 +0.10R BE instead of -1.0R SL!
+        lit_anom = _make_hl_anomaly(
+            "a-lit-be",
+            symbol="LIT",
+            direction=SignalDirection.SHORT,
+            price=Decimal("100.00"),
+            atr_14=Decimal("1.50"),
+            now=now,
+        )
+        lit_verif = _make_verif("a-lit-be", prob=0.70, score=84)
+        await anom_repo.save_anomaly(lit_anom, passed_gate2=True)
+        ord_be = await engine.evaluate_and_size(lit_anom, lit_verif, now_utc=now)
+        assert ord_be is not None
+        assert ord_be.stop_loss_price == Decimal("103.6")
+        assert ord_be.take_profit_price == Decimal("96.4")  # +1.00R Partial-TP1
+        t_open = await pmgr.execute_approved_order(ord_be, verification=lit_verif, now_utc=now)
+
+        # Move to +0.97R ($96.50, between +0.95R=$96.58 and +1.00R=$96.40) -> SL tightens to +0.10R ($99.64)
+        await pmgr.reconcile_open_positions(
+            live_prices={"LIT": Decimal("96.50")},
+            atr_by_symbol={"LIT": Decimal("1.50")},
+            now_utc=now + timedelta(minutes=10),
+        )
+        t_s1 = await trade_repo.get_trade(t_open.order_id)
+        assert t_s1 is not None and t_s1.ratchet_stage == 1
+        assert t_s1.stop_loss_price == Decimal("99.64")
+
+        # Reversal to $99.70 hits BE lock -> CLOSED_BE with >= $0 realized PnL (avoids full -$1.50 SL!)
+        await pmgr.reconcile_open_positions(
+            live_prices={"LIT": Decimal("99.70")},
+            atr_by_symbol={"LIT": Decimal("1.50")},
+            now_utc=now + timedelta(minutes=20),
+        )
+        t_be_closed = await trade_repo.get_trade(t_open.order_id)
+        assert t_be_closed is not None
+        assert t_be_closed.status == OrderStatus.CLOSED_BE
+        assert t_be_closed.close_reason == "TRAILING_BE_HIT"
+        assert t_be_closed.realized_pnl_usd >= Decimal("0")
+
+        # Part B: SOL SHORT triggers +1.00R Partial-TP1 -> +0.30R floor -> 1.2x ATR trail -> 0.75x ATR Exhaustion Tighten!
+        sol_anom = _make_hl_anomaly(
+            "a-sol-exh",
+            symbol="SOL",
+            direction=SignalDirection.SHORT,
+            price=Decimal("100.00"),
+            atr_14=Decimal("1.50"),
+            now=now + timedelta(minutes=30),
+        )
+        sol_verif = _make_verif("a-sol-exh", prob=0.70, score=86)
+        await anom_repo.save_anomaly(sol_anom, passed_gate2=True)
+        ord_run = await engine.evaluate_and_size(sol_anom, sol_verif, now_utc=now + timedelta(minutes=30))
+        assert ord_run is not None
+        t_run = await pmgr.execute_approved_order(ord_run, verification=sol_verif, now_utc=now + timedelta(minutes=30))
+
+        # Trigger Stage 2 Partial-TP1 (+1.00R = $96.40) -> 50% harvested, runner floor = $98.92 (+0.30R)
+        await pmgr.reconcile_open_positions(
+            live_prices={"SOL": Decimal("96.20")},
+            atr_by_symbol={"SOL": Decimal("1.50")},
+            now_utc=now + timedelta(minutes=45),
+        )
+        t_s2 = await trade_repo.get_trade(t_run.order_id)
+        assert t_s2 is not None and t_s2.partial_tp_taken is True
+        assert t_s2.stop_loss_price == Decimal("98.92")
+
+        # Push to +2.50R ($91.00) WITHOUT exhaustion -> standard 1.2x ATR trail = 91.00 + 1.2*1.50 = $92.80
+        await pmgr.reconcile_open_positions(
+            live_prices={"SOL": Decimal("91.00")},
+            atr_by_symbol={"SOL": Decimal("1.50")},
+            now_utc=now + timedelta(minutes=60),
+            exhaustion_by_symbol={"SOL": False},
+        )
+        t_norm = await trade_repo.get_trade(t_run.order_id)
+        assert t_norm is not None
+        assert t_norm.stop_loss_price == Decimal("92.8")
+
+        # Exhaustion signal detected at $91.00 (> +2.0R) -> tightens to 0.75x ATR = 91.00 + 1.125 = $92.125!
+        await pmgr.reconcile_open_positions(
+            live_prices={"SOL": Decimal("91.00")},
+            atr_by_symbol={"SOL": Decimal("1.50")},
+            now_utc=now + timedelta(minutes=75),
+            exhaustion_by_symbol={"SOL": True},
+        )
+        t_exh = await trade_repo.get_trade(t_run.order_id)
+        assert t_exh is not None
+        assert t_exh.stop_loss_price == Decimal("92.125")
     finally:
         await client.close()

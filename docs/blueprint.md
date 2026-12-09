@@ -1,10 +1,10 @@
 # BOLT: Quant-First All-Weather Hyperliquid Trading Engine
 
-# Architectural & Execution Blueprint (v3.0.2)
+# Architectural & Execution Blueprint (v3.1)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
-BOLT v3.0.2 is a walk-forward validated, capital-efficient quantitative perpetuals trading engine designed to operate on lean infrastructure (2vCPU / 2GB RAM Linux VPS, SQLite WAL, Python 3.12+). Active capital and engineering focus run **100% on Hyperliquid DEX Perpetuals** (`ENABLE_POLYMARKET=false` by default, keeping all mature Polymarket modules intact behind the feature flag):
+BOLT v3.1 is a walk-forward validated, high-win-rate quantitative perpetuals trading engine designed to operate on lean infrastructure (2vCPU / 2GB RAM Linux VPS, SQLite WAL, Python 3.12+). Active capital and engineering focus run **100% on Hyperliquid DEX Perpetuals** (`ENABLE_POLYMARKET=false` by default, keeping all mature Polymarket modules intact behind the feature flag):
 
 1. **Primary Venue (100% Allocation when `ENABLE_POLYMARKET=false`):** Hyperliquid DEX Perpetuals running calibrated Engine A (`MOMENTUM_BREAKOUT`) and Engine B (`MEAN_REVERSION_SQUEEZE`) by default, with Engine C (`CROSS_SECTIONAL_ROTATION`) preserved behind `ENABLE_ENGINE_C=false` after walk-forward attribution.
 2. **Legacy Secondary Venue (Preserved behind `ENABLE_POLYMARKET=false`):** Polymarket CLOB Short-Horizon Event Sniper & Structural Arbitrage (`70/30` split automatically restored if `ENABLE_POLYMARKET=true`).
@@ -771,3 +771,21 @@ Live Tokyo VPS telemetry exposed four live-vs-backtest Gate 1 parity gaps, trans
    - Added backward-compatible SQLite table `ai_radar_calls` and synced `/api/v1/snapshot` (`summary.ai_calls_24h_used`) and `/api/v1/overview` (`ai_calls_used_24h`, `ai_calls_24h_used`) to sum `gate2_calls_24h + radar_calls_24h`.
 3. **Stage 04 Pipeline Card Containment (`dashboard/web/src/components/DecisionPipeline.tsx`):**
    - Expanded desktop Stage 04 (`GATE 3 & BETA CAP`) and Stage 05 node widths, added per-node SVG `<clipPath>` interior masks + `<title>` tooltips, and hardened mobile card/inspector flex containment (`min-w-0`, `overflow-hidden`, `flex-wrap`, `truncate`, `break-words`) so zero text overflows card borders.
+
+### 11.8 BOLT v3.1 High-WR Hybrid + Dynamic Early Partial-TP & Runner Calibration
+
+Driven by Day-1 live v3.0.2 paper-trading telemetry (`AAVE SHORT` funding-sign bug, `AAVE LONG` climax blow-off whipsaw during `RISK_OFF`, and `LIT SHORT` `+0.88R` reversal to full `-1.0R` SL), BOLT v3.1 patches all three structural flaws and calibrates a 3-stage early-lock Partial-TP + Exhaustion Runner strictly via chronological 60% In-Sample sweep and unseen 40% Out-of-Sample validation:
+
+1. **Engine B Strict Directional Funding Fix (`src/use_cases/gate1_quant_filter.py`):**
+   - Eliminated the `or stalling_or_declining_oi` bypass that permitted fading short squeezes under negative funding (`-0.000008/hr`). `SHORT` mean-reversion now strictly requires `funding_hourly >= +0.000010/hr` (crowded longs) and explicitly blocks active short-squeeze unwinds (`funding_hourly < 0` with `funding_rate_1h_delta > 0`); `LONG` strictly requires `funding_hourly <= -0.000010/hr` (crowded shorts).
+2. **Climax Blow-Off Cap, Macro Radar Alignment Guard & 6h Post-SL Whipsaw Cooldown (`gate1_quant_filter.py`, `gate3_risk_engine.py`, `portfolio_manager.py`, `repositories.py`):**
+   - **Climax Blow-Off Rejection (`HL_MAX_CLIMAX_RVOL=8.0`, `HL_UNCONDITIONAL_CLIMAX_RVOL=10.0`):** Rejects Engine A breakouts when `(rvol > 8.0 and directional_clv < 0.80)` OR `rvol > 10.0` unconditionally (`climax_blowoff(...)`), cutting In-Sample Max Drawdown by `-4.5%` on its own.
+   - **Macro Radar Alignment Guard (`RADAR_COUNTER_BIAS_MIN_SCORE=92`):** Blocks counter-trend `MOMENTUM_BREAKOUT LONG` during `RISK_OFF` unless `quant_composite_score >= 92` AND `btc_regime.state == SEVERE_BULL` (symmetric for `SHORT` during `RISK_ON` unless `score >= 92` AND `SEVERE_BEAR`), with optional `ENABLE_FAST_COUNTER_RADAR_AI_CHECK=false` (`<= 5s` fail-open sanity check when enabled).
+   - **Per-Symbol 6h Post-SL Whipsaw Cooldown (`SYMBOL_SL_COOLDOWN_HOURS=6`):** `TradeRepository.get_last_stop_loss_closed_at(...)` enforces a 6-hour bidirectional cooldown on any symbol immediately after a `STOP_LOSS_HIT` (`SL_WHIPSAW_COOLDOWN`).
+3. **Calibrated 3-Stage Early-Lock Partial-TP1 + Momentum Exhaustion Runner (`gate3_risk_engine.py`, `portfolio_manager.py`, `main.py`, `dashboard/api/position_candles.py`):**
+   - **Stage 1 (`RATCHET_BE_TRIGGER_R=0.95` -> `RATCHET_BE_LOCK_R=0.10`):** Moves SL to `+0.10R` once unrealized profit hits `+0.95R` (preserving normal 15m retest breathing room while preventing `+0.95R` winners from flipping into `-1.0R` losses).
+   - **Stage 2 (`PARTIAL_TP1_TRIGGER_R=1.00`, `PARTIAL_TP1_FRACTION=0.50`, `RUNNER_FLOOR_LOCK_R=0.30`):** Harvests `50%` at `+1.00R` and locks remaining `50%` runner floor to `+0.30R`, converting `+1.0R..+1.7R` breakout extensions into guaranteed net wins.
+   - **Stage 3 (`RUNNER_ATR_MULTIPLIER=1.2`, `RUNNER_EXHAUSTION_ATR_MULTIPLIER=0.75`):** Trails remaining `50%` at `1.2x ATR_15m` (`1.1x ATR` past `+4.0R`), tightening immediately to `0.75x ATR_15m` when unrealized profit exceeds `+2.0R` AND closed 15m RSI hits extreme (`>= 82` LONG / `<= 18` SHORT) with an opposing rejection wick (`directional_clv < 0.30`).
+4. **Empirical Out-of-Sample Gate Passed (`scripts/backtest_v3.py --days 90`, 12 coins, zero HTTP 429s):**
+   - **Fresh Live 49.9d Window:** `v3.1 Maker-First` delivered `+19.19%` net return (`+10.93%` v3.0.2, `-22.46%` v2.0), `62.16%` Win Rate excl-BE (`61.21%` all net>0), `PF 1.312` (`1.168` v3.0.2), `Max DD 7.86%` (vs `15.27%` v3.0.2), `Sharpe 2.85 / Sortino 7.42`.
+   - **Walk-Forward Split:** IS `60%` (`+11.60%`, `WR 65.67%`, `PF 1.380`, `DD 7.80%`) and unseen OOS `40%` (`+10.77%`, `WR 56.82%`, `PF 1.414` vs v3.0.2 `1.209`, `DD 7.55%` vs v3.0.2 `10.86%`). Even under 100% Taker-Only stress (`+17.60%`, `PF 1.291`, `DD 8.00%`), v3.1 decisively outperforms v3.0.2 Maker-First.

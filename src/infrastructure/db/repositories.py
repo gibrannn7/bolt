@@ -1948,6 +1948,48 @@ class TradeRepository:
             await cursor.close()
         return int(row["cnt"]) if row is not None and row["cnt"] is not None else 0
 
+    async def get_last_stop_loss_closed_at(
+        self,
+        symbol_or_market_id: str,
+        venue: Optional[VenueType] = None,
+    ) -> Optional[datetime]:
+        """
+        BOLT v3.1 Per-Symbol Post-SL Whipsaw Cooldown lookup:
+        Returns the most recent UTC close timestamp for `symbol_or_market_id` where
+        the trade closed at a full stop-loss (`status = 'CLOSED_SL'` or
+        `close_reason = 'STOP_LOSS_HIT'`).
+        """
+        clauses = [
+            "symbol_or_market_id = ?",
+            "(status = ? OR close_reason = ?)",
+            "closed_at_utc IS NOT NULL",
+        ]
+        params: List[Any] = [
+            symbol_or_market_id,
+            OrderStatus.CLOSED_SL.value,
+            "STOP_LOSS_HIT",
+        ]
+        if venue is not None:
+            clauses.append("venue = ?")
+            params.append(venue.value)
+        where_sql = " AND ".join(clauses)
+        async with self._client.session() as conn:
+            cursor = await conn.execute(
+                f"""
+                SELECT closed_at_utc
+                FROM trades
+                WHERE {where_sql}
+                ORDER BY closed_at_utc DESC, rowid DESC
+                LIMIT 1
+                """,
+                tuple(params),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+        if row is None or not row["closed_at_utc"]:
+            return None
+        return parse_utc_iso(str(row["closed_at_utc"]))
+
     async def close_trade(
         self,
         order_id: str,

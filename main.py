@@ -25,7 +25,7 @@ from src.domain.dtos import (
     RiskStateDTO,
     TradeRecordDTO,
 )
-from src.domain.enums import ExecutionMode, StrategyType, VenueType
+from src.domain.enums import ExecutionMode, MacroBias, SignalDirection, StrategyType, VenueType
 from src.infrastructure.db.audit_exporter import export_audit_report_csv
 from src.infrastructure.db.repositories import (
     AIVerificationRepository,
@@ -49,7 +49,12 @@ from src.infrastructure.venues.hyperliquid_client import HyperliquidClient
 from src.infrastructure.venues.polymarket_client import PolymarketClient
 from src.use_cases.ai_radar_service import AiRadarService
 from src.use_cases.engine_c_cross_sectional import EngineCCrossSectional
-from src.use_cases.gate1_quant_filter import Gate1QuantFilter, calculate_atr_14
+from src.use_cases.gate1_quant_filter import (
+    Gate1QuantFilter,
+    calculate_atr_14,
+    calculate_directional_clv,
+    calculate_rsi_14,
+)
 from src.use_cases.gate2_ai_verifier import Gate2AIVerifier
 from src.use_cases.gate3_risk_engine import Gate3RiskEngine
 from src.use_cases.portfolio_manager import PortfolioManager
@@ -205,6 +210,8 @@ class BoltEngineOrchestrator:
             hl_min_adx_15m=self.settings.hl_min_adx_15m,
             hl_require_1h_ema_trend=self.settings.hl_require_1h_ema_trend,
             hl_donchian_breakout_bars=self.settings.hl_donchian_breakout_bars,
+            hl_max_climax_rvol=self.settings.hl_max_climax_rvol,
+            hl_unconditional_climax_rvol=self.settings.hl_unconditional_climax_rvol,
             hl_prefilter_top_liquid_coins=self.settings.hl_prefilter_top_liquid_coins,
             telemetry_bus=self.telemetry_bus,
         )
@@ -250,7 +257,15 @@ class BoltEngineOrchestrator:
             trailing_be_multiplier=self.settings.trailing_be_multiplier,
             trailing_be_multiplier_mean_rev=self.settings.trailing_be_multiplier_mean_rev,
             partial_tp_min_notional_usd=self.settings.partial_tp_min_notional_usd,
+            ratchet_be_trigger_r=self.settings.ratchet_be_trigger_r,
+            ratchet_be_lock_r=self.settings.ratchet_be_lock_r,
+            partial_tp1_trigger_r=self.settings.partial_tp1_trigger_r,
+            partial_tp1_fraction=self.settings.partial_tp1_fraction,
+            runner_floor_lock_r=self.settings.runner_floor_lock_r,
             runner_atr_multiplier=self.settings.runner_atr_multiplier,
+            runner_exhaustion_atr_multiplier=self.settings.runner_exhaustion_atr_multiplier,
+            radar_counter_bias_min_score=self.settings.radar_counter_bias_min_score,
+            symbol_sl_cooldown_hours=self.settings.symbol_sl_cooldown_hours,
             circuit_breaker_hours=self.settings.circuit_breaker_hours,
             max_daily_drawdown_pct=self.settings.max_daily_drawdown_pct,
             max_same_direction_positions=self.settings.max_same_direction_positions,
@@ -416,13 +431,16 @@ class BoltEngineOrchestrator:
             else self.settings.xai_model
         )
         logger.info(
-            "[INFO] BOLT v3.0 Engine initialized (mode=%s, quant_first=%s, engine_c=%s, polymarket=%s, "
-            "maker_first=%s, db=%s, equity=$%.2f, radar_model=%s, search_model=%s)",
+            "[INFO] BOLT v3.1 Engine initialized (mode=%s, quant_first=%s, engine_c=%s, polymarket=%s, "
+            "maker_first=%s, be=%sR, tp1=%sR, runner_atr=%sx, db=%s, equity=$%.2f, radar_model=%s, search_model=%s)",
             self.settings.execution_mode.value,
             not self.settings.legacy_sync_gate2_enabled,
             self.settings.enable_engine_c,
             self.settings.enable_polymarket,
             self.settings.maker_first_enabled,
+            self.settings.ratchet_be_trigger_r,
+            self.settings.partial_tp1_trigger_r,
+            self.settings.runner_atr_multiplier,
             self.settings.sqlite_db_path,
             ledger.equity_usd,
             active_search_model,
@@ -746,6 +764,79 @@ class BoltEngineOrchestrator:
             return veto_verdict, False
 
         verdict = self.build_quant_first_verdict(anomaly, macro_state=macro_state)
+
+        # BOLT v3.1 optional <= 5s fail-open sanity check for counter-radar borderline setups
+        if (
+            self.settings.enable_fast_counter_radar_ai_check
+            and anomaly.venue == VenueType.HYPERLIQUID
+            and macro_state.macro_bias in (MacroBias.RISK_OFF, MacroBias.RISK_ON)
+        ):
+            radar_ok, _ = Gate3RiskEngine.check_macro_radar_alignment(
+                anomaly=anomaly,
+                macro_radar_state=macro_state,
+                btc_regime=self.gate1.latest_btc_regime,
+                min_override_score=self.settings.radar_counter_bias_min_score,
+            )
+            if not radar_ok:
+                fast_vetoed = False
+                fast_note = "fail-open"
+                try:
+                    sys_prompt = (
+                        "Return ONLY valid JSON: {\"approve\": true|false, \"reason\": \"short\"}. "
+                        "Approve only if no sudden macro shock or token exploit invalidates this counter-bias breakout."
+                    )
+                    user_prompt = (
+                        f"Asset={anomaly.symbol_or_market_id} Dir={anomaly.proposed_direction.value} "
+                        f"Score={anomaly.quant_composite_score} RVOL={anomaly.rvol_ratio:.2f}x "
+                        f"MacroRadar={macro_state.macro_bias.value} ({macro_state.reason})"
+                    )
+                    ai_res = await asyncio.wait_for(
+                        self.llm_router.call_json_chat(
+                            system_prompt=sys_prompt,
+                            user_prompt=user_prompt,
+                            max_tokens=120,
+                        ),
+                        timeout=5.0,
+                    )
+                    parsed = ai_res.get("parsed") if isinstance(ai_res, dict) else None
+                    if isinstance(parsed, dict) and parsed.get("approve") is False:
+                        fast_vetoed = True
+                        fast_note = str(parsed.get("reason") or "fast counter-radar AI veto")
+                    else:
+                        fast_note = str(
+                            (parsed or {}).get("reason") if isinstance(parsed, dict) else "approved"
+                        )
+                except Exception as exc:
+                    fast_note = f"fail-open timeout/error: {exc}"
+
+                if fast_vetoed:
+                    veto_lat = max(0, int((time.perf_counter() - t0) * 1000))
+                    veto_v = verdict.model_copy(
+                        update={
+                            "primary_catalyst_summary": f"[FAST_COUNTER_RADAR_AI_VETO] {fast_note}",
+                            "red_team_veto": True,
+                            "red_team_flaws_detected": [fast_note],
+                            "final_confidence_score": 0,
+                            "risk_multiplier": Decimal("0.00"),
+                            "conviction_tier": "NONE",
+                            "ai_latency_ms": veto_lat,
+                        }
+                    )
+                    await self.anomaly_repo.save_anomaly(anomaly, passed_gate2=False)
+                    await self.verification_repo.save_verification(
+                        verification=veto_v,
+                        raw_json_response=json.dumps({"step2b_provider": "fast-counter-radar-ai-veto", "reason": fast_note}),
+                        is_paid_call=True,
+                        evaluated_at_utc=ref_now,
+                        ai_latency_ms=veto_lat,
+                    )
+                    return veto_v, False
+                verdict = verdict.model_copy(
+                    update={
+                        "primary_catalyst_summary": f"[FAST_COUNTER_RADAR_AI_OK] {fast_note} | {verdict.primary_catalyst_summary}"
+                    }
+                )
+
         latency_ms = max(0, int((time.perf_counter() - t0) * 1000))
         verdict = verdict.model_copy(update={"ai_latency_ms": latency_ms})
         await self.anomaly_repo.save_anomaly(anomaly, passed_gate2=True)
@@ -1085,6 +1176,7 @@ class BoltEngineOrchestrator:
 
         hl_open = [t for t in open_trades if t.venue == VenueType.HYPERLIQUID]
         atr_by_symbol: Dict[str, Decimal] = {}
+        exhaustion_by_symbol: Dict[str, bool] = {}
         if hl_open:
             hl_ctxs = await self.hl_client.fetch_meta_and_asset_ctxs()
             for ctx in hl_ctxs:
@@ -1092,12 +1184,14 @@ class BoltEngineOrchestrator:
                     ctx.mid_px if ctx.mid_px > Decimal("0") else ctx.mark_px
                 )
 
-            # Refresh 15m ATR for active uncapped Runners so Stage 3 Chandelier Trail uses live volatility
-            runner_coins = {t.symbol_or_market_id for t in hl_open if t.partial_tp_taken}
-            if runner_coins:
+            # Refresh 15m ATR & detect Stage 3 Momentum Exhaustion for active uncapped Runners
+            runner_dir_by_coin = {
+                t.symbol_or_market_id: t.direction for t in hl_open if t.partial_tp_taken
+            }
+            if runner_dir_by_coin:
                 now_ms = int(time.time() * 1000)
                 start_ms = now_ms - 8 * 3_600_000
-                for coin in runner_coins:
+                for coin, runner_dir in runner_dir_by_coin.items():
                     try:
                         bars_15m = await self.hl_client.fetch_candles(
                             coin=coin,
@@ -1109,8 +1203,22 @@ class BoltEngineOrchestrator:
                             atr_val = calculate_atr_14(bars_15m, period=14)
                             if atr_val > Decimal("0"):
                                 atr_by_symbol[coin] = atr_val
+                        closed_bars = [
+                            c
+                            for c in bars_15m
+                            if c.timestamp_close_ms <= 0 or c.timestamp_close_ms <= now_ms
+                        ]
+                        if len(closed_bars) >= 15:
+                            rsi_val = calculate_rsi_14(closed_bars, period=14)
+                            dir_clv = calculate_directional_clv(closed_bars[-1], runner_dir)
+                            if rsi_val is not None and dir_clv is not None:
+                                exhaustion_by_symbol[coin] = Gate3RiskEngine.detect_runner_exhaustion(
+                                    direction=runner_dir,
+                                    rsi_14=rsi_val,
+                                    directional_clv=dir_clv,
+                                )
                     except Exception as exc:
-                        logger.debug("[WARN] Runner 15m ATR fetch skipped for %s: %s", coin, exc)
+                        logger.debug("[WARN] Runner 15m ATR/exhaustion fetch skipped for %s: %s", coin, exc)
 
             if any(t.execution_mode != ExecutionMode.PAPER for t in hl_open):
                 earliest_ms = min(int(t.opened_at_utc.timestamp() * 1000) for t in hl_open)
@@ -1173,6 +1281,7 @@ class BoltEngineOrchestrator:
                 hl_user_fills=hl_user_fills,
                 pm_positions=pm_positions,
                 pm_open_orders=pm_open_orders,
+                exhaustion_by_symbol=exhaustion_by_symbol or None,
             )
 
             # Evaluate Rule 2 Daily Drawdown including live unrealized PnL across remaining open trades

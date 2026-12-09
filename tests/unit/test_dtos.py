@@ -173,7 +173,18 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
     assert settings.hl_min_sl_distance_pct == Decimal("0.005")
     assert settings.hl_max_sl_distance_pct == Decimal("0.040")
     assert settings.partial_tp_min_notional_usd == Decimal("24.00")
-    assert settings.runner_atr_multiplier == Decimal("1.5")
+    assert settings.ratchet_be_trigger_r == Decimal("0.95")
+    assert settings.ratchet_be_lock_r == Decimal("0.10")
+    assert settings.partial_tp1_trigger_r == Decimal("1.00")
+    assert settings.partial_tp1_fraction == Decimal("0.50")
+    assert settings.runner_floor_lock_r == Decimal("0.30")
+    assert settings.runner_atr_multiplier == Decimal("1.2")
+    assert settings.runner_exhaustion_atr_multiplier == Decimal("0.75")
+    assert settings.hl_max_climax_rvol == pytest.approx(8.0)
+    assert settings.hl_unconditional_climax_rvol == pytest.approx(10.0)
+    assert settings.radar_counter_bias_min_score == Decimal("92")
+    assert settings.enable_fast_counter_radar_ai_check is False
+    assert settings.symbol_sl_cooldown_hours == 6
     assert settings.max_portfolio_open_risk_pct == Decimal("0.060")
     assert settings.max_concurrent_open_positions == 5
     assert settings.max_same_direction_positions == 3

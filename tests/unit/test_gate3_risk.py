@@ -113,23 +113,23 @@ def test_hyperliquid_atr_sizing_and_2x_leverage_cap() -> None:
     assert order is not None
     # v2.2 calibrated: SL = entry - 2.4 * ATR_14 = 100.0 - 3.6 = 96.4 (3.6% <= 4.0% cap)
     assert order.stop_loss_price == Decimal("96.4")
-    # v3.0 Partial-TP Eligible ($4,166 >= $24): TP1 = entry + 1.80 * (2.4 * ATR_14) = 100.0 + 6.48 = 106.48
+    # v3.1 Partial-TP Eligible ($4,166 >= $24): TP1 = entry + 1.00 * (2.4 * ATR_14) = 100.0 + 3.60 = 103.60
     assert order.partial_tp_eligible is True
-    assert order.take_profit_price == Decimal("106.48")
+    assert order.take_profit_price == Decimal("103.6")
     assert order.expected_value_ratio == pytest.approx(0.65 * 2.0 - 0.35 * 1.0)
     # Tier 2 hard cap = 1.50% ($150 on $10,000) / $3.60 SL dist = 41.66 units ($4,166.00)
     assert order.position_size_units == Decimal("41.66")
     assert order.position_size_usd == Decimal("4166.00")
     assert order.risk_amount_usd <= Decimal("150.00")
 
-    # Symmetric SHORT TP1 = 100.0 - 6.48 = 93.52
+    # Symmetric SHORT TP1 = 100.0 - 3.60 = 96.40
     anom_short = _make_hl_anomaly(
         price=Decimal("100.0"), atr_14=Decimal("1.5"), direction=SignalDirection.SHORT
     )
     order_short = engine.size_hyperliquid_order(anom_short, verif, account_equity_usd=equity)
     assert order_short is not None
     assert order_short.stop_loss_price == Decimal("103.6")
-    assert order_short.take_profit_price == Decimal("93.52")
+    assert order_short.take_profit_price == Decimal("96.4")
 
     # Volatility Cliff Guard: SL > 4.0% (2.4 * 2.0 = 4.8%) MUST reject!
     anom_wide_sl = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("2.0"))
@@ -657,24 +657,32 @@ async def test_v112_breakeven_scratch_immunity_and_paper_be_nonnegative_pnl(
                 hyperliquid_client=hl_client,
                 polymarket_client=pm_client,
             )
-            verif = _make_verification(anomaly_id=base_anom.anomaly_id, prob=0.72, score=85)
-            order = await engine.evaluate_and_size(base_anom, verif, now_utc=now)
+            # 2. Verify PAPER trailing BE stop-out settles >= 0.00 net PnL (use ETH to avoid SOL 6h post-SL cooldown)
+            be_anom = base_anom.model_copy(
+                update={
+                    "anomaly_id": "anom-hl-be-eth",
+                    "symbol_or_market_id": "ETH",
+                }
+            )
+            await anom_repo.save_anomaly(be_anom, passed_gate2=True)
+            verif = _make_verification(anomaly_id=be_anom.anomaly_id, prob=0.72, score=85)
+            order = await engine.evaluate_and_size(be_anom, verif, now_utc=now)
             assert order is not None
             opened = await pmgr.execute_approved_order(order, verification=verif, now_utc=now)
 
-            # Move price to +1.25R ($104.55 >= +1.20R = $104.32) to activate v3.0 Stage 1 BE stop at +0.12R = 100.43
+            # Move price to +0.97R ($103.50 >= +0.95R = $103.42, < TP1 $103.60) -> Stage 1 BE stop at +0.10R = 100.36
             await pmgr.reconcile_open_positions(
-                live_prices={"SOL": Decimal("104.55")},
+                live_prices={"ETH": Decimal("103.50")},
                 now_utc=now + timedelta(minutes=5),
             )
             after_be = await trade_repo.get_trade(opened.order_id)
             assert after_be is not None and after_be.trailing_be_activated is True
             assert after_be.ratchet_stage == 1
-            assert after_be.stop_loss_price == Decimal("100.43")
+            assert after_be.stop_loss_price == Decimal("100.36")
 
-            # Stop out right at the BE stop ($100.43) -> CLOSED_BE with >= 0 net PnL & Brier neutral!
+            # Stop out right at the BE stop ($100.36) -> CLOSED_BE with >= 0 net PnL & Brier neutral!
             await pmgr.reconcile_open_positions(
-                live_prices={"SOL": Decimal("100.43")},
+                live_prices={"ETH": Decimal("100.36")},
                 now_utc=now + timedelta(minutes=10),
             )
             closed_be = await trade_repo.get_trade(opened.order_id)

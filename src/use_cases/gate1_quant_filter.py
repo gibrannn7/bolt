@@ -1056,6 +1056,8 @@ class Gate1QuantFilter:
         hl_min_adx_15m: float = 0.0,
         hl_require_1h_ema_trend: bool = False,
         hl_donchian_breakout_bars: int = 0,
+        hl_max_climax_rvol: Optional[float] = None,
+        hl_unconditional_climax_rvol: Optional[float] = None,
         hl_prefilter_top_liquid_coins: int = DEFAULT_PREFILTER_TOP_LIQUID_COINS,
         telemetry_bus: Optional[TelemetryEventBusProtocol] = None,
     ) -> None:
@@ -1126,6 +1128,14 @@ class Gate1QuantFilter:
         self._hl_min_adx_15m = max(0.0, float(hl_min_adx_15m))
         self._hl_require_1h_ema_trend = bool(hl_require_1h_ema_trend)
         self._hl_donchian_breakout_bars = max(0, int(hl_donchian_breakout_bars))
+        self._hl_max_climax_rvol = (
+            float(hl_max_climax_rvol) if hl_max_climax_rvol is not None else 8.0
+        )
+        self._hl_unconditional_climax_rvol = (
+            float(hl_unconditional_climax_rvol)
+            if hl_unconditional_climax_rvol is not None
+            else 10.0
+        )
         self._hl_prefilter_top_liquid_coins = max(0, int(hl_prefilter_top_liquid_coins))
         self._last_drop_reasons: Dict[str, str] = {}
         self.last_hl_scanned_count: int = 0
@@ -1529,6 +1539,7 @@ class Gate1QuantFilter:
             )
             long_score_fail: Optional[Decimal] = None
             long_clv_fail: Optional[float] = None
+            long_climax_fail: Optional[tuple[float, float]] = None
             long_btc_fail = False
             if (
                 htf_long_ok
@@ -1546,6 +1557,11 @@ class Gate1QuantFilter:
                 )
                 if not clv_ok or clv_val is None:
                     long_clv_fail = clv_val
+                elif (
+                    rvol > self._hl_unconditional_climax_rvol
+                    or (rvol > self._hl_max_climax_rvol and clv_val < 0.80)
+                ):
+                    long_climax_fail = (rvol, clv_val)
                 elif not evaluate_btc_macro_regime(
                     btc_1h_return_pct=btc_1h_return_pct,
                     asset_1h_return_pct=asset_1h_ret,
@@ -1573,6 +1589,7 @@ class Gate1QuantFilter:
             # Check SHORT Momentum Breakout if not LONG (requires HTF close < EMA50 < EMA200 & falling EMA50)
             short_score_fail: Optional[Decimal] = None
             short_clv_fail: Optional[float] = None
+            short_climax_fail: Optional[tuple[float, float]] = None
             short_vwap_ok = False
             short_basis_ok = False
             short_donch_ok = False
@@ -1608,6 +1625,11 @@ class Gate1QuantFilter:
                     )
                     if not clv_ok or clv_val is None:
                         short_clv_fail = clv_val
+                    elif (
+                        rvol > self._hl_unconditional_climax_rvol
+                        or (rvol > self._hl_max_climax_rvol and clv_val < 0.80)
+                    ):
+                        short_climax_fail = (rvol, clv_val)
                     else:
                         score_a = self.compute_momentum_composite_score(
                             rvol_ratio=rvol,
@@ -1628,7 +1650,10 @@ class Gate1QuantFilter:
 
             if direction is None:
                 # Identify exact first failing Engine A gate along the active trend side
-                if long_score_fail is not None:
+                if long_climax_fail is not None or short_climax_fail is not None:
+                    cx_rvol, cx_clv = long_climax_fail or short_climax_fail  # type: ignore[misc]
+                    engine_a_drop_reason = f"climax_blowoff(RVOL={cx_rvol:.2f}x,CLV={cx_clv:.2f})"
+                elif long_score_fail is not None:
                     engine_a_drop_reason = f"score={float(long_score_fail):.1f}<{float(self._min_momentum_score):.0f}"
                 elif short_score_fail is not None:
                     engine_a_drop_reason = f"score={float(short_score_fail):.1f}<{float(self._min_momentum_score):.0f}"
@@ -1685,20 +1710,21 @@ class Gate1QuantFilter:
                 )
             )
             rev_clv = calculate_directional_clv(trigger_candle, reversal_dir)
+            # BOLT v3.1 strict directional funding alignment (never allow stalling OI to bypass
+            # negative funding on SHORT or positive funding on LONG):
+            # - SHORT mean-reversion requires crowded longs (funding >= +MIN_MEAN_REV_CROWDED_FUNDING_HOURLY)
+            # - LONG mean-reversion requires crowded shorts (funding <= -MIN_MEAN_REV_CROWDED_FUNDING_HOURLY)
             crowded_funding = (
                 asset.funding_hourly >= self.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY
                 if reversal_dir == SignalDirection.SHORT
                 else asset.funding_hourly <= -self.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY
             )
-            stalling_or_declining_oi = (
-                oi_1h_finite
-                and float(oi_delta_1h_pct) <= self.MAX_MEAN_REV_OI_DELTA_1H_PCT  # type: ignore[arg-type]
-            )
-            # Funding-crowding safeguard: never fade a squeeze when funding strongly opposes the fade
-            anti_fade_squeeze = (
-                asset.funding_hourly <= -self.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY
-                if reversal_dir == SignalDirection.SHORT
-                else asset.funding_hourly >= self.MIN_MEAN_REV_CROWDED_FUNDING_HOURLY
+            active_short_squeeze_unwind = (
+                reversal_dir == SignalDirection.SHORT
+                and asset.funding_hourly < 0.0
+                and funding_rate_1h_delta is not None
+                and math.isfinite(funding_rate_1h_delta)
+                and funding_rate_1h_delta > 0.0
             )
             btc_ok = evaluate_btc_macro_regime(
                 btc_1h_return_pct=btc_1h_return_pct,
@@ -1709,8 +1735,8 @@ class Gate1QuantFilter:
                 rsi_exhaustion_ok
                 and rev_clv is not None
                 and rev_clv >= self._mean_rev_min_clv
-                and not anti_fade_squeeze
-                and (crowded_funding or stalling_or_declining_oi)
+                and crowded_funding
+                and not active_short_squeeze_unwind
                 and btc_ok
             ):
                 direction = reversal_dir
@@ -1724,6 +1750,15 @@ class Gate1QuantFilter:
                     oi_delta_1h_pct=oi_delta_1h_pct,
                     reversal_direction=reversal_dir,
                     rsi_14=rsi_14,
+                )
+            elif (
+                rsi_exhaustion_ok
+                and rev_clv is not None
+                and rev_clv >= self._mean_rev_min_clv
+                and (not crowded_funding or active_short_squeeze_unwind)
+            ):
+                engine_a_drop_reason = (
+                    f"mr_funding_misaligned({reversal_dir.value},fund={asset.funding_hourly * 10000.0:+.3f}bps)"
                 )
 
         if direction is None:

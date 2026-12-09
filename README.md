@@ -1,10 +1,10 @@
-# BOLT: Quant-First All-Weather Hyperliquid Trading Engine (v3.0.2)
+# BOLT: Quant-First All-Weather Hyperliquid Trading Engine (v3.1)
 
-BOLT v3.0.2 is a walk-forward validated, capital-efficient quantitative perpetuals trading engine engineered for Python 3.12+, Clean Architecture, strict `Decimal` / Pydantic v2 immutability, and SQLite WAL persistence. Active capital and execution run **100% on Hyperliquid DEX Perpetuals** (`ENABLE_POLYMARKET=false` by default, while keeping all mature Polymarket modules intact behind the feature flag).
+BOLT v3.1 is a walk-forward validated, high-win-rate quantitative perpetuals trading engine engineered for Python 3.12+, Clean Architecture, strict `Decimal` / Pydantic v2 immutability, and SQLite WAL persistence. Active capital and execution run **100% on Hyperliquid DEX Perpetuals** (`ENABLE_POLYMARKET=false` by default, while keeping all mature Polymarket modules intact behind the feature flag).
 
 ---
 
-## 1. System Architecture (BOLT v3.0.2 — Calibrated Quant-First Engine)
+## 1. System Architecture (BOLT v3.1 — High-WR Hybrid & Dynamic Early Partial-TP Runner)
 
 ```text
 [Market Data Streams: Hyperliquid Info REST (100h 15m/1h Candles, L2 Book, OI, Funding)]
@@ -20,13 +20,14 @@ BOLT v3.0.2 is a walk-forward validated, capital-efficient quantitative perpetua
 |   100h lookback (15m EMA50/200 + 1H EMA20/50 +    |   |   gemini-decision-1 fallback  |
 |   full 4H EMA20 slope), ADX-14 >= 25.0, 20-bar    |   | - Writes SQLite + <1ms O(1)   |
 |   Donchian, RVOL >= 2.2x, CLV >= 0.65, Score >=76 |   |   hazard_blacklist (6h-24h)   |
-|   (OI_1h >= -1.5% collapse guard + 15m liq guard  |   | - Persists `ai_radar_calls`   |
-|   > -3.0%, extra score bonus when OI_1h >= +1.8%) |   |   synced to Dashboard 24h cap |
+|   + Climax Blow-Off Cap (`HL_MAX_CLIMAX_RVOL=8.0` |   | - Persists `ai_radar_calls`   |
+|   if CLV < 0.80, unconditional reject > 10.0x)    |   |   synced to Dashboard 24h cap |
 | - Engine B (MEAN_REVERSION_SQUEEZE, 5m — ACTIVE): |   | - Zero-blocking fallback on   |
 |   Vol >= $3M, RVOL >= 1.4x, |VWAP_z| >= 2.0,      |   |   API error or 6h staleness   |
-|   RSI-14 <= 24 / >= 76, CLV >= 0.65, Hyperliquid  |   +---------------+---------------+
-|   crowded funding (>= 0.10 bps/hr) or stalling OI |                   |
-| - Engine C (CROSS_SECTIONAL_ROTATION — OPT-IN):   |                   | (<1ms O(1) lookup)
+|   RSI-14 <= 24 / >= 76, CLV >= 0.65, STRICT       |   +---------------+---------------+
+|   directional crowded funding (+0.10 bps/hr SHORT,|                   |
+|   -0.10 bps/hr LONG; blocks active squeeze unwind)|                   | (<1ms O(1) lookup)
+| - Engine C (CROSS_SECTIONAL_ROTATION — OPT-IN):   |                   |
 |   Preserved behind `ENABLE_ENGINE_C=false`        |                   |
 +-------------------------+-------------------------+                   |
                           |                                             |
@@ -35,26 +36,28 @@ BOLT v3.0.2 is a walk-forward validated, capital-efficient quantitative perpetua
 +-------------------------------------------------------------------------------+
 | PRE-EXECUTION SHIELD & QUANT-FIRST FAST PATH ($0 Sync AI Latency, <500ms)     |
 | - <1ms Hazard Blacklist veto (`HAZARD_BLACKLIST`), BTC counter-trend block    |
+| - Macro Radar Alignment Guard (`RADAR_COUNTER_BIAS_MIN_SCORE=92`): blocks     |
+|   counter-trend LONG in RISK_OFF (unless Score >= 92 + SEVERE_BULL) & mirror  |
+| - Per-Symbol 6h Post-SL Whipsaw Cooldown (`SYMBOL_SL_COOLDOWN_HOURS=6`)       |
 | - Volatility Bounds Guard: SL < 0.5% (`TIGHT_SL_NOISE_REJECT`) or > 4.0%      |
 |   (`WIDE_SL_VOLATILITY_REJECT`) dropped at $0 cost                            |
 | - Daily Over-Trading Ceiling: `MAX_DAILY_NEW_TRADES=6` (`DAILY_TRADE_CAP`)    |
-| - Legacy Synchronous Gate 2 preserved behind `LEGACY_SYNC_GATE2_ENABLED=false`|
-| - Legacy Polymarket suite preserved behind `ENABLE_POLYMARKET=false`          |
+| - Legacy Sync Gate 2 & Polymarket preserved behind feature flags (`false`)    |
 +-------------------------------------------------------------------------------+
                                                  |
                                                  v
 +-------------------------------------------------------------------------------+
-| GATE 3: ANTI-MARTINGALE HOUSE-MONEY RISK ENGINE & ASYMMETRIC RUNNER           |
+| GATE 3: HOUSE-MONEY RISK ENGINE & 3-STAGE DYNAMIC EARLY-LOCK RUNNER           |
 | - Dynamic Regimes: DEFENSE (1.0% / 2.0x) | BASE (1.5% / 2.5x) |               |
 |   BEAST_1 (2.0% / 3.0x) | BEAST_2 (2.5% / 3.5x), hard clamp <= 2.75%/trade    |
 | - Portfolio Cap: 5 concurrent trades, Net Directional Cap <= 3 same direction |
 |   (paired opposite Engine C legs allowed), 8h CB cooldown / -8.0% daily DD    |
-| - Asymmetric Partial-TP1 + ATR Chandelier Runner (notional >= $24):           |
-|   * Stage 1 (+1.20R): SL -> +0.12R                                            |
-|   * Stage 2 (+1.80R): Harvest 50% (`PARTIAL_TP1_FILLED`), SL -> +0.25R        |
-|   * Stage 3 (Uncapped Runner): Trail `1.5*ATR_15m` (tightens to `1.1*ATR`     |
-|     past +4.0R), monotonic, exits as `CLOSED_TP_RUNNER`                       |
-|   * Fallback (< $24 notional): v2.2 2-stage stepped ratchet SL + fixed 2.2R   |
+| - Dynamic 3-Stage Early-Lock Partial-TP1 + Exhaustion Runner (notional >=$24):|
+|   * Stage 1 (+0.95R): SL -> +0.10R (`RATCHET_BE_TRIGGER_R=0.95`)              |
+|   * Stage 2 (+1.00R): Harvest 50% (`PARTIAL_TP1_FILLED`), SL -> +0.30R        |
+|   * Stage 3 (Uncapped Runner): Trail `1.2*ATR_15m` (`1.1*ATR` past +4.0R);    |
+|     tightens to `0.75*ATR` past +2.0R on RSI extreme + rejection wick         |
+|   * Fallback (< $24 notional): Early-lock stepped ratchet + fixed 2.2R TP     |
 +-------------------------------------------------------------------------------+
                                                  |
                                                  v
@@ -151,7 +154,7 @@ bolt/
 
 ---
 
-## 2. Quickstart & Configuration (BOLT v3.0.2)
+## 2. Quickstart & Configuration (BOLT v3.1)
 
 ### Prerequisites & Installation
 
@@ -178,6 +181,10 @@ cp .env.example .env
 | `HL_MIN_ADX_15M` | `25.0` | Closed-candle 15m Wilder ADX-14 trend-strength floor for Engine A (`0` disables) |
 | `HL_REQUIRE_1H_EMA_TREND` | `true` | Requires 1H `EMA20 > EMA50` (`<` for SHORT) + full 4H `EMA20` slope guard (`100h` fetch) |
 | `HL_DONCHIAN_BREAKOUT_BARS` | `20` | Structure breakout lookback requiring closed bar above prior 20-bar high (or below low) |
+| `HL_MAX_CLIMAX_RVOL` | `8.0` | Engine A climax blow-off cap: rejects `RVOL > 8.0x` when `CLV < 0.80` (`> 10.0x` rejected unconditionally) |
+| `RADAR_COUNTER_BIAS_MIN_SCORE` | `92` | Blocks counter-trend breakouts vs AI Radar `RISK_OFF`/`RISK_ON` unless `score >= 92` and aligned `SEVERE_BULL`/`SEVERE_BEAR` |
+| `ENABLE_FAST_COUNTER_RADAR_AI_CHECK` | `false` | Optional `<= 5s` fail-open fast LLM sanity check on counter-radar borderline setups |
+| `SYMBOL_SL_COOLDOWN_HOURS` | `6` | Blocks re-entering the same Hyperliquid symbol in either direction for 6h after a `STOP_LOSS_HIT` |
 | `MAX_DAILY_NEW_TRADES` | `6` | Hard UTC-day ceiling on newly opened trades (`DAILY_TRADE_CAP` in Gate 3) |
 | `ENABLE_ENGINE_C` | `false` | Opt-in Cross-Sectional Rotation sleeve (disabled by default after OOS PF `< 1.0` validation) |
 | `ENGINE_C_INTERVAL_HOURS` | `12` | Rebalance check cadence when `ENABLE_ENGINE_C=true` |
@@ -191,8 +198,10 @@ cp .env.example .env
 | `HL_SL_ATR_MULTIPLIER` | `2.4` | Hyperliquid Stop-Loss ATR-14 multiplier (`2.4x ATR-14`) |
 | `HL_MIN_SL_DISTANCE_PCT` | `0.005` | Noise-stop floor rejecting stops tighter than `0.5%` (`TIGHT_SL_NOISE_REJECT`) |
 | `HL_MAX_SL_DISTANCE_PCT` | `0.040` | Volatility cliff ceiling rejecting stops wider than `4.0%` (`WIDE_SL_VOLATILITY_REJECT`) |
-| `PARTIAL_TP_MIN_NOTIONAL_USD` | `24.00` | Minimum notional required for 50% Partial-TP1 + Uncapped ATR Runner (below falls back to 2.2R ratchet) |
-| `RUNNER_ATR_MULTIPLIER` | `1.5` | Stage 3 ATR Chandelier trailing distance (`1.5 * ATR_15m`, tightening to `1.1 * ATR` past `+4.0R`) |
+| `PARTIAL_TP_MIN_NOTIONAL_USD` | `24.00` | Minimum notional required for 50% Partial-TP1 + Uncapped ATR Runner (below falls back to early-lock ratchet + 2.2R TP) |
+| `RATCHET_BE_TRIGGER_R` / `LOCK_R` | `0.95` / `0.10` | Stage 1 early profit lock: moves SL to `+0.10R` once unrealized profit reaches `+0.95R` |
+| `PARTIAL_TP1_TRIGGER_R` / `FRACTION` | `1.00` / `0.50` | Stage 2 early partial harvest: closes `50%` at `+1.00R` and moves remaining runner floor to `+0.30R` (`RUNNER_FLOOR_LOCK_R`) |
+| `RUNNER_ATR_MULTIPLIER` | `1.2` | Stage 3 ATR Chandelier trailing distance (`1.2 * ATR_15m`, `1.1 * ATR` > `+4.0R`, `0.75 * ATR` on > `+2.0R` RSI/wick exhaustion) |
 | `MAX_CONCURRENT_OPEN_POSITIONS` | `5` | Maximum concurrent open positions across Engines A, B, and C |
 | `MAX_SAME_DIRECTION_POSITIONS` | `3` | Net Directional Cap (`DIR_CAP`): max 3 concurrent LONGs or 3 SHORTs (paired opposite legs allowed) |
 | `MAX_PORTFOLIO_OPEN_RISK_PCT` | `0.060` | Base max open portfolio SL risk (`6.0%` equity; dynamically scaled by risk regime) |
@@ -216,13 +225,13 @@ cp .env.example .env
 | `BEAST_1` | Equity `> +5%` above start, DD `< 4%`, loss streak `0` | `2.00%` | `7.5%` | `3.0x` | House-money compounding tier 1 |
 | `BEAST_2` | Equity `> +15%` above start, DD `< 3%`, loss streak `0` | `2.50%` | `8.5%` | `3.5x` | Hard single-trade clamp strictly `<= 2.75%` equity |
 
-### Asymmetric Partial-TP1 + ATR Chandelier Runner Lifecycle
+### Dynamic 3-Stage Early-Lock Partial-TP1 + Exhaustion ATR Runner Lifecycle (BOLT v3.1)
 
 - **Runner-Eligible Trades (`position_size_usd >= $24.00`, non-Mean-Reversion):**
-  1. **Stage 1 (`>= +1.20R`):** Ratchets Stop-Loss to `entry +/- 0.12R` (`ratchet_stage=1`). Stopping out closes as `CLOSED_BE` (Brier-neutral).
-  2. **Stage 2 (`>= +1.80R`):** Harvests `50%` of units (`PARTIAL_TP1_FILLED`), credits realized partial PnL directly to `account_ledger`, unlocks `50%` of `margin_locked_usd`, ratchets SL to `entry +/- 0.25R` (`ratchet_stage=2`), and activates the uncapped Runner (`partial_tp_taken=true`).
-  3. **Stage 3 (Uncapped Runner):** Tracks live `runner_peak_price` and trails SL monotonically behind peak by `1.5 * ATR_15m` (tightening to `1.1 * ATR_15m` once unrealized profit exceeds `+4.0R`), floored at `entry +/- 0.25R`. Stopping out closes as `OrderStatus.CLOSED_TP_RUNNER` (`TRAILING_RUNNER_HIT`, `actual_outcome=1`) with exact zero-double-count PnL reconciliation.
-- **Small-Notional Fallback (`position_size_usd < $24.00`):** Automatically falls back to the v2.2 2-stage stepped ratchet SL (`+1.25R -> +0.10R`, `+1.60R -> +0.80R`) with fixed `2.2R` TP so Hyperliquid's `$10` minimum notional floor is never violated on partial closes.
+  1. **Stage 1 (`>= +0.95R`):** Ratchets Stop-Loss to `entry +/- 0.10R` (`ratchet_stage=1`). Stopping out closes as `CLOSED_BE` (Brier-neutral).
+  2. **Stage 2 (`>= +1.00R`):** Harvests `50%` of units (`PARTIAL_TP1_FILLED`), credits realized partial PnL directly to `account_ledger`, unlocks `50%` of `margin_locked_usd`, ratchets SL floor to `entry +/- 0.30R` (`ratchet_stage=2`), and activates the uncapped Runner (`partial_tp_taken=true`).
+  3. **Stage 3 (Uncapped Runner + Exhaustion Tighten):** Tracks live `runner_peak_price` and trails SL monotonically behind peak by `1.2 * ATR_15m` (`1.1 * ATR_15m` once unrealized profit exceeds `+4.0R`), floored at `entry +/- 0.30R`. When runner profit exceeds `+2.0R` AND closed 15m RSI hits extreme (`>= 82` LONG / `<= 18` SHORT) with an opposing rejection wick (`directional_clv < 0.30`), immediately tightens the trail to `0.75 * ATR_15m` (`RUNNER_EXHAUSTION_ATR_MULTIPLIER=0.75`). Stopping out closes as `OrderStatus.CLOSED_TP_RUNNER` (`TRAILING_RUNNER_HIT`, `actual_outcome=1`) with exact zero-double-count PnL reconciliation.
+- **Small-Notional Fallback (`position_size_usd < $24.00`):** Automatically applies the calibrated `+0.95R -> +0.10R` Stage 1 early profit lock and v2.2 Stage 2 ratchet with fixed `2.2R` TP so Hyperliquid's `$10` minimum notional floor is never violated on partial closes.
 
 ---
 
@@ -249,15 +258,16 @@ python scripts/backtest_v3.py --days 30 --offline-fixture
 python scripts/backtest_v3.py --days 90 --out reports/backtest_v3.json
 ```
 
-#### Live Hyperliquid Walk-Forward Validation Summary (12-Coin Universe, 49.9 Days)
+#### Live Hyperliquid Walk-Forward Validation Summary (12-Coin Universe, Fresh 49.9-Day API Run)
 
-| Window / Mode | Net Return | Profit Factor | Payoff Ratio | Expectancy | Max DD | Trades |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `v2.0 Fixed-2R Baseline` (Full) | `-13.49%` | `0.843` | `1.151x` | `-0.083R` | `27.94%` | `196` |
-| `v3.0.1 Taker-Only` (Full) | `+17.08%` | `1.282` | `1.496x` | `+0.145R` | `15.60%` | `126` |
-| `v3.0.1 Maker-First` (Full) | `+18.75%` | `1.304` | `1.522x` | `+0.161R` | `15.27%` | `126` |
-| `v3.0.1 Maker-First` (In-Sample 60% / 30d) | `+8.84%` | `1.252` | `1.333x` | `+0.178R` | `15.27%` | `75` |
-| `v3.0.1 Maker-First` (Out-of-Sample 40% / 20d) | `+10.25%` | `1.416` | `1.916x` | `+0.136R` | `10.86%` | `51` |
+| Window / Mode | Net Return | WR (Excl-BE) | WR (Net>0) | Profit Factor | Payoff | Expectancy | Max DD | Trades |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `v2.0 Fixed-2R Baseline` (Full) | `-22.46%` | `39.43%` | `39.30%` | `0.739` | `1.136x` | `-0.137R` | `28.02%` | `201` |
+| `v3.0.2 Previous (Maker)` (Full) | `+10.93%` | `44.34%` | `46.46%` | `1.168` | `1.466x` | `+0.123R` | `15.27%` | `127` |
+| `v3.1 High-WR (Taker-Only)` (Full) | `+17.60%` | `62.16%` | `61.21%` | `1.291` | `0.785x` | `+0.214R` | `8.00%` | `116` |
+| `v3.1 High-WR (Maker)` (Full) | `+19.19%` | `62.16%` | `61.21%` | `1.312` | `0.799x` | `+0.226R` | `7.86%` | `116` |
+| `v3.1 High-WR (Maker)` (IS 60% / 30d) | `+11.60%` | `65.67%` | `64.71%` | `1.380` | `0.722x` | `+0.245R` | `7.80%` | `68` |
+| `v3.1 High-WR (Maker)` (OOS 40% / 20d) | `+10.77%` | `56.82%` | `56.25%` | `1.414` | `1.075x` | `+0.197R` | `7.55%` | `48` |
 
 ### Run the Engine & Audit Exporter
 
@@ -298,13 +308,12 @@ docker compose down
 #    (Skip this line to migrate your existing data/bolt.db in place — all v3.0 SQLite migrations are backward-compatible!)
 mkdir -p data/archive_v22 && mv data/bolt.db* data/telemetry_events.jsonl data/archive_v22/ 2>/dev/null || true
 
-# 4. Pull BOLT v3.0.2 and sync new v3.0.2 keys from .env.example into .env
-#    (ENABLE_POLYMARKET=false, LEGACY_SYNC_GATE2_ENABLED=false, ENABLE_ENGINE_C=false,
-#     AI_RADAR_INTERVAL_MINUTES=60, HL_PREFILTER_TOP_LIQUID_COINS=30,
-#     HL_MIN_ADX_15M=25.0, HL_REQUIRE_1H_EMA_TREND=true, HL_DONCHIAN_BREAKOUT_BARS=20,
-#     MAX_DAILY_NEW_TRADES=6, MAKER_FIRST_ENABLED=true, HL_MAKER_FEE_BPS=1.5,
-#     HL_TAKER_FEE_BPS=4.5, PARTIAL_TP_MIN_NOTIONAL_USD=24.00, RUNNER_ATR_MULTIPLIER=1.5,
-#     CIRCUIT_BREAKER_HOURS=8)
+# 4. Pull BOLT v3.1 and sync new v3.1 keys from .env.example into .env
+#    (HL_MAX_CLIMAX_RVOL=8.0, HL_UNCONDITIONAL_CLIMAX_RVOL=10.0, RADAR_COUNTER_BIAS_MIN_SCORE=92,
+#     ENABLE_FAST_COUNTER_RADAR_AI_CHECK=false, SYMBOL_SL_COOLDOWN_HOURS=6,
+#     RATCHET_BE_TRIGGER_R=0.95, RATCHET_BE_LOCK_R=0.10, PARTIAL_TP1_TRIGGER_R=1.00,
+#     PARTIAL_TP1_FRACTION=0.50, RUNNER_FLOOR_LOCK_R=0.30, RUNNER_ATR_MULTIPLIER=1.2,
+#     RUNNER_EXHAUSTION_ATR_MULTIPLIER=0.75)
 git pull
 
 # 5. Rebuild and launch both containers

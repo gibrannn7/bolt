@@ -137,13 +137,18 @@ class Gate3RiskEngine:
     DEFAULT_ENGINE_C_MAX_SL_DISTANCE_PCT: Decimal = Decimal("0.035")
     DEFAULT_MAX_PORTFOLIO_OPEN_RISK_PCT: Decimal = Decimal("0.060")
     DEFAULT_PARTIAL_TP_MIN_NOTIONAL_USD: Decimal = Decimal("24.00")
-    DEFAULT_RUNNER_ATR_MULTIPLIER: Decimal = Decimal("1.5")
+    DEFAULT_RUNNER_ATR_MULTIPLIER: Decimal = Decimal("1.2")
     RUNNER_TIGHT_ATR_MULTIPLIER: Decimal = Decimal("1.1")
     RUNNER_TIGHT_TRIGGER_R: Decimal = Decimal("4.0")
-    RUNNER_FLOOR_LOCK_R: Decimal = Decimal("0.25")
-    PARTIAL_TP1_TRIGGER_R: Decimal = Decimal("1.80")
-    PARTIAL_STAGE1_TRIGGER_R: Decimal = Decimal("1.20")
-    PARTIAL_STAGE1_LOCK_R: Decimal = Decimal("0.12")
+    RUNNER_EXHAUSTION_ATR_MULTIPLIER: Decimal = Decimal("0.75")
+    RUNNER_EXHAUSTION_TRIGGER_R: Decimal = Decimal("2.0")
+    RUNNER_FLOOR_LOCK_R: Decimal = Decimal("0.30")
+    PARTIAL_TP1_TRIGGER_R: Decimal = Decimal("1.00")
+    PARTIAL_TP1_FRACTION: Decimal = Decimal("0.50")
+    PARTIAL_STAGE1_TRIGGER_R: Decimal = Decimal("0.95")
+    PARTIAL_STAGE1_LOCK_R: Decimal = Decimal("0.10")
+    DEFAULT_RADAR_COUNTER_BIAS_MIN_SCORE: Decimal = Decimal("92")
+    DEFAULT_SYMBOL_SL_COOLDOWN_HOURS: int = 6
     TP_SL_RATIO_SMALL_NOTIONAL: Decimal = Decimal("2.2")
     MIN_PARTIAL_RISK_BUDGET_PCT: Decimal = Decimal("0.0075")
     ATR_STOP_MULTIPLIER: Decimal = Decimal("2.4")
@@ -208,7 +213,15 @@ class Gate3RiskEngine:
         trailing_be_multiplier: Optional[Decimal] = None,
         trailing_be_multiplier_mean_rev: Optional[Decimal] = None,
         partial_tp_min_notional_usd: Optional[Decimal] = None,
+        ratchet_be_trigger_r: Optional[Decimal] = None,
+        ratchet_be_lock_r: Optional[Decimal] = None,
+        partial_tp1_trigger_r: Optional[Decimal] = None,
+        partial_tp1_fraction: Optional[Decimal] = None,
+        runner_floor_lock_r: Optional[Decimal] = None,
         runner_atr_multiplier: Optional[Decimal] = None,
+        runner_exhaustion_atr_multiplier: Optional[Decimal] = None,
+        radar_counter_bias_min_score: Optional[Decimal] = None,
+        symbol_sl_cooldown_hours: Optional[int] = None,
         circuit_breaker_hours: Optional[int] = None,
         max_daily_drawdown_pct: Optional[Decimal | float] = None,
         max_same_direction_positions: Optional[int] = None,
@@ -270,10 +283,50 @@ class Gate3RiskEngine:
             if partial_tp_min_notional_usd is not None
             else self.DEFAULT_PARTIAL_TP_MIN_NOTIONAL_USD
         )
+        self._ratchet_be_trigger_r = (
+            ratchet_be_trigger_r
+            if ratchet_be_trigger_r is not None
+            else self.PARTIAL_STAGE1_TRIGGER_R
+        )
+        self._ratchet_be_lock_r = (
+            ratchet_be_lock_r
+            if ratchet_be_lock_r is not None
+            else self.PARTIAL_STAGE1_LOCK_R
+        )
+        self._partial_tp1_trigger_r = (
+            partial_tp1_trigger_r
+            if partial_tp1_trigger_r is not None
+            else self.PARTIAL_TP1_TRIGGER_R
+        )
+        self._partial_tp1_fraction = (
+            partial_tp1_fraction
+            if partial_tp1_fraction is not None
+            else self.PARTIAL_TP1_FRACTION
+        )
+        self._runner_floor_lock_r = (
+            runner_floor_lock_r
+            if runner_floor_lock_r is not None
+            else self.RUNNER_FLOOR_LOCK_R
+        )
         self._runner_atr_multiplier = (
             runner_atr_multiplier
             if runner_atr_multiplier is not None
             else self.DEFAULT_RUNNER_ATR_MULTIPLIER
+        )
+        self._runner_exhaustion_atr_multiplier = (
+            runner_exhaustion_atr_multiplier
+            if runner_exhaustion_atr_multiplier is not None
+            else self.RUNNER_EXHAUSTION_ATR_MULTIPLIER
+        )
+        self._radar_counter_bias_min_score = (
+            radar_counter_bias_min_score
+            if radar_counter_bias_min_score is not None
+            else self.DEFAULT_RADAR_COUNTER_BIAS_MIN_SCORE
+        )
+        self._symbol_sl_cooldown_hours = (
+            max(0, int(symbol_sl_cooldown_hours))
+            if symbol_sl_cooldown_hours is not None
+            else self.DEFAULT_SYMBOL_SL_COOLDOWN_HOURS
         )
         self._lockout_duration_hours = (
             int(circuit_breaker_hours)
@@ -1188,13 +1241,13 @@ class Gate3RiskEngine:
             self._reject("ZERO_UNITS", "Rounded order units <= 0")
             return None
 
-        # BOLT v3.0 Partial-TP Runner Eligibility (`notional >= PARTIAL_TP_MIN_NOTIONAL_USD`)
+        # BOLT v3.0 / v3.1 Partial-TP Runner Eligibility (`notional >= PARTIAL_TP_MIN_NOTIONAL_USD`)
         partial_tp_eligible = notional_rounded >= self._partial_tp_min_notional_usd
         if partial_tp_eligible and not is_mean_rev:
             tp1_raw = (
-                entry_px + (self.PARTIAL_TP1_TRIGGER_R * delta_sl)
+                entry_px + (self._partial_tp1_trigger_r * delta_sl)
                 if anomaly.proposed_direction == SignalDirection.LONG
-                else entry_px - (self.PARTIAL_TP1_TRIGGER_R * delta_sl)
+                else entry_px - (self._partial_tp1_trigger_r * delta_sl)
             )
             tp1_rounded = round_hyperliquid_price(tp1_raw, sz_decimals=resolved_sz_decimals)
             if (
@@ -1635,6 +1688,7 @@ class Gate3RiskEngine:
         sz_decimals: Optional[int] = None,
         step1_trigger_r: Optional[Decimal] = None,
         step2_trigger_r: Optional[Decimal] = None,
+        step1_lock_r: Optional[Decimal] = None,
     ) -> Optional[Tuple[Decimal, int]]:
         """
         BOLT v2.2 Two-Step Monotonic Ratchet Stop-Loss:
@@ -1666,7 +1720,7 @@ class Gate3RiskEngine:
             if step2_trigger_r is not None
             else (cls.RATCHET_STEP2_TRIGGER_R_MEAN_REV if is_mr else cls.RATCHET_STEP2_TRIGGER_R)
         )
-        lock1_r = cls.RATCHET_STEP1_LOCK_R
+        lock1_r = step1_lock_r if step1_lock_r is not None else cls.RATCHET_STEP1_LOCK_R
         lock2_r = cls.RATCHET_STEP2_LOCK_R_MEAN_REV if is_mr else cls.RATCHET_STEP2_LOCK_R
 
         slip_buf = (
@@ -1735,14 +1789,19 @@ class Gate3RiskEngine:
         tight_trigger_r: Optional[Decimal] = None,
         floor_lock_r: Optional[Decimal] = None,
         sz_decimals: Optional[int] = None,
+        exhaustion_detected: bool = False,
+        exhaustion_atr_multiplier: Optional[Decimal] = None,
+        exhaustion_trigger_r: Optional[Decimal] = None,
     ) -> Tuple[Decimal, Optional[Decimal]]:
         """
-        BOLT v3.0 Stage 3 Uncapped Runner ATR Chandelier Trailing Stop:
+        BOLT v3.0 / v3.1 Stage 3 Uncapped Runner ATR Chandelier Trailing Stop:
         - Tracks `runner_peak_price` monotonically (highest for LONG, lowest for SHORT).
-        - Trails at `runner_peak_price -/+ (1.5 * ATR_15m)`, tightening to `1.1 * ATR_15m`
-          once runner excursion exceeds `+4.0R`.
-        - Never looser than the guaranteed profit floor (`entry +/- 0.25R`) and strictly monotonic
-          (only moves in the favorable direction).
+        - Trails at `runner_peak_price -/+ (runner_atr_multiplier * ATR_15m)`, tightening to
+          `1.1 * ATR_15m` once runner excursion exceeds `+4.0R`, or immediately to
+          `exhaustion_atr_multiplier * ATR_15m` (default `0.75x ATR`) when momentum exhaustion
+          (`> +2.0R` + extreme 15m RSI + opposing rejection wick) is detected.
+        - Never looser than the guaranteed profit floor (`entry +/- floor_lock_r * R`) and
+          strictly monotonic (only moves in the favorable direction).
         Returns `(updated_runner_peak, new_stop_loss_or_none)`.
         """
         base_peak = (
@@ -1753,9 +1812,11 @@ class Gate3RiskEngine:
         if direction == SignalDirection.LONG:
             new_peak = max(base_peak, current_price)
             favorable_peak = new_peak - entry_price
+            favorable_cur = current_price - entry_price
         elif direction == SignalDirection.SHORT:
             new_peak = min(base_peak, current_price)
             favorable_peak = entry_price - new_peak
+            favorable_cur = entry_price - current_price
         else:
             return base_peak, None
 
@@ -1782,10 +1843,23 @@ class Gate3RiskEngine:
         trig_tight = (
             tight_trigger_r if tight_trigger_r is not None else cls.RUNNER_TIGHT_TRIGGER_R
         )
+        mult_exh = (
+            exhaustion_atr_multiplier
+            if exhaustion_atr_multiplier is not None
+            else cls.RUNNER_EXHAUSTION_ATR_MULTIPLIER
+        )
+        trig_exh = (
+            exhaustion_trigger_r
+            if exhaustion_trigger_r is not None
+            else cls.RUNNER_EXHAUSTION_TRIGGER_R
+        )
         floor_r = floor_lock_r if floor_lock_r is not None else cls.RUNNER_FLOOR_LOCK_R
 
         peak_r = favorable_peak / initial_r_distance
+        cur_r = favorable_cur / initial_r_distance
         eff_mult = mult_tight if peak_r >= trig_tight else mult_base
+        if exhaustion_detected and cur_r > trig_exh:
+            eff_mult = min(eff_mult, mult_exh)
         trail_dist = eff_mult * atr_15m
 
         if direction == SignalDirection.LONG:
@@ -1812,6 +1886,30 @@ class Gate3RiskEngine:
         if rounded_sl < current_stop_loss:
             return new_peak, rounded_sl
         return new_peak, None
+
+    @staticmethod
+    def detect_runner_exhaustion(
+        direction: SignalDirection,
+        rsi_14: float,
+        directional_clv: float,
+        rsi_long_extreme: float = 82.0,
+        rsi_short_extreme: float = 18.0,
+        max_rejection_clv: float = 0.30,
+    ) -> bool:
+        """
+        BOLT v3.1 Stage 3 Momentum Exhaustion detector on closed 15m candles:
+        Returns True when RSI hits extreme (`>= 82` for LONG, `<= 18` for SHORT)
+        simultaneously with an opposing rejection wick (`directional_clv < 0.30`).
+        """
+        if not (math.isfinite(rsi_14) and math.isfinite(directional_clv)):
+            return False
+        if directional_clv >= max_rejection_clv:
+            return False
+        if direction == SignalDirection.LONG:
+            return rsi_14 >= rsi_long_extreme
+        if direction == SignalDirection.SHORT:
+            return rsi_14 <= rsi_short_extreme
+        return False
 
     @classmethod
     def compute_trailing_stop_breakeven(
@@ -2013,6 +2111,67 @@ class Gate3RiskEngine:
         )
         return rebased, "OK"
 
+    @classmethod
+    def check_macro_radar_alignment(
+        cls,
+        anomaly: MarketAnomalyDTO,
+        macro_radar_state: Optional[MacroRadarStateDTO],
+        btc_regime: Optional[BtcMacroRegimeDTO] = None,
+        min_override_score: Optional[Decimal] = None,
+    ) -> Tuple[bool, str]:
+        """
+        BOLT v3.1 Macro Radar Alignment Guard (`RADAR_COUNTER_BIAS_MIN_SCORE = 92`):
+        - `PANIC`: unconditionally blocks Hyperliquid LONG breakouts.
+        - `RISK_OFF`: blocks counter-trend Hyperliquid LONG breakouts unless
+          `quant_composite_score >= 92` AND `btc_regime.state == SEVERE_BULL`.
+        - `RISK_ON`: blocks counter-trend Hyperliquid SHORT breakouts unless
+          `quant_composite_score >= 92` AND `btc_regime.state == SEVERE_BEAR`.
+        Returns `(allowed, reason)`.
+        """
+        if (
+            anomaly.venue != VenueType.HYPERLIQUID
+            or macro_radar_state is None
+            or anomaly.strategy_type != StrategyType.MOMENTUM_BREAKOUT
+        ):
+            return True, "OK"
+
+        threshold = (
+            min_override_score
+            if min_override_score is not None
+            else cls.DEFAULT_RADAR_COUNTER_BIAS_MIN_SCORE
+        )
+        bias = macro_radar_state.macro_bias
+        if bias == MacroBias.PANIC and anomaly.proposed_direction == SignalDirection.LONG:
+            return False, "MACRO_PANIC_BLOCK: Blocked HL LONG breakout during AI Radar PANIC regime"
+
+        if bias == MacroBias.RISK_OFF and anomaly.proposed_direction == SignalDirection.LONG:
+            is_severe_bull = (
+                btc_regime is not None and btc_regime.state == BtcRegimeState.SEVERE_BULL
+            )
+            if anomaly.quant_composite_score >= threshold and is_severe_bull:
+                return True, "OK"
+            btc_label = btc_regime.state.value if btc_regime is not None else "NONE"
+            return (
+                False,
+                f"RADAR_COUNTER_BIAS_BLOCK: Blocked counter-trend LONG in RISK_OFF "
+                f"(score={anomaly.quant_composite_score}<{threshold} or btc_regime={btc_label}!=SEVERE_BULL)",
+            )
+
+        if bias == MacroBias.RISK_ON and anomaly.proposed_direction == SignalDirection.SHORT:
+            is_severe_bear = (
+                btc_regime is not None and btc_regime.state == BtcRegimeState.SEVERE_BEAR
+            )
+            if anomaly.quant_composite_score >= threshold and is_severe_bear:
+                return True, "OK"
+            btc_label = btc_regime.state.value if btc_regime is not None else "NONE"
+            return (
+                False,
+                f"RADAR_COUNTER_BIAS_BLOCK: Blocked counter-trend SHORT in RISK_ON "
+                f"(score={anomaly.quant_composite_score}<{threshold} or btc_regime={btc_label}!=SEVERE_BEAR)",
+            )
+
+        return True, "OK"
+
     async def evaluate_and_size(
         self,
         anomaly: MarketAnomalyDTO,
@@ -2093,21 +2252,46 @@ class Gate3RiskEngine:
                     regime_risk_scale = Decimal("0.50")
 
         if anomaly.venue == VenueType.HYPERLIQUID and macro_radar_state is not None:
-            if macro_radar_state.macro_bias == MacroBias.PANIC:
-                if anomaly.strategy_type == StrategyType.MOMENTUM_BREAKOUT and anomaly.proposed_direction == SignalDirection.LONG:
+            fast_ai_override = (
+                verification.primary_catalyst_summary.startswith("[FAST_COUNTER_RADAR_AI_OK]")
+                and macro_radar_state.macro_bias != MacroBias.PANIC
+            )
+            if not fast_ai_override:
+                radar_ok, radar_reason = self.check_macro_radar_alignment(
+                    anomaly=anomaly,
+                    macro_radar_state=macro_radar_state,
+                    btc_regime=btc_regime,
+                    min_override_score=self._radar_counter_bias_min_score,
+                )
+                if not radar_ok:
+                    drop_code = (
+                        "MACRO_PANIC_BLOCK"
+                        if radar_reason.startswith("MACRO_PANIC_BLOCK")
+                        else "RADAR_COUNTER_BIAS_BLOCK"
+                    )
                     _emit_drop(
-                        "MACRO_PANIC_BLOCK",
-                        "Blocked HL LONG breakout during AI Radar PANIC regime",
-                        {"macro_bias": macro_radar_state.macro_bias.value},
+                        drop_code,
+                        radar_reason,
+                        {
+                            "macro_bias": macro_radar_state.macro_bias.value,
+                            "quant_score": float(anomaly.quant_composite_score),
+                        },
                     )
                     return None
+            if macro_radar_state.macro_bias == MacroBias.PANIC:
                 regime_risk_scale = min(regime_risk_scale, Decimal("0.50"))
             elif (
-                macro_radar_state.macro_bias == MacroBias.RISK_OFF
-                and anomaly.strategy_type == StrategyType.MOMENTUM_BREAKOUT
-                and anomaly.proposed_direction == SignalDirection.LONG
+                (
+                    macro_radar_state.macro_bias == MacroBias.RISK_OFF
+                    and anomaly.proposed_direction == SignalDirection.LONG
+                )
+                or (
+                    macro_radar_state.macro_bias == MacroBias.RISK_ON
+                    and anomaly.proposed_direction == SignalDirection.SHORT
+                )
             ):
-                regime_risk_scale = min(regime_risk_scale, Decimal("0.75"))
+                if anomaly.strategy_type == StrategyType.MOMENTUM_BREAKOUT:
+                    regime_risk_scale = min(regime_risk_scale, Decimal("0.75"))
             if macro_radar_state.volatility_alert:
                 regime_risk_scale = min(regime_risk_scale, Decimal("0.85"))
 
@@ -2115,6 +2299,34 @@ class Gate3RiskEngine:
         closed_trades_count = 0
         if self._trade_repo is not None:
             open_trades = await self._trade_repo.list_open_trades()
+            if (
+                anomaly.venue == VenueType.HYPERLIQUID
+                and self._symbol_sl_cooldown_hours > 0
+                and hasattr(self._trade_repo, "get_last_stop_loss_closed_at")
+            ):
+                try:
+                    last_sl_dt = await self._trade_repo.get_last_stop_loss_closed_at(
+                        symbol_or_market_id=anomaly.symbol_or_market_id,
+                        venue=anomaly.venue,
+                    )
+                except Exception:
+                    last_sl_dt = None
+                if last_sl_dt is not None:
+                    elapsed_h = (ref_now - last_sl_dt).total_seconds() / 3600.0
+                    if 0.0 <= elapsed_h < float(self._symbol_sl_cooldown_hours):
+                        _emit_drop(
+                            "SL_WHIPSAW_COOLDOWN",
+                            (
+                                f"Blocked {anomaly.symbol_or_market_id} within "
+                                f"{self._symbol_sl_cooldown_hours}h post-SL whipsaw cooldown "
+                                f"({elapsed_h:.1f}h elapsed)"
+                            ),
+                            {
+                                "sl_cooldown_hours": self._symbol_sl_cooldown_hours,
+                                "elapsed_hours": round(elapsed_h, 2),
+                            },
+                        )
+                        return None
             if hasattr(self._trade_repo, "count_closed_trades"):
                 try:
                     closed_trades_count = await self._trade_repo.count_closed_trades(exclude_be=False)

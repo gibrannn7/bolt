@@ -1,5 +1,5 @@
 """
-BOLT v3.0.1 Multi-Regime Historical Hyperliquid Backtester ($0 Cost).
+BOLT v3.1 Multi-Regime Historical Hyperliquid Backtester ($0 Cost).
 
 Fetches real historical 15m and 1h candles (`candleSnapshot`) plus hourly funding
 rates (`fundingHistory`) from the public Hyperliquid Info API (or generates a
@@ -8,10 +8,10 @@ tests), then replays and compares side-by-side with Per-Engine Attribution and
 chronological 60% In-Sample / 40% Out-of-Sample Walk-Forward Validation:
 
   1. v2.0 Fixed-2R Baseline (Engine A+B, fixed 1.5% risk, fixed 2.0R TP, Taker-only)
-  2. v3.0.1 Calibrated Engine (Taker-Only) (Engine A+B with 1H/4H EMA alignment,
-     ADX-14 >= 25, 20-bar Donchian breakout, real funding squeeze, MAX_DAILY_NEW_TRADES=6,
-     Partial-TP + ATR Runner, House-Money Scaling, 4.0% SL cap, Net Dir Cap 3, 8h CB)
-  3. v3.0.1 Calibrated Engine (Maker-First) (same v3.0.1 engine with 1.5 bps Maker-First fills)
+  2. v3.0.2 Previous Defaults (Maker-First, BE=1.20R->+0.12R, TP1=1.80R, ATR=1.5x)
+  3. v3.1 High-WR Dynamic TP (Maker-First & Taker-Only stress test: Engine B strict
+     directional funding, Climax RVOL 8x/10x cap, 6h Post-SL cooldown, BE=0.95R->+0.10R,
+     TP1=1.00R [50% harvest, floor +0.30R], 1.2x ATR Chandelier + 0.75x exhaustion tighten)
 
 Usage:
     python scripts/backtest_v3.py --days 90
@@ -161,14 +161,23 @@ class BacktestConfig:
     engine_c_min_zscore_spread: float = 0.0
     engine_c_skip_stagnation_stop: bool = False
     symbol_cooldown_minutes: int = 90
+    symbol_sl_cooldown_hours: float = 0.0
+    hl_max_climax_rvol: Optional[float] = None
+    hl_unconditional_climax_rvol: float = 10.0
+    ratchet_be_trigger_r: Decimal = Decimal("1.20")
+    ratchet_be_lock_r: Decimal = Decimal("0.12")
     partial_tp_trigger_r: Decimal = Decimal("1.80")
+    partial_tp_fraction: Decimal = Decimal("0.50")
+    runner_floor_lock_r: Decimal = Decimal("0.25")
     runner_atr_multiplier: Decimal = Decimal("1.5")
+    runner_exhaustion_atr_multiplier: Optional[Decimal] = None
+    enable_early_be_on_non_partial: bool = False
     start_ts_ms: Optional[int] = None
     end_ts_ms: Optional[int] = None
 
     @classmethod
     def v301_default(cls) -> "BacktestConfig":
-        """Calibrated BOLT v3.0.1 production configuration (validated IS/OOS)."""
+        """Calibrated BOLT v3.0.1 / v3.0.2 production configuration (baseline for v3.1)."""
         return cls(
             enable_engine_a=True,
             enable_engine_b=True,
@@ -195,6 +204,66 @@ class BacktestConfig:
             engine_c_min_zscore_spread=1.0,
             engine_c_skip_stagnation_stop=True,
             symbol_cooldown_minutes=240,
+            symbol_sl_cooldown_hours=0.0,
+            hl_max_climax_rvol=None,
+            ratchet_be_trigger_r=Decimal("1.20"),
+            ratchet_be_lock_r=Decimal("0.12"),
+            partial_tp_trigger_r=Decimal("1.80"),
+            partial_tp_fraction=Decimal("0.50"),
+            runner_floor_lock_r=Decimal("0.25"),
+            runner_atr_multiplier=Decimal("1.5"),
+            runner_exhaustion_atr_multiplier=None,
+            enable_early_be_on_non_partial=False,
+        )
+
+    @classmethod
+    def v302_default(cls) -> "BacktestConfig":
+        """Alias for the BOLT v3.0.2 production baseline."""
+        return cls.v301_default()
+
+    @classmethod
+    def v31_default(cls) -> "BacktestConfig":
+        """
+        Calibrated BOLT v3.1 High-WR Hybrid + Dynamic Early Partial-TP & Runner config
+        (selected strictly on In-Sample 60% plateau and validated on unseen OOS 40%).
+        """
+        return cls(
+            enable_engine_a=True,
+            enable_engine_b=True,
+            enable_engine_c=False,
+            max_daily_new_trades=6,
+            hl_sl_atr_multiplier=Decimal("2.4"),
+            hl_min_rvol=2.2,
+            hl_min_clv=0.65,
+            hl_min_adx_15m=25.0,
+            hl_require_1h_ema_trend=True,
+            hl_donchian_breakout_bars=20,
+            hl_min_momentum_score=Decimal("76"),
+            mr_min_rvol=1.4,
+            mr_min_vwap_z=2.0,
+            mr_min_clv=0.65,
+            mr_long_max_rsi=24.0,
+            mr_short_min_rsi=76.0,
+            mr_min_crowded_funding=0.000010,
+            mr_require_crowded_funding=True,
+            engine_c_interval_hours=12,
+            engine_c_min_hold_hours=24.0,
+            engine_c_entry_top_k=2,
+            engine_c_hold_top_k=5,
+            engine_c_min_zscore_spread=1.0,
+            engine_c_skip_stagnation_stop=True,
+            symbol_cooldown_minutes=240,
+            symbol_sl_cooldown_hours=6.0,
+            hl_max_climax_rvol=8.0,
+            hl_unconditional_climax_rvol=10.0,
+            ratchet_be_trigger_r=Decimal("0.95"),
+            ratchet_be_lock_r=Decimal("0.10"),
+            partial_tp_trigger_r=Decimal("1.00"),
+            partial_tp_fraction=Decimal("0.50"),
+            runner_floor_lock_r=Decimal("0.30"),
+            runner_atr_multiplier=Decimal("1.2"),
+            runner_exhaustion_atr_multiplier=Decimal("0.75"),
+            enable_early_be_on_non_partial=True,
         )
 
 
@@ -206,6 +275,8 @@ class EngineAttributionRow:
     losses: int
     breakevens: int
     win_rate_pct: float
+    win_rate_incl_partial_pct: float
+    partial_tp_hits: int
     profit_factor: float
     payoff_ratio: float
     expectancy_r: float
@@ -227,6 +298,8 @@ class BacktestMetrics:
     losses: int
     breakevens: int
     win_rate_pct: float
+    win_rate_incl_partial_pct: float
+    partial_tp_hits: int
     profit_factor: float
     payoff_ratio: float
     expectancy_r: float
@@ -664,14 +737,35 @@ async def load_live_hyperliquid_dataset(
     return candles_15m, candles_1h, funding, sz_decimals_map
 
 
-def _lookup_funding(series: Sequence[Tuple[int, float]], ts_ms: int) -> float:
+def _lookup_funding(
+    series: Sequence[Tuple[int, float]],
+    ts_ms: int,
+    times: Optional[Sequence[int]] = None,
+) -> float:
     if not series:
         return 0.0
-    times = [x[0] for x in series]
-    idx = bisect.bisect_right(times, ts_ms) - 1
+    t_arr = times if times is not None else [x[0] for x in series]
+    idx = bisect.bisect_right(t_arr, ts_ms) - 1
     if idx < 0:
         return series[0][1]
     return series[idx][1]
+
+
+def _lookup_funding_with_delta(
+    series: Sequence[Tuple[int, float]],
+    ts_ms: int,
+    times: Optional[Sequence[int]] = None,
+) -> Tuple[float, float]:
+    """Returns `(current_hourly_funding, delta_vs_1h_ago)` using strictly closed prior samples."""
+    if not series:
+        return 0.0, 0.0
+    t_arr = times if times is not None else [x[0] for x in series]
+    idx = bisect.bisect_right(t_arr, ts_ms) - 1
+    if idx < 0:
+        return series[0][1], 0.0
+    cur_val = series[idx][1]
+    prev_val = series[idx - 1][1] if idx >= 1 else cur_val
+    return cur_val, (cur_val - prev_val)
 
 
 def _precompute_coin_arrays(bars: Sequence[CandleDTO]) -> Dict[str, np.ndarray]:
@@ -878,6 +972,8 @@ def compute_engine_attribution(
         wins = 0
         losses = 0
         bes = 0
+        net_pos_count = 0
+        partial_hits = 0
         gross_win = 0.0
         gross_loss = 0.0
         gross_pnl = 0.0
@@ -890,6 +986,10 @@ def compute_engine_attribution(
             friction += float(t.fees_usd) + float(t.slippage_usd)
             net_pnl += n_f
             r_vals.append(t.r_multiple)
+            if t.partial_tp_taken:
+                partial_hits += 1
+            if n_f > 0.0:
+                net_pos_count += 1
             if t.close_reason in ("TRAILING_BE_HIT", "TRAILING_RUNNER_BE"):
                 bes += 1
             elif n_f > 0.0:
@@ -902,6 +1002,7 @@ def compute_engine_attribution(
                 bes += 1
         decisive = wins + losses
         wr = (wins / decisive) * 100.0 if decisive > 0 else 0.0
+        wr_incl = (net_pos_count / len(grp)) * 100.0 if grp else 0.0
         pf = (gross_win / gross_loss) if gross_loss > 1e-9 else (99.0 if gross_win > 0 else 0.0)
         avg_w = (gross_win / wins) if wins > 0 else 0.0
         avg_l = (gross_loss / losses) if losses > 0 else 0.0
@@ -915,6 +1016,8 @@ def compute_engine_attribution(
                 losses=losses,
                 breakevens=bes,
                 win_rate_pct=round(wr, 2),
+                win_rate_incl_partial_pct=round(wr_incl, 2),
+                partial_tp_hits=partial_hits,
                 profit_factor=round(pf, 3),
                 payoff_ratio=round(payoff, 3),
                 expectancy_r=round(exp_r, 3),
@@ -945,6 +1048,8 @@ def _compute_metrics(
     wins = 0
     losses = 0
     breakevens = 0
+    net_pos_count = 0
+    partial_tp_hits = 0
     gross_win = 0.0
     gross_loss = 0.0
     r_vals: List[float] = []
@@ -964,6 +1069,10 @@ def _compute_metrics(
         engine_counts[t.strategy] = engine_counts.get(t.strategy, 0) + 1
         if t.is_maker_entry:
             maker_count += 1
+        if t.partial_tp_taken:
+            partial_tp_hits += 1
+        if net_f > 0.0:
+            net_pos_count += 1
         if t.close_reason == "TRAILING_RUNNER_HIT":
             runner_closes += 1
         if float(t.gross_pnl_usd) > 0.0:
@@ -985,6 +1094,7 @@ def _compute_metrics(
     n_trades = len(closed_trades)
     decisive = wins + losses
     win_rate = (wins / decisive) * 100.0 if decisive > 0 else 0.0
+    win_rate_incl_partial = (net_pos_count / n_trades) * 100.0 if n_trades > 0 else 0.0
     pf = (gross_win / gross_loss) if gross_loss > 1e-9 else (99.0 if gross_win > 0 else 0.0)
     avg_win = (gross_win / wins) if wins > 0 else 0.0
     avg_loss = (gross_loss / losses) if losses > 0 else 0.0
@@ -1040,6 +1150,8 @@ def _compute_metrics(
         losses=losses,
         breakevens=breakevens,
         win_rate_pct=round(win_rate, 2),
+        win_rate_incl_partial_pct=round(win_rate_incl_partial, 2),
+        partial_tp_hits=partial_tp_hits,
         profit_factor=round(pf, 3),
         payoff_ratio=round(payoff, 3),
         expectancy_r=round(expectancy_r, 3),
@@ -1112,6 +1224,10 @@ def run_simulation(
         for coin, bars in candles_1h_by_coin.items()
         if bars
     }
+    funding_times_by_coin: Dict[str, List[int]] = {
+        coin: [x[0] for x in series]
+        for coin, series in funding_by_coin.items()
+    }
 
     equity = initial_equity_usd
     peak_equity = initial_equity_usd
@@ -1119,6 +1235,7 @@ def run_simulation(
     open_positions: Dict[str, SimPosition] = {}
     closed_trades: List[SimClosedTrade] = []
     cooldown_until_ms: Dict[str, int] = {}
+    sl_cooldown_until_ms: Dict[str, int] = {}
 
     max_slots = 5 if is_v3 else 3
     max_same_dir = 3 if is_v3 else 2
@@ -1135,6 +1252,8 @@ def run_simulation(
     last_eng_c_bucket = -1
     eng_c_interval_ms = max(1, int(cfg.engine_c_interval_hours)) * ONE_HOUR_MS
     order_seq = 0
+    last_btc_b_end = -1
+    cached_btc_regime = BtcMacroRegimeDTO(state=BtcRegimeState.NEUTRAL)
 
     def _close_sim_position(
         pos: SimPosition,
@@ -1209,6 +1328,16 @@ def run_simulation(
         )
         open_positions.pop(pos.coin, None)
 
+        if (
+            is_v3
+            and final_reason == "STOP_LOSS_HIT"
+            and cfg.symbol_sl_cooldown_hours > 0.0
+        ):
+            sl_cd_ms = int(cfg.symbol_sl_cooldown_hours * ONE_HOUR_MS)
+            sl_cooldown_until_ms[pos.coin] = max(
+                sl_cooldown_until_ms.get(pos.coin, 0), ts_ms + sl_cd_ms
+            )
+
         if final_reason in ("TRAILING_BE_HIT", "TRAILING_RUNNER_BE"):
             consecutive_losses = 0
         elif total_net < -(Decimal("0.002") * daily_anchor_eq):
@@ -1240,6 +1369,8 @@ def run_simulation(
         if ts_ms < cb_until_ms:
             return
         if ts_ms < cooldown_until_ms.get(coin, 0):
+            return
+        if ts_ms < sl_cooldown_until_ms.get(coin, 0):
             return
         if (
             is_v3
@@ -1433,9 +1564,9 @@ def run_simulation(
                 )
                 if tp_hit:
                     if pos.partial_tp_eligible and init_r > Decimal("0"):
-                        # Harvest 50% at TP1 and convert remaining 50% into uncapped ATR Runner
+                        # Harvest configured partial fraction at TP1 and convert remainder into uncapped ATR Runner
                         q = hyperliquid_size_quantum(sz_decimals=pos.sz_decimals)
-                        closed_u = (pos.units * Decimal("0.5")).quantize(q, rounding=ROUND_DOWN)
+                        closed_u = (pos.units * cfg.partial_tp_fraction).quantize(q, rounding=ROUND_DOWN)
                         rem_u = (pos.units - closed_u).quantize(q, rounding=ROUND_DOWN)
                         if closed_u > Decimal("0") and rem_u > Decimal("0"):
                             tp1_px = pos.take_profit_price
@@ -1458,9 +1589,9 @@ def run_simulation(
                             daily_realized_pnl += p_net
 
                             floor_sl_raw = (
-                                pos.entry_price + Gate3RiskEngine.RUNNER_FLOOR_LOCK_R * init_r
+                                pos.entry_price + cfg.runner_floor_lock_r * init_r
                                 if is_long
-                                else pos.entry_price - Gate3RiskEngine.RUNNER_FLOOR_LOCK_R * init_r
+                                else pos.entry_price - cfg.runner_floor_lock_r * init_r
                             )
                             floor_sl = round_hyperliquid_price(
                                 floor_sl_raw, sz_decimals=pos.sz_decimals
@@ -1501,6 +1632,23 @@ def run_simulation(
             if init_r > Decimal("0"):
                 if pos.partial_tp_taken:
                     best_px = hi if is_long else lo
+                    exh_detected = False
+                    if cfg.runner_exhaustion_atr_multiplier is not None:
+                        hi_b = float(arrs["high"][idx])
+                        lo_b = float(arrs["low"][idx])
+                        cl_b = float(arrs["close"][idx])
+                        rsi_b = float(arrs["rsi14"][idx])
+                        raw_clv_b = (cl_b - lo_b) / (hi_b - lo_b) if hi_b > lo_b else 0.5
+                        dir_clv_b = raw_clv_b if is_long else (1.0 - raw_clv_b)
+                        cur_cl_r = float(
+                            ((cl - pos.entry_price) if is_long else (pos.entry_price - cl)) / init_r
+                        )
+                        if cur_cl_r > float(Gate3RiskEngine.RUNNER_EXHAUSTION_TRIGGER_R):
+                            exh_detected = Gate3RiskEngine.detect_runner_exhaustion(
+                                direction=pos.direction,
+                                rsi_14=rsi_b,
+                                directional_clv=dir_clv_b,
+                            )
                     new_peak, new_sl = Gate3RiskEngine.compute_runner_chandelier_stop(
                         entry_price=pos.entry_price,
                         current_price=best_px,
@@ -1510,7 +1658,10 @@ def run_simulation(
                         atr_15m=cur_atr,
                         direction=pos.direction,
                         runner_atr_multiplier=cfg.runner_atr_multiplier,
+                        floor_lock_r=cfg.runner_floor_lock_r,
                         sz_decimals=pos.sz_decimals,
+                        exhaustion_detected=exh_detected,
+                        exhaustion_atr_multiplier=cfg.runner_exhaustion_atr_multiplier,
                     )
                     pos.runner_peak_price = new_peak
                     if new_sl is not None:
@@ -1518,11 +1669,11 @@ def run_simulation(
                 elif pos.partial_tp_eligible and pos.ratchet_stage < 1:
                     best_px = hi if is_long else lo
                     fav = (best_px - pos.entry_price) if is_long else (pos.entry_price - best_px)
-                    if fav > Decimal("0") and (fav / init_r) >= Gate3RiskEngine.PARTIAL_STAGE1_TRIGGER_R:
+                    if fav > Decimal("0") and (fav / init_r) >= cfg.ratchet_be_trigger_r:
                         lock_raw = (
-                            pos.entry_price + Gate3RiskEngine.PARTIAL_STAGE1_LOCK_R * init_r
+                            pos.entry_price + cfg.ratchet_be_lock_r * init_r
                             if is_long
-                            else pos.entry_price - Gate3RiskEngine.PARTIAL_STAGE1_LOCK_R * init_r
+                            else pos.entry_price - cfg.ratchet_be_lock_r * init_r
                         )
                         lock_sl = round_hyperliquid_price(lock_raw, sz_decimals=pos.sz_decimals)
                         if (is_long and lock_sl > pos.stop_price) or (
@@ -1532,6 +1683,16 @@ def run_simulation(
                             pos.ratchet_stage = 1
                 elif not pos.partial_tp_eligible and pos.ratchet_stage < 2:
                     best_px = hi if is_long else lo
+                    step1_trig = (
+                        cfg.ratchet_be_trigger_r
+                        if (is_v3 and cfg.enable_early_be_on_non_partial)
+                        else None
+                    )
+                    step1_lock = (
+                        cfg.ratchet_be_lock_r
+                        if (is_v3 and cfg.enable_early_be_on_non_partial)
+                        else None
+                    )
                     r_res = Gate3RiskEngine.compute_stepped_ratchet_stop(
                         entry_price=pos.entry_price,
                         current_price=best_px,
@@ -1541,6 +1702,8 @@ def run_simulation(
                         strategy_type=pos.strategy,
                         current_ratchet_stage=pos.ratchet_stage,
                         sz_decimals=pos.sz_decimals,
+                        step1_trigger_r=step1_trig,
+                        step1_lock_r=step1_lock,
                     )
                     if r_res is not None:
                         pos.stop_price, pos.ratchet_stage = r_res
@@ -1577,9 +1740,12 @@ def run_simulation(
         if is_v3 and btc_1h_bars:
             b_end = bisect.bisect_right(btc_1h_ts, ts_ms)
             if b_end >= 25:
-                btc_regime = compute_btc_macro_regime(
-                    candles_1h=btc_1h_bars[max(0, b_end - 220) : b_end]
-                )
+                if b_end != last_btc_b_end:
+                    last_btc_b_end = b_end
+                    cached_btc_regime = compute_btc_macro_regime(
+                        candles_1h=btc_1h_bars[max(0, b_end - 220) : b_end]
+                    )
+                btc_regime = cached_btc_regime
 
         # 3. Engine C Cross-Sectional Rotation Rebalance (UTC-aligned clock, 1H-ATR parity, hysteresis & min hold)
         eng_c_bucket = ts_ms // eng_c_interval_ms
@@ -1606,7 +1772,11 @@ def run_simulation(
                         sz_decimals=sz_decimals_map.get(coin, 2),
                         max_leverage=10,
                         day_ntl_vlm=Decimal(f"{arrs['day_ntl'][i_c]:.2f}"),
-                        funding_hourly=_lookup_funding(funding_by_coin.get(coin, ()), ts_ms),
+                        funding_hourly=_lookup_funding(
+                            funding_by_coin.get(coin, ()),
+                            ts_ms,
+                            funding_times_by_coin.get(coin),
+                        ),
                         open_interest=1_000_000.0,
                         mark_px=cur_px_d,
                         mid_px=cur_px_d,
@@ -1740,7 +1910,11 @@ def run_simulation(
             c_prev_1h = float(arrs["close"][i - 4])
             ret_1h = (cl_f - c_prev_1h) / c_prev_1h if c_prev_1h > 0.0 else 0.0
             raw_clv = (cl_f - lo_f) / (hi_f - lo_f)
-            fund_h = _lookup_funding(funding_by_coin.get(coin, ()), ts_ms)
+            fund_h, fund_1h_delta = _lookup_funding_with_delta(
+                funding_by_coin.get(coin, ()),
+                ts_ms,
+                funding_times_by_coin.get(coin),
+            )
 
             ema50_now = float(arrs["ema50"][i])
             ema50_prev = float(arrs["ema50"][i - 4])
@@ -1799,8 +1973,17 @@ def run_simulation(
                     and htf_1h_short_ok
                     and donch_short_ok
                 )
+                climax_long_blocked = is_v3 and cfg.hl_max_climax_rvol is not None and (
+                    rvol > cfg.hl_unconditional_climax_rvol
+                    or (rvol > cfg.hl_max_climax_rvol and raw_clv < 0.80)
+                )
+                climax_short_blocked = is_v3 and cfg.hl_max_climax_rvol is not None and (
+                    rvol > cfg.hl_unconditional_climax_rvol
+                    or (rvol > cfg.hl_max_climax_rvol and (1.0 - raw_clv) < 0.80)
+                )
                 if (
                     htf_long
+                    and not climax_long_blocked
                     and cl_f > vwap_f
                     and abs(z_val) <= 2.4
                     and ret_1h > 0.0
@@ -1836,6 +2019,7 @@ def run_simulation(
                             continue
                 if (
                     htf_short
+                    and not climax_short_blocked
                     and cl_f < vwap_f
                     and abs(z_val) <= 2.4
                     and ret_1h < 0.0
@@ -1880,8 +2064,10 @@ def run_simulation(
                 min_mr_clv = cfg.mr_min_clv if is_v3 else 0.58
                 if z_val >= cfg.mr_min_vwap_z and rsi_v >= cfg.mr_short_min_rsi:
                     rev_clv = 1.0 - raw_clv
-                    fund_ok = (not cfg.mr_require_crowded_funding) or (
-                        fund_h >= cfg.mr_min_crowded_funding
+                    squeeze_unwind = fund_h < 0.0 and fund_1h_delta > 0.0
+                    fund_ok = (not squeeze_unwind) and (
+                        (not cfg.mr_require_crowded_funding)
+                        or (fund_h >= cfg.mr_min_crowded_funding)
                     )
                     if rev_clv >= min_mr_clv and fund_ok:
                         sc = Gate1QuantFilter.compute_mean_reversion_composite_score(
@@ -1977,47 +2163,54 @@ def format_comparison_report(
     v3_maker: BacktestMetrics,
     coins: Sequence[str],
     source_label: str,
+    v302_maker: Optional[BacktestMetrics] = None,
 ) -> str:
     fee_slip_taker = v3_taker.total_fees_usd + v3_taker.total_slippage_usd
     fee_slip_maker = v3_maker.total_fees_usd + v3_maker.total_slippage_usd
     fee_savings_usd = max(0.0, fee_slip_taker - fee_slip_maker)
     fee_savings_pct = (fee_savings_usd / fee_slip_taker * 100.0) if fee_slip_taker > 1e-9 else 0.0
 
+    mid_m = v302_maker if v302_maker is not None else v3_taker
+    mid_header = "v3.0.2 Prev (Maker)" if v302_maker is not None else "v3.1 Taker-Only"
+    mid_fee = mid_m.total_fees_usd + mid_m.total_slippage_usd
+
     rows = [
-        ("Total Return (%)", f"{v2_base.total_return_pct:+.2f}%", f"{v3_taker.total_return_pct:+.2f}%", f"{v3_maker.total_return_pct:+.2f}%"),
-        ("End Equity ($)", f"${v2_base.end_equity_usd:.2f}", f"${v3_taker.end_equity_usd:.2f}", f"${v3_maker.end_equity_usd:.2f}"),
-        ("Monthly Equiv (%)", f"{v2_base.monthly_equiv_return_pct:+.2f}%", f"{v3_taker.monthly_equiv_return_pct:+.2f}%", f"{v3_maker.monthly_equiv_return_pct:+.2f}%"),
-        ("CAGR (%)", f"{v2_base.cagr_pct:+.2f}%", f"{v3_taker.cagr_pct:+.2f}%", f"{v3_maker.cagr_pct:+.2f}%"),
-        ("Win Rate (%)", f"{v2_base.win_rate_pct:.2f}%", f"{v3_taker.win_rate_pct:.2f}%", f"{v3_maker.win_rate_pct:.2f}%"),
-        ("Profit Factor", f"{v2_base.profit_factor:.3f}", f"{v3_taker.profit_factor:.3f}", f"{v3_maker.profit_factor:.3f}"),
-        ("Payoff Ratio (W/L)", f"{v2_base.payoff_ratio:.3f}x", f"{v3_taker.payoff_ratio:.3f}x", f"{v3_maker.payoff_ratio:.3f}x"),
-        ("Expectancy (R)", f"{v2_base.expectancy_r:+.3f}R", f"{v3_taker.expectancy_r:+.3f}R", f"{v3_maker.expectancy_r:+.3f}R"),
-        ("Max Drawdown (%)", f"{v2_base.max_drawdown_pct:.2f}%", f"{v3_taker.max_drawdown_pct:.2f}%", f"{v3_maker.max_drawdown_pct:.2f}%"),
-        ("Sharpe / Sortino", f"{v2_base.sharpe_ratio:.2f} / {v2_base.sortino_ratio:.2f}", f"{v3_taker.sharpe_ratio:.2f} / {v3_taker.sortino_ratio:.2f}", f"{v3_maker.sharpe_ratio:.2f} / {v3_maker.sortino_ratio:.2f}"),
-        ("Total Trades", f"{v2_base.total_trades}", f"{v3_taker.total_trades}", f"{v3_maker.total_trades}"),
-        ("W / L / BE", f"{v2_base.wins}/{v2_base.losses}/{v2_base.breakevens}", f"{v3_taker.wins}/{v3_taker.losses}/{v3_taker.breakevens}", f"{v3_maker.wins}/{v3_maker.losses}/{v3_maker.breakevens}"),
-        ("Runner Closes", f"{v2_base.runner_closes}", f"{v3_taker.runner_closes}", f"{v3_maker.runner_closes}"),
-        ("Runner Upside Share", f"{v2_base.runner_upside_contrib_pct:.1f}%", f"{v3_taker.runner_upside_contrib_pct:.1f}%", f"{v3_maker.runner_upside_contrib_pct:.1f}%"),
-        ("Fees + Slippage ($)", f"${v2_base.total_fees_usd + v2_base.total_slippage_usd:.2f}", f"${fee_slip_taker:.2f}", f"${fee_slip_maker:.2f}"),
-        ("Maker Fill Rate", f"{v2_base.maker_fill_rate_pct:.1f}%", f"{v3_taker.maker_fill_rate_pct:.1f}%", f"{v3_maker.maker_fill_rate_pct:.1f}%"),
+        ("Total Return (%)", f"{v2_base.total_return_pct:+.2f}%", f"{mid_m.total_return_pct:+.2f}%", f"{v3_maker.total_return_pct:+.2f}%"),
+        ("End Equity ($)", f"${v2_base.end_equity_usd:.2f}", f"${mid_m.end_equity_usd:.2f}", f"${v3_maker.end_equity_usd:.2f}"),
+        ("Monthly Equiv (%)", f"{v2_base.monthly_equiv_return_pct:+.2f}%", f"{mid_m.monthly_equiv_return_pct:+.2f}%", f"{v3_maker.monthly_equiv_return_pct:+.2f}%"),
+        ("CAGR (%)", f"{v2_base.cagr_pct:+.2f}%", f"{mid_m.cagr_pct:+.2f}%", f"{v3_maker.cagr_pct:+.2f}%"),
+        ("Win Rate (Excl-BE)", f"{v2_base.win_rate_pct:.2f}%", f"{mid_m.win_rate_pct:.2f}%", f"{v3_maker.win_rate_pct:.2f}%"),
+        ("Win Rate (Net>0 All)", f"{v2_base.win_rate_incl_partial_pct:.2f}%", f"{mid_m.win_rate_incl_partial_pct:.2f}%", f"{v3_maker.win_rate_incl_partial_pct:.2f}%"),
+        ("Profit Factor", f"{v2_base.profit_factor:.3f}", f"{mid_m.profit_factor:.3f}", f"{v3_maker.profit_factor:.3f}"),
+        ("Payoff Ratio (W/L)", f"{v2_base.payoff_ratio:.3f}x", f"{mid_m.payoff_ratio:.3f}x", f"{v3_maker.payoff_ratio:.3f}x"),
+        ("Expectancy (R)", f"{v2_base.expectancy_r:+.3f}R", f"{mid_m.expectancy_r:+.3f}R", f"{v3_maker.expectancy_r:+.3f}R"),
+        ("Max Drawdown (%)", f"{v2_base.max_drawdown_pct:.2f}%", f"{mid_m.max_drawdown_pct:.2f}%", f"{v3_maker.max_drawdown_pct:.2f}%"),
+        ("Sharpe / Sortino", f"{v2_base.sharpe_ratio:.2f} / {v2_base.sortino_ratio:.2f}", f"{mid_m.sharpe_ratio:.2f} / {mid_m.sortino_ratio:.2f}", f"{v3_maker.sharpe_ratio:.2f} / {v3_maker.sortino_ratio:.2f}"),
+        ("Total Trades", f"{v2_base.total_trades}", f"{mid_m.total_trades}", f"{v3_maker.total_trades}"),
+        ("W / L / BE (PT1)", f"{v2_base.wins}/{v2_base.losses}/{v2_base.breakevens} ({v2_base.partial_tp_hits})", f"{mid_m.wins}/{mid_m.losses}/{mid_m.breakevens} ({mid_m.partial_tp_hits})", f"{v3_maker.wins}/{v3_maker.losses}/{v3_maker.breakevens} ({v3_maker.partial_tp_hits})"),
+        ("Runner Closes", f"{v2_base.runner_closes}", f"{mid_m.runner_closes}", f"{v3_maker.runner_closes}"),
+        ("Runner Upside Share", f"{v2_base.runner_upside_contrib_pct:.1f}%", f"{mid_m.runner_upside_contrib_pct:.1f}%", f"{v3_maker.runner_upside_contrib_pct:.1f}%"),
+        ("Fees + Slippage ($)", f"${v2_base.total_fees_usd + v2_base.total_slippage_usd:.2f}", f"${mid_fee:.2f}", f"${fee_slip_maker:.2f}"),
+        ("Maker Fill Rate", f"{v2_base.maker_fill_rate_pct:.1f}%", f"{mid_m.maker_fill_rate_pct:.1f}%", f"{v3_maker.maker_fill_rate_pct:.1f}%"),
     ]
 
     lines = [
-        "=" * 92,
-        f"BOLT v3.0.1 MULTI-REGIME BACKTEST REPORT | Source: {source_label} | Coverage: {v3_maker.days_covered:.1f} days",
+        "=" * 96,
+        f"BOLT v3.1 MULTI-REGIME BACKTEST REPORT | Source: {source_label} | Coverage: {v3_maker.days_covered:.1f} days",
         f"Universe ({len(coins)} coins): {', '.join(coins)}",
-        "=" * 92,
-        f"{'Metric':<24} | {'v2.0 Fixed-2R':>18} | {'v3.0.1 Taker-Only':>18} | {'v3.0.1 Maker-First':>18}",
-        "-" * 92,
+        "=" * 96,
+        f"{'Metric':<24} | {'v2.0 Fixed-2R':>19} | {mid_header:>19} | {'v3.1 High-WR (Maker)':>20}",
+        "-" * 96,
     ]
     for k, a, b, c in rows:
-        lines.append(f"{k:<24} | {a:>18} | {b:>18} | {c:>18}")
+        lines.append(f"{k:<24} | {a:>19} | {b:>19} | {c:>20}")
     lines.extend(
         [
-            "-" * 92,
-            f"Maker-First Cost Savings vs v3.0.1 Taker-Only: ${fee_savings_usd:.2f} ({fee_savings_pct:.1f}% friction reduction)",
-            f"v3.0.1 Maker-First Engine Mix: {json.dumps(v3_maker.engine_counts, sort_keys=True)}",
-            "=" * 92,
+            "-" * 96,
+            f"v3.1 Taker-Only Stress Test: Ret={v3_taker.total_return_pct:+.2f}%, WR={v3_taker.win_rate_pct:.2f}% (Net>0 {v3_taker.win_rate_incl_partial_pct:.2f}%), PF={v3_taker.profit_factor:.3f}, MaxDD={v3_taker.max_drawdown_pct:.2f}%",
+            f"Maker-First Cost Savings vs v3.1 Taker-Only: ${fee_savings_usd:.2f} ({fee_savings_pct:.1f}% friction reduction)",
+            f"v3.1 Maker-First Engine Mix: {json.dumps(v3_maker.engine_counts, sort_keys=True)}",
+            "=" * 96,
         ]
     )
     return "\n".join(lines)
@@ -2029,27 +2222,29 @@ def format_attribution_table(
     extra_diag_rows: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> str:
     lines = [
-        "=" * 114,
+        "=" * 126,
         f"PER-ENGINE ATTRIBUTION | {title}",
-        "=" * 114,
-        f"{'Engine':<22} | {'Trades':>6} | {'WR %':>7} | {'PF':>6} | {'Payoff':>7} | {'Exp(R)':>8} | {'Gross($)':>9} | {'Frict($)':>9} | {'Net($)':>9}",
-        "-" * 114,
+        "=" * 126,
+        f"{'Engine':<22} | {'Trades':>6} | {'WR(ExBE)':>8} | {'WR(Net>0)':>9} | {'PF':>6} | {'Payoff':>7} | {'Exp(R)':>8} | {'Gross($)':>9} | {'Frict($)':>9} | {'Net($)':>9}",
+        "-" * 126,
     ]
     for r in attribution_rows:
+        wr_pos = float(r.get("win_rate_incl_partial_pct", r["win_rate_pct"]))
         lines.append(
-            f"{r['engine']:<22} | {r['trades']:>6} | {r['win_rate_pct']:>6.2f}% | "
+            f"{r['engine']:<22} | {r['trades']:>6} | {r['win_rate_pct']:>7.2f}% | {wr_pos:>8.2f}% | "
             f"{r['profit_factor']:>6.3f} | {r['payoff_ratio']:>6.3f}x | {r['expectancy_r']:>+7.3f}R | "
             f"{r['gross_pnl_usd']:>+9.2f} | {r['friction_usd']:>9.2f} | {r['net_pnl_usd']:>+9.2f}"
         )
     if extra_diag_rows:
-        lines.append("-" * 114)
+        lines.append("-" * 126)
         for r in extra_diag_rows:
+            wr_pos = float(r.get("win_rate_incl_partial_pct", r["win_rate_pct"]))
             lines.append(
-                f"{r['engine']:<22} | {r['trades']:>6} | {r['win_rate_pct']:>6.2f}% | "
+                f"{r['engine']:<22} | {r['trades']:>6} | {r['win_rate_pct']:>7.2f}% | {wr_pos:>8.2f}% | "
                 f"{r['profit_factor']:>6.3f} | {r['payoff_ratio']:>6.3f}x | {r['expectancy_r']:>+7.3f}R | "
                 f"{r['gross_pnl_usd']:>+9.2f} | {r['friction_usd']:>9.2f} | {r['net_pnl_usd']:>+9.2f}"
             )
-    lines.append("=" * 114)
+    lines.append("=" * 126)
     return "\n".join(lines)
 
 
@@ -2058,11 +2253,39 @@ def format_walk_forward_table(
     v2_oos: BacktestMetrics,
     v3_is: BacktestMetrics,
     v3_oos: BacktestMetrics,
+    v302_is: Optional[BacktestMetrics] = None,
+    v302_oos: Optional[BacktestMetrics] = None,
 ) -> str:
+    if v302_is is not None and v302_oos is not None:
+        rows6 = [
+            ("Days Covered", f"{v2_is.days_covered:.1f}d", f"{v2_oos.days_covered:.1f}d", f"{v302_is.days_covered:.1f}d", f"{v302_oos.days_covered:.1f}d", f"{v3_is.days_covered:.1f}d", f"{v3_oos.days_covered:.1f}d"),
+            ("Total Return (%)", f"{v2_is.total_return_pct:+.2f}%", f"{v2_oos.total_return_pct:+.2f}%", f"{v302_is.total_return_pct:+.2f}%", f"{v302_oos.total_return_pct:+.2f}%", f"{v3_is.total_return_pct:+.2f}%", f"{v3_oos.total_return_pct:+.2f}%"),
+            ("Win Rate (Excl-BE)", f"{v2_is.win_rate_pct:.2f}%", f"{v2_oos.win_rate_pct:.2f}%", f"{v302_is.win_rate_pct:.2f}%", f"{v302_oos.win_rate_pct:.2f}%", f"{v3_is.win_rate_pct:.2f}%", f"{v3_oos.win_rate_pct:.2f}%"),
+            ("Win Rate (Net>0)", f"{v2_is.win_rate_incl_partial_pct:.2f}%", f"{v2_oos.win_rate_incl_partial_pct:.2f}%", f"{v302_is.win_rate_incl_partial_pct:.2f}%", f"{v302_oos.win_rate_incl_partial_pct:.2f}%", f"{v3_is.win_rate_incl_partial_pct:.2f}%", f"{v3_oos.win_rate_incl_partial_pct:.2f}%"),
+            ("Profit Factor", f"{v2_is.profit_factor:.3f}", f"{v2_oos.profit_factor:.3f}", f"{v302_is.profit_factor:.3f}", f"{v302_oos.profit_factor:.3f}", f"{v3_is.profit_factor:.3f}", f"{v3_oos.profit_factor:.3f}"),
+            ("Payoff Ratio", f"{v2_is.payoff_ratio:.3f}x", f"{v2_oos.payoff_ratio:.3f}x", f"{v302_is.payoff_ratio:.3f}x", f"{v302_oos.payoff_ratio:.3f}x", f"{v3_is.payoff_ratio:.3f}x", f"{v3_oos.payoff_ratio:.3f}x"),
+            ("Expectancy (R)", f"{v2_is.expectancy_r:+.3f}R", f"{v2_oos.expectancy_r:+.3f}R", f"{v302_is.expectancy_r:+.3f}R", f"{v302_oos.expectancy_r:+.3f}R", f"{v3_is.expectancy_r:+.3f}R", f"{v3_oos.expectancy_r:+.3f}R"),
+            ("Max Drawdown (%)", f"{v2_is.max_drawdown_pct:.2f}%", f"{v2_oos.max_drawdown_pct:.2f}%", f"{v302_is.max_drawdown_pct:.2f}%", f"{v302_oos.max_drawdown_pct:.2f}%", f"{v3_is.max_drawdown_pct:.2f}%", f"{v3_oos.max_drawdown_pct:.2f}%"),
+            ("Total Trades", f"{v2_is.total_trades}", f"{v2_oos.total_trades}", f"{v302_is.total_trades}", f"{v302_oos.total_trades}", f"{v3_is.total_trades}", f"{v3_oos.total_trades}"),
+            ("Fees + Slip ($)", f"${v2_is.total_fees_usd + v2_is.total_slippage_usd:.2f}", f"${v2_oos.total_fees_usd + v2_oos.total_slippage_usd:.2f}", f"${v302_is.total_fees_usd + v302_is.total_slippage_usd:.2f}", f"${v302_oos.total_fees_usd + v302_oos.total_slippage_usd:.2f}", f"${v3_is.total_fees_usd + v3_is.total_slippage_usd:.2f}", f"${v3_oos.total_fees_usd + v3_oos.total_slippage_usd:.2f}"),
+        ]
+        lines = [
+            "=" * 128,
+            "WALK-FORWARD VALIDATION SPLIT (60% In-Sample vs 40% Out-of-Sample) | v2.0 vs v3.0.2 vs v3.1",
+            "=" * 128,
+            f"{'Metric':<18} | {'v2.0 IS':>14} | {'v2.0 OOS':>14} | {'v3.0.2 IS':>14} | {'v3.0.2 OOS':>14} | {'v3.1 IS':>14} | {'v3.1 OOS':>14}",
+            "-" * 128,
+        ]
+        for k, a, b, c, d, e, f in rows6:
+            lines.append(f"{k:<18} | {a:>14} | {b:>14} | {c:>14} | {d:>14} | {e:>14} | {f:>14}")
+        lines.append("=" * 128)
+        return "\n".join(lines)
+
     rows = [
         ("Days Covered", f"{v2_is.days_covered:.1f}d", f"{v2_oos.days_covered:.1f}d", f"{v3_is.days_covered:.1f}d", f"{v3_oos.days_covered:.1f}d"),
         ("Total Return (%)", f"{v2_is.total_return_pct:+.2f}%", f"{v2_oos.total_return_pct:+.2f}%", f"{v3_is.total_return_pct:+.2f}%", f"{v3_oos.total_return_pct:+.2f}%"),
-        ("Win Rate (%)", f"{v2_is.win_rate_pct:.2f}%", f"{v2_oos.win_rate_pct:.2f}%", f"{v3_is.win_rate_pct:.2f}%", f"{v3_oos.win_rate_pct:.2f}%"),
+        ("Win Rate (Excl-BE)", f"{v2_is.win_rate_pct:.2f}%", f"{v2_oos.win_rate_pct:.2f}%", f"{v3_is.win_rate_pct:.2f}%", f"{v3_oos.win_rate_pct:.2f}%"),
+        ("Win Rate (Net>0)", f"{v2_is.win_rate_incl_partial_pct:.2f}%", f"{v2_oos.win_rate_incl_partial_pct:.2f}%", f"{v3_is.win_rate_incl_partial_pct:.2f}%", f"{v3_oos.win_rate_incl_partial_pct:.2f}%"),
         ("Profit Factor", f"{v2_is.profit_factor:.3f}", f"{v2_oos.profit_factor:.3f}", f"{v3_is.profit_factor:.3f}", f"{v3_oos.profit_factor:.3f}"),
         ("Payoff Ratio", f"{v2_is.payoff_ratio:.3f}x", f"{v2_oos.payoff_ratio:.3f}x", f"{v3_is.payoff_ratio:.3f}x", f"{v3_oos.payoff_ratio:.3f}x"),
         ("Expectancy (R)", f"{v2_is.expectancy_r:+.3f}R", f"{v2_oos.expectancy_r:+.3f}R", f"{v3_is.expectancy_r:+.3f}R", f"{v3_oos.expectancy_r:+.3f}R"),
@@ -2074,7 +2297,7 @@ def format_walk_forward_table(
         "=" * 108,
         "WALK-FORWARD VALIDATION SPLIT (60% In-Sample vs 40% Out-of-Sample)",
         "=" * 108,
-        f"{'Metric':<20} | {'v2.0 IS (60%)':>18} | {'v2.0 OOS (40%)':>18} | {'v3.0.1 IS (60%)':>18} | {'v3.0.1 OOS (40%)':>18}",
+        f"{'Metric':<20} | {'v2.0 IS (60%)':>18} | {'v2.0 OOS (40%)':>18} | {'v3.1 IS (60%)':>18} | {'v3.1 OOS (40%)':>18}",
         "-" * 108,
     ]
     for k, a, b, c, d in rows:
@@ -2118,7 +2341,8 @@ async def run_backtest_cli(
         )
         source_label = f"HYPERLIQUID_LIVE_API_{days}D"
 
-    active_cfg = v3_config or BacktestConfig.v301_default()
+    active_cfg = v3_config or BacktestConfig.v31_default()
+    v302_cfg = BacktestConfig.v302_default()
     v2_base_cfg = BacktestConfig(enable_engine_c=False)
     eng_c_diag_cfg = BacktestConfig(
         **{
@@ -2139,8 +2363,18 @@ async def run_backtest_cli(
         initial_equity_usd=initial_equity,
         config=v2_base_cfg,
     )
+    v302_maker = run_simulation(
+        label="v3.0.2 Previous Defaults (Maker-First)",
+        mode="v3_maker",
+        candles_15m_by_coin=c15,
+        candles_1h_by_coin=c1h,
+        funding_by_coin=fh,
+        sz_decimals_map=sz_map,
+        initial_equity_usd=initial_equity,
+        config=v302_cfg,
+    )
     v3_taker = run_simulation(
-        label="v3.0.1 Calibrated (Taker-Only)",
+        label="v3.1 High-WR (Taker-Only)",
         mode="v3_taker",
         candles_15m_by_coin=c15,
         candles_1h_by_coin=c1h,
@@ -2150,7 +2384,7 @@ async def run_backtest_cli(
         config=active_cfg,
     )
     v3_maker = run_simulation(
-        label="v3.0.1 Calibrated (Maker-First)",
+        label="v3.1 High-WR (Maker-First)",
         mode="v3_maker",
         candles_15m_by_coin=c15,
         candles_1h_by_coin=c1h,
@@ -2181,11 +2415,13 @@ async def run_backtest_cli(
         )
         full_extra_diag = _extract_diag_c_row(eng_c_full_diag)
 
-    report_txt = format_comparison_report(v2_res, v3_taker, v3_maker, coins, source_label)
+    report_txt = format_comparison_report(
+        v2_res, v3_taker, v3_maker, coins, source_label, v302_maker=v302_maker
+    )
     print(report_txt)
     print(
         format_attribution_table(
-            "v3.0.1 Maker-First (Full Period)",
+            "v3.1 Maker-First (Full Period)",
             v3_maker.engine_attribution,
             extra_diag_rows=full_extra_diag,
         )
@@ -2197,6 +2433,8 @@ async def run_backtest_cli(
         t_start, t_split, t_end = wf_bounds
         is_cfg = BacktestConfig(**{**active_cfg.__dict__, "start_ts_ms": t_start, "end_ts_ms": t_split})
         oos_cfg = BacktestConfig(**{**active_cfg.__dict__, "start_ts_ms": t_split + FIFTEEN_MIN_MS, "end_ts_ms": t_end})
+        v302_is_cfg = BacktestConfig(**{**v302_cfg.__dict__, "start_ts_ms": t_start, "end_ts_ms": t_split})
+        v302_oos_cfg = BacktestConfig(**{**v302_cfg.__dict__, "start_ts_ms": t_split + FIFTEEN_MIN_MS, "end_ts_ms": t_end})
         v2_is_cfg = BacktestConfig(**{**v2_base_cfg.__dict__, "start_ts_ms": t_start, "end_ts_ms": t_split})
         v2_oos_cfg = BacktestConfig(**{**v2_base_cfg.__dict__, "start_ts_ms": t_split + FIFTEEN_MIN_MS, "end_ts_ms": t_end})
 
@@ -2220,8 +2458,28 @@ async def run_backtest_cli(
             initial_equity_usd=initial_equity,
             config=v2_oos_cfg,
         )
+        v302_is = run_simulation(
+            label="v3.0.2 Maker IS",
+            mode="v3_maker",
+            candles_15m_by_coin=c15,
+            candles_1h_by_coin=c1h,
+            funding_by_coin=fh,
+            sz_decimals_map=sz_map,
+            initial_equity_usd=initial_equity,
+            config=v302_is_cfg,
+        )
+        v302_oos = run_simulation(
+            label="v3.0.2 Maker OOS",
+            mode="v3_maker",
+            candles_15m_by_coin=c15,
+            candles_1h_by_coin=c1h,
+            funding_by_coin=fh,
+            sz_decimals_map=sz_map,
+            initial_equity_usd=initial_equity,
+            config=v302_oos_cfg,
+        )
         v3_is = run_simulation(
-            label="v3.0.1 Maker IS",
+            label="v3.1 Maker IS",
             mode="v3_maker",
             candles_15m_by_coin=c15,
             candles_1h_by_coin=c1h,
@@ -2231,7 +2489,7 @@ async def run_backtest_cli(
             config=is_cfg,
         )
         v3_oos = run_simulation(
-            label="v3.0.1 Maker OOS",
+            label="v3.1 Maker OOS",
             mode="v3_maker",
             candles_15m_by_coin=c15,
             candles_1h_by_coin=c1h,
@@ -2270,17 +2528,21 @@ async def run_backtest_cli(
             is_extra_diag = _extract_diag_c_row(eng_c_is_diag)
             oos_extra_diag = _extract_diag_c_row(eng_c_oos_diag)
 
-        print(format_walk_forward_table(v2_is, v2_oos, v3_is, v3_oos))
+        print(
+            format_walk_forward_table(
+                v2_is, v2_oos, v3_is, v3_oos, v302_is=v302_is, v302_oos=v302_oos
+            )
+        )
         print(
             format_attribution_table(
-                "v3.0.1 Maker-First (In-Sample 60%)",
+                "v3.1 Maker-First (In-Sample 60%)",
                 v3_is.engine_attribution,
                 extra_diag_rows=is_extra_diag,
             )
         )
         print(
             format_attribution_table(
-                "v3.0.1 Maker-First (Out-of-Sample 40%)",
+                "v3.1 Maker-First (Out-of-Sample 40%)",
                 v3_oos.engine_attribution,
                 extra_diag_rows=oos_extra_diag,
             )
@@ -2288,6 +2550,8 @@ async def run_backtest_cli(
         wf_payload = {
             "v2_is": v2_is.__dict__,
             "v2_oos": v2_oos.__dict__,
+            "v302_is": v302_is.__dict__,
+            "v302_oos": v302_oos.__dict__,
             "v3_is": v3_is.__dict__,
             "v3_oos": v3_oos.__dict__,
             "engine_c_diag_is": eng_c_is_diag.__dict__ if eng_c_is_diag is not None else None,
@@ -2299,6 +2563,7 @@ async def run_backtest_cli(
         "coins": coins,
         "funding_records_by_coin": {k: len(v) for k, v in fh.items()},
         "v2_baseline": v2_res.__dict__,
+        "v302_maker": v302_maker.__dict__,
         "v3_taker": v3_taker.__dict__,
         "v3_maker": v3_maker.__dict__,
         "engine_c_diag_full": eng_c_full_diag.__dict__ if eng_c_full_diag is not None else None,
@@ -2313,7 +2578,7 @@ async def run_backtest_cli(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="BOLT v3.0.1 Multi-Regime Historical Hyperliquid Backtester"
+        description="BOLT v3.1 Multi-Regime Historical Hyperliquid Backtester"
     )
     parser.add_argument("--days", type=int, default=90, help="Lookback days (default: 90)")
     parser.add_argument(
