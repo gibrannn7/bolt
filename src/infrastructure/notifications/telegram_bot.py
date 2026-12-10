@@ -16,7 +16,7 @@ from src.domain.dtos import (
     PendingApprovalDTO,
     TradeRecordDTO,
 )
-from src.domain.enums import VenueType
+from src.domain.enums import OrderStatus, VenueType
 from src.domain.interfaces import (
     AccountLedgerRepositoryProtocol,
     BrierRepositoryProtocol,
@@ -285,11 +285,22 @@ class TelegramBotC2:
         ledger: Optional[AccountLedgerDTO] = None,
     ) -> str:
         total_closed = len(closed_trades)
-        wins = [t for t in closed_trades if t.realized_pnl_usd > Decimal("0")]
-        losses = [t for t in closed_trades if t.realized_pnl_usd < Decimal("0")]
-        win_rate_pct = (len(wins) / total_closed * 100.0) if total_closed > 0 else 0.0
-        gross_wins = sum((t.realized_pnl_usd for t in wins), Decimal("0"))
-        gross_losses = abs(sum((t.realized_pnl_usd for t in losses), Decimal("0")))
+        breakevens = [t for t in closed_trades if t.status == OrderStatus.CLOSED_BE]
+        decisive_trades = [t for t in closed_trades if t.status != OrderStatus.CLOSED_BE]
+        wins = [
+            t
+            for t in decisive_trades
+            if t.status == OrderStatus.CLOSED_TP_TRAIL or t.realized_pnl_usd > Decimal("0")
+        ]
+        losses = [
+            t
+            for t in decisive_trades
+            if t.status != OrderStatus.CLOSED_TP_TRAIL and t.realized_pnl_usd < Decimal("0")
+        ]
+        decisive_count = len(decisive_trades)
+        win_rate_pct = (len(wins) / decisive_count * 100.0) if decisive_count > 0 else 0.0
+        gross_wins = sum((t.realized_pnl_usd for t in closed_trades if t.realized_pnl_usd > Decimal("0")), Decimal("0"))
+        gross_losses = abs(sum((t.realized_pnl_usd for t in closed_trades if t.realized_pnl_usd < Decimal("0")), Decimal("0")))
         if gross_losses > Decimal("0"):
             pf_str = f"{float(gross_wins / gross_losses):.2f}"
         elif gross_wins > Decimal("0"):

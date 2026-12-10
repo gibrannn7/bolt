@@ -483,8 +483,15 @@ async def test_live_hyperliquid_trailing_reconcile_and_polymarket_sell_and_resol
             pm_trade1 = await orch.portfolio.execute_approved_order(pm_ord1, pm_verif1, now_utc=now_utc)
             assert pm_trade1.neg_risk is True
 
-            # Open live PM trade 2 (will settle via Gamma resolution YES)
-            pm_anom2 = _sample_pm_anomaly("anom-pm-rec-2", market_id="mkt-live-501", yes_tok="yes-tok-501", no_tok="no-tok-501", neg_risk=False, now=now_utc)
+            # Open live PM trade 2 (distinct macro_theme ETH so Same-Theme Lock allows it; settles via Gamma resolution YES)
+            pm_anom2 = _sample_pm_anomaly(
+                "anom-pm-rec-2",
+                market_id="mkt-live-501",
+                yes_tok="yes-tok-501",
+                no_tok="no-tok-501",
+                neg_risk=False,
+                now=now_utc,
+            ).model_copy(update={"asset_name_or_question": "Will Ethereum upgrade activate before Friday?"})
             pm_verif2 = _sample_verification("anom-pm-rec-2", prob=0.75)
             await orch.anomaly_repo.save_anomaly(pm_anom2, passed_gate2=True)
             pm_ord2 = await orch.gate3.evaluate_and_size(pm_anom2, pm_verif2, now_utc=now_utc)
@@ -1049,7 +1056,7 @@ async def test_v113_polymarket_partial_sell_decrement_and_empty_book_hl_orphan_a
 
     pm_midpoints: Dict[str, str] = {"yes-tok-500": "0.80", "yes-tok-502": "0.45"}
     pm_positions_state: List[Dict[str, Any]] = [
-        {"asset": "yes-tok-500", "size": "12.50"},
+        {"asset": "yes-tok-500", "size": "6.65"},
         {"asset": "yes-tok-502", "size": "10.00"},
     ]
 
@@ -1133,31 +1140,31 @@ async def test_v113_polymarket_partial_sell_decrement_and_empty_book_hl_orphan_a
             orch.telegram_c2._client = tg_http
             orch.telegram_c2._external_client = True
 
-            # 1. Reconcile partial SELL: open 12.50 shares -> partial sell 7.50 -> persists filled_units=5.00
+            # 1. Reconcile partial SELL: open 6.65 shares (v2.1.2 2% risk sizing) -> partial sell 3.65 -> persists filled_units=3.00
             pm_anom1 = _sample_pm_anomaly("anom-v113-pm1", now=now_utc)
             pm_verif1 = _sample_verification("anom-v113-pm1", prob=0.56)
             await orch.anomaly_repo.save_anomaly(pm_anom1, passed_gate2=True)
             pm_ord1 = await orch.gate3.evaluate_and_size(pm_anom1, pm_verif1, now_utc=now_utc)
             assert pm_ord1 is not None
             pm_trade1 = await orch.portfolio.execute_approved_order(pm_ord1, pm_verif1, now_utc=now_utc)
-            assert pm_trade1.filled_units == Decimal("12.50")
+            assert pm_trade1.filled_units == Decimal("6.65")
 
-            mock_clob.next_sell_matched_override = 7.50
+            mock_clob.next_sell_matched_override = 3.65
             await orch.reconcile_positions_once()
 
             after_partial = await orch.trade_repo.get_trade(pm_trade1.order_id)
             assert after_partial is not None
             assert after_partial.status == OrderStatus.OPEN
-            assert after_partial.filled_units == Decimal("5.00")
-            assert mock_clob.sell_sizes_requested[-1] == pytest.approx(12.50)
+            assert after_partial.filled_units == Decimal("3.00")
+            assert mock_clob.sell_sizes_requested[-1] == pytest.approx(6.65)
 
-            # Next reconcile cycle MUST request only the remaining 5.00 shares and close cleanly!
-            pm_positions_state[0]["size"] = "5.00"
+            # Next reconcile cycle MUST request only the remaining 3.00 shares and close cleanly!
+            pm_positions_state[0]["size"] = "3.00"
             await orch.reconcile_positions_once()
             after_retry = await orch.trade_repo.get_trade(pm_trade1.order_id)
             assert after_retry is not None
             assert after_retry.status == OrderStatus.CLOSED_TP
-            assert mock_clob.sell_sizes_requested[-1] == pytest.approx(5.00)
+            assert mock_clob.sell_sizes_requested[-1] == pytest.approx(3.00)
 
             # 2. Emergency halt partial SELL: open 10.00 shares -> partial sell 6.00 -> persists filled_units=4.00
             pm_anom2 = _sample_pm_anomaly(

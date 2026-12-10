@@ -994,7 +994,7 @@ class AnomalyRepository:
         async with self._client.session() as conn:
             await conn.execute(
                 """
-                INSERT OR REPLACE INTO anomalies (
+                INSERT INTO anomalies (
                     anomaly_id,
                     timestamp_utc,
                     venue,
@@ -1031,6 +1031,41 @@ class AnomalyRepository:
                     arb_top_book_depth_usd,
                     passed_gate2
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(anomaly_id) DO UPDATE SET
+                    timestamp_utc = excluded.timestamp_utc,
+                    venue = excluded.venue,
+                    symbol_or_market_id = excluded.symbol_or_market_id,
+                    asset_name_or_question = excluded.asset_name_or_question,
+                    target_token_id = excluded.target_token_id,
+                    no_token_id = excluded.no_token_id,
+                    sz_decimals = excluded.sz_decimals,
+                    tick_size = excluded.tick_size,
+                    proposed_direction = excluded.proposed_direction,
+                    current_price = excluded.current_price,
+                    rvol_ratio = excluded.rvol_ratio,
+                    oi_delta_1h_pct = excluded.oi_delta_1h_pct,
+                    funding_rate_hourly = excluded.funding_rate_hourly,
+                    vwap_distance_pct = excluded.vwap_distance_pct,
+                    btc_1h_return_pct = excluded.btc_1h_return_pct,
+                    atr_14 = excluded.atr_14,
+                    hours_to_resolution = excluded.hours_to_resolution,
+                    bid_ask_spread = excluded.bid_ask_spread,
+                    market_volume_usd = excluded.market_volume_usd,
+                    neg_risk = excluded.neg_risk,
+                    spot_perp_basis_pct = excluded.spot_perp_basis_pct,
+                    funding_rate_1h_delta = excluded.funding_rate_1h_delta,
+                    vwap_zscore = excluded.vwap_zscore,
+                    clv_ratio = excluded.clv_ratio,
+                    raw_clv_ratio = excluded.raw_clv_ratio,
+                    pm_price_delta_1h = excluded.pm_price_delta_1h,
+                    strategy_type = excluded.strategy_type,
+                    quant_composite_score = excluded.quant_composite_score,
+                    trigger_candle_close_ts_ms = excluded.trigger_candle_close_ts_ms,
+                    daily_vwap_price = excluded.daily_vwap_price,
+                    best_ask_yes = excluded.best_ask_yes,
+                    best_ask_no = excluded.best_ask_no,
+                    arb_top_book_depth_usd = excluded.arb_top_book_depth_usd,
+                    passed_gate2 = excluded.passed_gate2
                 """,
                 (
                     anomaly.anomaly_id,
@@ -1601,6 +1636,16 @@ class TradeRepository:
             trade.cloid,
             str(trade.filled_units) if trade.filled_units is not None else None,
             trade.strategy_type.value,
+            str(
+                trade.initial_stop_loss_price
+                if trade.initial_stop_loss_price is not None
+                else trade.stop_loss_price
+            ),
+            int(trade.ratchet_stage),
+            str(trade.runner_peak_price) if trade.runner_peak_price is not None else None,
+            trade.macro_theme,
+            float(trade.quote_drift_pct) if trade.quote_drift_pct is not None else None,
+            int(trade.total_exec_delay_ms) if trade.total_exec_delay_ms is not None else None,
         )
         sql = """
             INSERT OR REPLACE INTO trades (
@@ -1637,8 +1682,14 @@ class TradeRepository:
                 tp_order_id,
                 cloid,
                 filled_units,
-                strategy_type
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                strategy_type,
+                initial_stop_loss_price,
+                ratchet_stage,
+                runner_peak_price,
+                macro_theme,
+                quote_drift_pct,
+                total_exec_delay_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         if conn is not None:
             await conn.execute(sql, params)
@@ -1685,6 +1736,8 @@ class TradeRepository:
         new_stop_loss: Decimal,
         trailing_be_activated: Optional[bool] = None,
         sl_order_id: Optional[str] = None,
+        ratchet_stage: Optional[int] = None,
+        runner_peak_price: Optional[Decimal] = None,
     ) -> None:
         async with self._client.session() as conn:
             sets = ["stop_loss_price = ?"]
@@ -1695,6 +1748,12 @@ class TradeRepository:
             if sl_order_id is not None:
                 sets.append("sl_order_id = ?")
                 params.append(sl_order_id)
+            if ratchet_stage is not None:
+                sets.append("ratchet_stage = ?")
+                params.append(int(ratchet_stage))
+            if runner_peak_price is not None:
+                sets.append("runner_peak_price = ?")
+                params.append(str(runner_peak_price))
             params.append(order_id)
             await conn.execute(
                 f"UPDATE trades SET {', '.join(sets)} WHERE order_id = ?",
@@ -1810,9 +1869,11 @@ class TradeRepository:
         after_closed_at_utc_iso: Optional[str] = None,
         since_utc_iso: Optional[str] = None,
     ) -> List[TradeRecordDTO]:
-        clauses = ["status IN (?, ?, ?)"]
+        clauses = ["status IN (?, ?, ?, ?, ?)"]
         params: List[Any] = [
             OrderStatus.CLOSED_TP.value,
+            OrderStatus.CLOSED_TP_TRAIL.value,
+            OrderStatus.CLOSED_BE.value,
             OrderStatus.CLOSED_SL.value,
             OrderStatus.CLOSED_MANUAL.value,
         ]
@@ -1850,6 +1911,8 @@ class TradeRepository:
         safe_limit = max(1, int(limit))
         closed_statuses = (
             OrderStatus.CLOSED_TP.value,
+            OrderStatus.CLOSED_TP_TRAIL.value,
+            OrderStatus.CLOSED_BE.value,
             OrderStatus.CLOSED_SL.value,
             OrderStatus.CLOSED_MANUAL.value,
         )
@@ -1869,7 +1932,7 @@ class TradeRepository:
                     a.funding_rate_hourly
                 FROM trades t
                 LEFT JOIN anomalies a ON a.anomaly_id = t.anomaly_id
-                WHERE t.status IN (?, ?, ?)
+                WHERE t.status IN (?, ?, ?, ?, ?)
                 ORDER BY t.closed_at_utc DESC, t.rowid DESC
                 LIMIT ?
                 """,
@@ -1880,9 +1943,9 @@ class TradeRepository:
 
             stats_cur = await conn.execute(
                 """
-                SELECT realized_pnl_usd
+                SELECT status, realized_pnl_usd
                 FROM trades
-                WHERE status IN (?, ?, ?)
+                WHERE status IN (?, ?, ?, ?, ?)
                 ORDER BY closed_at_utc DESC, rowid DESC
                 LIMIT 50
                 """,
@@ -1926,11 +1989,17 @@ class TradeRepository:
 
         total_closed = len(stats_rows)
         wins = 0
+        breakevens = 0
         consecutive_losses = 0
         streak_open = True
         for srow in stats_rows:
+            st_val = str(srow["status"] or "")
             pnl = safe_decimal(srow["realized_pnl_usd"], Decimal("0"))
-            if pnl > Decimal("0"):
+            if st_val == OrderStatus.CLOSED_BE.value:
+                breakevens += 1
+                streak_open = False
+                continue
+            if st_val == OrderStatus.CLOSED_TP_TRAIL.value or pnl > Decimal("0"):
                 wins += 1
                 streak_open = False
             elif pnl < Decimal("0"):
@@ -1939,8 +2008,9 @@ class TradeRepository:
             else:
                 streak_open = False
 
+        decisive = total_closed - breakevens
         win_rate_pct = (
-            round((wins / total_closed) * 100.0, 2) if total_closed > 0 else None
+            round((wins / decisive) * 100.0, 2) if decisive > 0 else None
         )
         return {
             "total_closed": total_closed,
@@ -1956,12 +2026,14 @@ class TradeRepository:
         until_utc_iso: Optional[str] = None,
     ) -> List[TradeRecordDTO]:
         clauses = [
-            "status IN (?, ?, ?)",
+            "status IN (?, ?, ?, ?, ?)",
             "closed_at_utc IS NOT NULL",
             "closed_at_utc >= ?",
         ]
         params: List[Any] = [
             OrderStatus.CLOSED_TP.value,
+            OrderStatus.CLOSED_TP_TRAIL.value,
+            OrderStatus.CLOSED_BE.value,
             OrderStatus.CLOSED_SL.value,
             OrderStatus.CLOSED_MANUAL.value,
             normalize_iso_cutoff(since_utc_iso),
@@ -1990,12 +2062,14 @@ class TradeRepository:
             cursor = await conn.execute(
                 """
                 SELECT realized_pnl_usd FROM trades
-                WHERE status IN (?, ?, ?)
+                WHERE status IN (?, ?, ?, ?, ?)
                   AND closed_at_utc IS NOT NULL
                   AND closed_at_utc >= ?
                 """,
                 (
                     OrderStatus.CLOSED_TP.value,
+                    OrderStatus.CLOSED_TP_TRAIL.value,
+                    OrderStatus.CLOSED_BE.value,
                     OrderStatus.CLOSED_SL.value,
                     OrderStatus.CLOSED_MANUAL.value,
                     cutoff,
@@ -2088,6 +2162,30 @@ class TradeRepository:
                 StrategyType(str(r["strategy_type"]))
                 if r.get("strategy_type")
                 else StrategyType.MOMENTUM_BREAKOUT
+            ),
+            initial_stop_loss_price=(
+                safe_decimal(r["initial_stop_loss_price"])
+                if r.get("initial_stop_loss_price") is not None
+                else None
+            ),
+            ratchet_stage=int(r.get("ratchet_stage") or 0),
+            runner_peak_price=(
+                safe_decimal(r["runner_peak_price"])
+                if r.get("runner_peak_price") is not None
+                else None
+            ),
+            macro_theme=(
+                str(r["macro_theme"]) if r.get("macro_theme") is not None else None
+            ),
+            quote_drift_pct=(
+                float(r["quote_drift_pct"])
+                if r.get("quote_drift_pct") is not None
+                else None
+            ),
+            total_exec_delay_ms=(
+                int(r["total_exec_delay_ms"])
+                if r.get("total_exec_delay_ms") is not None
+                else None
             ),
         )
 

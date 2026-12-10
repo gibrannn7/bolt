@@ -112,12 +112,34 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
         "MAX_GATE2_CALLS_PER_SCAN",
         "MAX_HOURLY_AI_CALLS",
         "MAX_DAILY_AI_CALLS",
+        "MAX_CONCURRENT_OPEN_POSITIONS",
+        "MAX_MARGIN_ALLOCATION_PER_TRADE_PCT",
+        "MAX_GATE2_CALLS_PER_SCAN",
+        "MAX_HOURLY_AI_CALLS",
+        "MAX_DAILY_AI_CALLS",
         "DAILY_AI_BREAKOUT_RESERVE",
         "HL_MIN_RVOL",
         "HL_MIN_OI_DELTA_1H",
         "HL_SL_ATR_MULTIPLIER",
         "TRAILING_BE_MULTIPLIER",
         "TRAILING_BE_MULTIPLIER_MEAN_REV",
+        "RUNNER_MAX_TP_R",
+        "RATCHET_S1_TRIGGER_R",
+        "RATCHET_S1_LOCK_R",
+        "RATCHET_S2_TRIGGER_R",
+        "RATCHET_S2_LOCK_R",
+        "RATCHET_S3_TRIGGER_R",
+        "RATCHET_S3_FLOOR_R",
+        "RATCHET_S3_TRAIL_OFFSET_R",
+        "MR_RATCHET_S1_TRIGGER_R",
+        "MR_RATCHET_S1_LOCK_R",
+        "MR_RATCHET_S2_TRIGGER_R",
+        "MR_RATCHET_S2_LOCK_R",
+        "PM_MAX_ENTRY_PRICE",
+        "PM_MIN_RR_RATIO",
+        "PM_MAX_CHASE_DRIFT",
+        "MAX_CHASE_DRIFT_R",
+        "MAX_CHASE_DRIFT_PCT",
         "DEEPSEEK_API_KEY",
         "DEEPSEEK_BASE_URL",
         "DEEPSEEK_MODEL",
@@ -142,10 +164,29 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
     assert settings.xai_model == "grok-4.7"
     assert settings.xai_judge_effort == "medium"
     assert settings.anomaly_cooldown_minutes == 90
-    assert settings.max_gate2_calls_per_scan == 2
-    assert settings.max_hourly_ai_calls == 3
-    assert settings.max_daily_ai_calls == 30
+    assert settings.max_concurrent_open_positions == 5
+    assert settings.max_margin_allocation_per_trade_pct == Decimal("0.25")
+    assert settings.max_gate2_calls_per_scan == 3
+    assert settings.max_hourly_ai_calls == 4
+    assert settings.max_daily_ai_calls == 40
     assert settings.daily_ai_breakout_reserve == 6
+    assert settings.runner_max_tp_r == Decimal("4.0")
+    assert settings.ratchet_s1_trigger_r == Decimal("1.00")
+    assert settings.ratchet_s1_lock_r == Decimal("0.10")
+    assert settings.ratchet_s2_trigger_r == Decimal("1.45")
+    assert settings.ratchet_s2_lock_r == Decimal("0.70")
+    assert settings.ratchet_s3_trigger_r == Decimal("1.85")
+    assert settings.ratchet_s3_floor_r == Decimal("1.35")
+    assert settings.ratchet_s3_trail_offset_r == Decimal("0.50")
+    assert settings.mr_ratchet_s1_trigger_r == Decimal("0.85")
+    assert settings.mr_ratchet_s1_lock_r == Decimal("0.10")
+    assert settings.mr_ratchet_s2_trigger_r == Decimal("1.25")
+    assert settings.mr_ratchet_s2_lock_r == Decimal("0.65")
+    assert settings.pm_max_entry_price == Decimal("0.65")
+    assert settings.pm_min_rr_ratio == Decimal("0.40")
+    assert settings.pm_max_chase_drift == Decimal("0.05")
+    assert settings.max_chase_drift_r == Decimal("0.75")
+    assert settings.max_chase_drift_pct == Decimal("0.015")
     assert settings.gemini_decision_model == "gemini-decision-1"
     assert settings.paper_initial_equity_usd == Decimal("100.00")
     assert settings.sqlite_db_path == "data/bolt.db"

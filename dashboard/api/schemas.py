@@ -31,6 +31,7 @@ class SummaryMetrics(BaseModel):
     total_closed_trades: int
     wins: int
     losses: int
+    breakevens: int = 0
     win_rate_pct: float
     profit_factor: Optional[float] = None
     mean_brier_score: Optional[float] = None
@@ -62,6 +63,7 @@ class LeaderboardEntry(BaseModel):
     venue: str
     trade_count: int
     wins: int
+    breakevens: int = 0
     win_rate_pct: float
     total_pnl_usd: float
     avg_r_multiple: Optional[float] = None
@@ -77,6 +79,7 @@ class StrategyBreakdownEntry(BaseModel):
     trade_count: int
     open_count: int
     wins: int
+    breakevens: int = 0
     win_rate_pct: float
     profit_factor: Optional[float] = None
     total_pnl_usd: float
@@ -107,6 +110,7 @@ class OpenPositionItem(BaseModel):
     execution_mode: str
     entry_price: float
     stop_loss_price: float
+    initial_stop_loss_price: Optional[float] = None
     take_profit_price: float
     position_size_usd: float
     position_size_units: float
@@ -115,6 +119,8 @@ class OpenPositionItem(BaseModel):
     mfe_pct: float
     mae_pct: float
     trailing_be_activated: bool
+    ratchet_stage: int = 0
+    runner_peak_price: Optional[float] = None
     conviction_tier: str = "TIER_2_FULL"
     risk_multiplier: float = 1.0
     opened_at_utc: str
@@ -143,6 +149,7 @@ class TransactionItem(BaseModel):
     mfe_pct: float
     mae_pct: float
     close_reason: Optional[str] = None
+    ratchet_stage: int = 0
     conviction_tier: str = "NONE"
     opened_at_utc: str
     closed_at_utc: Optional[str] = None

@@ -100,8 +100,8 @@ class DashboardConfig:
     telemetry_events_path: str
     access_token: str
     cors_origins: List[str]
-    max_daily_ai_calls: int = 30
-    max_concurrent_positions: int = 3
+    max_daily_ai_calls: int = 40
+    max_concurrent_positions: int = 5
     default_initial_equity_usd: float = 100.0
     default_execution_mode: str = "PAPER"
     hl_ws_url: str = DEFAULT_HL_WS_URL
@@ -168,8 +168,8 @@ class DashboardConfig:
             telemetry_events_path=events_path,
             access_token=token,
             cors_origins=origins,
-            max_daily_ai_calls=_safe_int("MAX_DAILY_AI_CALLS", 30),
-            max_concurrent_positions=_safe_int("MAX_CONCURRENT_OPEN_POSITIONS", 3),
+            max_daily_ai_calls=_safe_int("MAX_DAILY_AI_CALLS", 40),
+            max_concurrent_positions=_safe_int("MAX_CONCURRENT_OPEN_POSITIONS", 5),
             default_initial_equity_usd=_safe_float("PAPER_INITIAL_EQUITY_USD", 100.0),
             default_execution_mode=os.environ.get("EXECUTION_MODE", "PAPER").strip().upper() or "PAPER",
             hl_ws_url=ws_url,

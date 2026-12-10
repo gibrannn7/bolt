@@ -76,11 +76,11 @@ class Settings(BaseSettings):
         alias="PAPER_INITIAL_EQUITY_USD",
     )
     max_margin_allocation_per_trade_pct: Decimal = Field(
-        default=Decimal("0.35"),
+        default=Decimal("0.25"),
         alias="MAX_MARGIN_ALLOCATION_PER_TRADE_PCT",
     )
     max_concurrent_open_positions: int = Field(
-        default=3,
+        default=5,
         alias="MAX_CONCURRENT_OPEN_POSITIONS",
     )
     anomaly_cooldown_minutes: int = Field(
@@ -94,17 +94,17 @@ class Settings(BaseSettings):
         alias="EXTREME_BREAKOUT_MIN_COOLDOWN_MINUTES",
     )
     max_gate2_calls_per_scan: int = Field(
-        default=2,
+        default=3,
         ge=1,
         alias="MAX_GATE2_CALLS_PER_SCAN",
     )
     max_hourly_ai_calls: int = Field(
-        default=3,
+        default=4,
         ge=1,
         alias="MAX_HOURLY_AI_CALLS",
     )
     max_daily_ai_calls: int = Field(
-        default=30,
+        default=40,
         ge=1,
         alias="MAX_DAILY_AI_CALLS",
     )
@@ -164,10 +164,96 @@ class Settings(BaseSettings):
         gt=Decimal("0"),
         alias="TRAILING_BE_MULTIPLIER_MEAN_REV",
     )
+    runner_max_tp_r: Decimal = Field(
+        default=Decimal("4.0"),
+        gt=Decimal("0"),
+        alias="RUNNER_MAX_TP_R",
+    )
+    ratchet_s1_trigger_r: Decimal = Field(
+        default=Decimal("1.00"),
+        gt=Decimal("0"),
+        alias="RATCHET_S1_TRIGGER_R",
+    )
+    ratchet_s1_lock_r: Decimal = Field(
+        default=Decimal("0.10"),
+        ge=Decimal("0"),
+        alias="RATCHET_S1_LOCK_R",
+    )
+    ratchet_s2_trigger_r: Decimal = Field(
+        default=Decimal("1.45"),
+        gt=Decimal("0"),
+        alias="RATCHET_S2_TRIGGER_R",
+    )
+    ratchet_s2_lock_r: Decimal = Field(
+        default=Decimal("0.70"),
+        gt=Decimal("0"),
+        alias="RATCHET_S2_LOCK_R",
+    )
+    ratchet_s3_trigger_r: Decimal = Field(
+        default=Decimal("1.85"),
+        gt=Decimal("0"),
+        alias="RATCHET_S3_TRIGGER_R",
+    )
+    ratchet_s3_floor_r: Decimal = Field(
+        default=Decimal("1.35"),
+        gt=Decimal("0"),
+        alias="RATCHET_S3_FLOOR_R",
+    )
+    ratchet_s3_trail_offset_r: Decimal = Field(
+        default=Decimal("0.50"),
+        gt=Decimal("0"),
+        alias="RATCHET_S3_TRAIL_OFFSET_R",
+    )
+    mr_ratchet_s1_trigger_r: Decimal = Field(
+        default=Decimal("0.85"),
+        gt=Decimal("0"),
+        alias="MR_RATCHET_S1_TRIGGER_R",
+    )
+    mr_ratchet_s1_lock_r: Decimal = Field(
+        default=Decimal("0.10"),
+        ge=Decimal("0"),
+        alias="MR_RATCHET_S1_LOCK_R",
+    )
+    mr_ratchet_s2_trigger_r: Decimal = Field(
+        default=Decimal("1.25"),
+        gt=Decimal("0"),
+        alias="MR_RATCHET_S2_TRIGGER_R",
+    )
+    mr_ratchet_s2_lock_r: Decimal = Field(
+        default=Decimal("0.65"),
+        gt=Decimal("0"),
+        alias="MR_RATCHET_S2_LOCK_R",
+    )
     hl_max_hold_hours_stagnant: int = Field(
         default=18,
         ge=1,
         alias="HL_MAX_HOLD_HOURS_STAGNANT",
+    )
+    max_chase_drift_r: Decimal = Field(
+        default=Decimal("0.75"),
+        gt=Decimal("0"),
+        alias="MAX_CHASE_DRIFT_R",
+    )
+    max_chase_drift_pct: Decimal = Field(
+        default=Decimal("0.015"),
+        gt=Decimal("0"),
+        alias="MAX_CHASE_DRIFT_PCT",
+    )
+    pm_max_entry_price: Decimal = Field(
+        default=Decimal("0.65"),
+        gt=Decimal("0"),
+        lt=Decimal("1"),
+        alias="PM_MAX_ENTRY_PRICE",
+    )
+    pm_min_rr_ratio: Decimal = Field(
+        default=Decimal("0.40"),
+        ge=Decimal("0"),
+        alias="PM_MIN_RR_RATIO",
+    )
+    pm_max_chase_drift: Decimal = Field(
+        default=Decimal("0.05"),
+        gt=Decimal("0"),
+        alias="PM_MAX_CHASE_DRIFT",
     )
     polymarket_private_key: SecretStr = Field(
         default=SecretStr(""),

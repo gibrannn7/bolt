@@ -98,7 +98,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <div className="flex items-center gap-2">
             <span className="inline-block w-1.5 h-4 bg-[#10B981] rounded-[1px]" />
             <span className="font-mono text-xs sm:text-sm font-semibold tracking-wider text-[#E6EDF3]">
-              BOLT // v2.1.1 TELEMETRY
+              BOLT // v2.1.2 TELEMETRY
             </span>
           </div>
           <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-[#30363D] bg-[#0A0C0F] text-[#848D97] rounded-[2px]">
@@ -207,12 +207,12 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             WIN RATE
           </div>
           <div className="mt-0.5 font-mono text-sm sm:text-base font-semibold tabular-nums text-[#E6EDF3]">
-            {summary.total_closed_trades > 0
+            {summary.total_closed_trades - (summary.breakevens ?? 0) > 0
               ? `${summary.win_rate_pct.toFixed(1)}%`
               : "--"}
           </div>
           <div className="text-[10px] font-mono tabular-nums text-[#848D97]">
-            {summary.wins}W / {summary.losses}L ({summary.total_closed_trades})
+            {summary.wins}W / {summary.losses}L / {summary.breakevens ?? 0}BE ({summary.total_closed_trades})
           </div>
         </div>
 

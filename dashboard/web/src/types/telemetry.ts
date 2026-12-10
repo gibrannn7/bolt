@@ -12,6 +12,7 @@ export interface SummaryMetrics {
   total_closed_trades: number;
   wins: number;
   losses: number;
+  breakevens?: number;
   win_rate_pct: number;
   profit_factor: number | null;
   mean_brier_score: number | null;
@@ -39,6 +40,7 @@ export interface LeaderboardEntry {
   venue: string;
   trade_count: number;
   wins: number;
+  breakevens?: number;
   win_rate_pct: number;
   total_pnl_usd: number;
   avg_r_multiple: number | null;
@@ -52,6 +54,7 @@ export interface StrategyBreakdownEntry {
   trade_count: number;
   open_count: number;
   wins: number;
+  breakevens?: number;
   win_rate_pct: number;
   profit_factor: number | null;
   total_pnl_usd: number;
@@ -78,6 +81,7 @@ export interface OpenPositionItem {
   execution_mode: string;
   entry_price: number;
   stop_loss_price: number;
+  initial_stop_loss_price?: number | null;
   take_profit_price: number;
   position_size_usd: number;
   position_size_units: number;
@@ -86,6 +90,8 @@ export interface OpenPositionItem {
   mfe_pct: number;
   mae_pct: number;
   trailing_be_activated: boolean;
+  ratchet_stage?: number;
+  runner_peak_price?: number | null;
   conviction_tier: string;
   risk_multiplier: number;
   opened_at_utc: string;
@@ -112,6 +118,7 @@ export interface TransactionItem {
   mfe_pct: number;
   mae_pct: number;
   close_reason: string | null;
+  ratchet_stage?: number;
   conviction_tier: string;
   opened_at_utc: string;
   closed_at_utc: string | null;

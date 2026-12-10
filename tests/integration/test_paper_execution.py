@@ -77,13 +77,37 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
             )
         return httpx.Response(404)
 
+    def hl_quote_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {"universe": [{"name": "HYPE", "szDecimals": 2, "maxLeverage": 20}]},
+                [
+                    {
+                        "dayNtlVlm": "50000000",
+                        "funding": "0.00001",
+                        "openInterest": "100000",
+                        "markPx": "25.00",
+                        "midPx": "25.00",
+                        "oraclePx": "25.00",
+                        "prevDayPx": "24.00",
+                    }
+                ],
+            ],
+        )
+
     transport = httpx.MockTransport(llm_mock_handler)
-    async with httpx.AsyncClient(transport=transport) as mock_llm_http:
+    async with (
+        httpx.AsyncClient(transport=transport) as mock_llm_http,
+        httpx.AsyncClient(transport=httpx.MockTransport(hl_quote_handler)) as mock_hl_http,
+    ):
         orchestrator.llm_router = XAIResponsesRouter(
             settings=settings,
             http_client=mock_llm_http,
         )
         orchestrator.gate2._router = orchestrator.llm_router
+        orchestrator.hl_client._client = mock_hl_http
+        orchestrator.hl_client._external_client = True
 
         try:
             now_utc = datetime(2026, 11, 16, 8, 0, 0, tzinfo=timezone.utc)
@@ -111,7 +135,8 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
             assert approved_order is not None
             assert approved_order.symbol_or_market_id == "HYPE"
             assert approved_order.stop_loss_price == Decimal("22.6")
-            assert approved_order.take_profit_price == Decimal("29.8")
+            # v2.1.2 Engine A protective 4.0R TP ceiling: 25.0 + 4.0 * 2.4 = 34.6
+            assert approved_order.take_profit_price == Decimal("34.6")
             # BOLT v2.0 TIER_3_HIGH (1.25x risk = $2.50 / (2.4 * 1.0) = 1.04 units -> $26.00 notional)
             assert approved_order.conviction_tier == "TIER_3_HIGH"
             assert approved_order.risk_multiplier == Decimal("1.25")
@@ -128,7 +153,7 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
                 now_utc=now_utc + timedelta(minutes=5),
             )
 
-            # Price advances by >= +1.80 * Delta_SL (+4.32 -> $29.32) to $29.40 -> moves SL to breakeven
+            # Price advances to +1.83R ($29.40) -> Stage 2 ratchet locks SL well above entry
             updated = await orchestrator.portfolio.reconcile_open_positions(
                 live_prices={"HYPE": Decimal("29.40")},
                 now_utc=now_utc + timedelta(minutes=15),
@@ -140,9 +165,9 @@ async def test_full_paper_and_semi_auto_execution_pipeline(tmp_path: Path) -> No
             assert updated[0].max_favorable_excursion_pct == pytest.approx(17.6)
             assert updated[0].max_adverse_excursion_pct == pytest.approx(2.0)
 
-            # Price reaches Take-Profit ($30.50 >= $29.80)
+            # Price reaches 4.0R Take-Profit ceiling ($35.00 >= $34.60)
             closed = await orchestrator.portfolio.reconcile_open_positions(
-                live_prices={"HYPE": Decimal("30.50")},
+                live_prices={"HYPE": Decimal("35.00")},
                 now_utc=now_utc + timedelta(minutes=30),
             )
             assert len(closed) == 1
@@ -219,10 +244,15 @@ async def test_polymarket_buy_no_reconciliation_and_gap_sl_accounting(
         XAI_API_KEY="MOCK",
     )
 
+    pm_mid_calls = {"count": 0}
+
     def pm_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url.endswith("/midpoints"):
-            return httpx.Response(200, json={"no-tok-888": "0.50"})
+            pm_mid_calls["count"] += 1
+            # First call is post-Gate-2 live re-quote on open (0.30 NO); subsequent calls are reconcile (0.50)
+            px = "0.30" if pm_mid_calls["count"] == 1 else "0.50"
+            return httpx.Response(200, json={"no-tok-888": px})
         if "/markets/mkt-888" in url:
             return httpx.Response(
                 200,
@@ -235,15 +265,39 @@ async def test_polymarket_buy_no_reconciliation_and_gap_sl_accounting(
             )
         return httpx.Response(404)
 
+    def hl_btc_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 20}]},
+                [
+                    {
+                        "dayNtlVlm": "500000000",
+                        "funding": "0.00001",
+                        "openInterest": "1000000",
+                        "markPx": "65000.0",
+                        "midPx": "65000.0",
+                        "oraclePx": "65000.0",
+                        "prevDayPx": "64500.0",
+                    }
+                ],
+            ],
+        )
+
     orchestrator = BoltEngineOrchestrator(settings=settings)
     await orchestrator.initialize()
     try:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(pm_handler)) as pm_http:
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(pm_handler)) as pm_http,
+            httpx.AsyncClient(transport=httpx.MockTransport(hl_btc_handler)) as hl_http,
+        ):
             orchestrator.pm_client = PolymarketClient(settings=settings, http_client=pm_http)
             orchestrator.portfolio._pm_client = orchestrator.pm_client
+            orchestrator.hl_client._client = hl_http
+            orchestrator.hl_client._external_client = True
 
             now_utc = datetime(2026, 11, 17, 12, 0, 0, tzinfo=timezone.utc)
-            # p_yes = 0.70 (> 0.50) -> FALLBACK_QUANT_ONLY predicts p_model = 0.54 -> BUY_NO at p_no = 0.30!
+            # p_yes = 0.70 -> proposed BUY_NO (entry NO = 0.30 <= 0.65) -> FALLBACK_QUANT_ONLY -> BUY_NO at p_no = 0.30!
             pm_anom = MarketAnomalyDTO(
                 anomaly_id="anom-pm-buy-no",
                 timestamp_utc=now_utc,
@@ -259,7 +313,7 @@ async def test_polymarket_buy_no_reconciliation_and_gap_sl_accounting(
                 hours_to_resolution=18.0,
                 market_volume_usd=Decimal("90000"),
                 bid_ask_spread=Decimal("0.01"),
-                proposed_direction=SignalDirection.BUY_YES,
+                proposed_direction=SignalDirection.BUY_NO,
             )
             order = await orchestrator.process_anomaly_through_funnel(pm_anom)
             assert order is not None
@@ -498,8 +552,44 @@ async def test_pre_gate2_four_layer_cost_and_margin_shield_and_fair_hl_pm_rankin
         GEMINI_API_KEY="",
     )
 
+    hl_quotes = {
+        "BTC": ("65000.00", 5),
+        "ETH": ("3000.00", 4),
+        "SOL": ("150.00", 2),
+        "SUI": ("2.50", 1),
+        "AVAX": ("35.00", 2),
+    }
+
+    def hl_shield_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "universe": [
+                        {"name": sym, "szDecimals": dec, "maxLeverage": 20}
+                        for sym, (_, dec) in hl_quotes.items()
+                    ]
+                },
+                [
+                    {
+                        "dayNtlVlm": "50000000",
+                        "funding": "0.00001",
+                        "openInterest": "100000",
+                        "markPx": px,
+                        "midPx": px,
+                        "oraclePx": px,
+                        "prevDayPx": px,
+                    }
+                    for px, _ in hl_quotes.values()
+                ],
+            ],
+        )
+
     orchestrator = BoltEngineOrchestrator(settings=settings)
     await orchestrator.initialize()
+    hl_shield_http = httpx.AsyncClient(transport=httpx.MockTransport(hl_shield_handler))
+    orchestrator.hl_client._client = hl_shield_http
+    orchestrator.hl_client._external_client = True
 
     try:
         now_utc = datetime(2026, 11, 17, 9, 0, 0, tzinfo=timezone.utc)
@@ -687,6 +777,7 @@ async def test_pre_gate2_four_layer_cost_and_margin_shield_and_fair_hl_pm_rankin
         assert sanitize_csv_text("\t+1+1").startswith("'")
         assert sanitize_csv_text("normal text") == "normal text"
     finally:
+        await hl_shield_http.aclose()
         await orchestrator.shutdown()
 
 
@@ -847,9 +938,9 @@ async def test_v112_reconcile_funnel_lock_and_pending_margin_reservation(
                         "dayNtlVlm": "50000000",
                         "funding": "0.00001",
                         "openInterest": "100000",
-                        "markPx": "110.0",
-                        "midPx": "110.0",
-                        "oraclePx": "110.0",
+                        "markPx": "120.0",
+                        "midPx": "120.0",
+                        "oraclePx": "120.0",
                         "prevDayPx": "100.0",
                     }
                 ],
@@ -902,8 +993,8 @@ async def test_v112_reconcile_funnel_lock_and_pending_margin_reservation(
             assert len(await orch.trade_repo.list_open_trades()) == 0
 
         # 2. LOW-03: Pending SEMI_AUTO approvals reserve HL venue margin in filter_anomalies_pre_gate2()
-        # HL cap on ~$103 equity is ~$72; create two PENDING HL approvals reserving $35 each ($70 total)
-        # leaving < $10 HL remaining -> next HL candidate MUST be shielded before Gate 2!
+        # HL cap on ~$107.8 equity is ~$75.5; create two PENDING HL approvals reserving $37 each ($74 total)
+        # leaving < $5 HL min venue margin -> next HL candidate MUST be shielded before Gate 2!
         from src.domain.dtos import PendingApprovalDTO
 
         for idx in range(2):
@@ -911,7 +1002,7 @@ async def test_v112_reconcile_funnel_lock_and_pending_margin_reservation(
                 update={
                     "order_id": f"ord-pend-{idx}",
                     "symbol_or_market_id": f"PEND{idx}",
-                    "position_size_usd": Decimal("70.00"),  # margin = 70 / 2 = $35 each -> $70 total
+                    "position_size_usd": Decimal("74.00"),  # margin = 74 / 2 = $37 each -> $74 total
                 }
             )
             await orch.pending_approval_repo.save_pending(
@@ -1025,10 +1116,10 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
         XAI_API_KEY="",
         GEMINI_API_KEY="",
     )
-    assert settings.max_daily_ai_calls == 30
+    assert settings.max_daily_ai_calls == 40
     assert settings.daily_ai_breakout_reserve == 6
-    assert settings.max_hourly_ai_calls == 3
-    assert settings.max_gate2_calls_per_scan == 2
+    assert settings.max_hourly_ai_calls == 4
+    assert settings.max_gate2_calls_per_scan == 3
     assert settings.anomaly_cooldown_minutes == 90
 
     orch = BoltEngineOrchestrator(settings=settings)
@@ -1128,13 +1219,16 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
             }
         )
 
-        # 1. Default per-scan cap is 2
+        # 1. Default per-scan cap is 3 (v2.1.2 parallel Gate 2 capacity)
+        routine_hl_3 = routine_hl.model_copy(
+            update={"anomaly_id": "cand-routine-hl-3", "symbol_or_market_id": "AVAX"}
+        )
         first_pick = await orch.portfolio.filter_anomalies_pre_gate2(
-            anomalies=[routine_hl, routine_hl_2, routine_pm],
+            anomalies=[routine_hl, routine_hl_2, routine_hl_3, routine_pm],
             risk_engine=orch.gate3,
             now_utc=base_now,
         )
-        assert len(first_pick) == 2
+        assert len(first_pick) == 3
 
         # 2. 90m cooldown blocks routine SOL re-evaluation, but extreme HL breakout bypasses cooldown!
         await _record_paid_call(0, base_now - timedelta(minutes=30), symbol="SOL")
@@ -1156,14 +1250,15 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
         )
         assert [a.symbol_or_market_id for a in bypass_cd] == ["SOL"]
 
-        # 3. Record 2 more paid calls in the last 1h (total 3/3 hourly cap) -> routine blocked, breakout passes
-        await _record_paid_call(1, base_now - timedelta(minutes=20))
-        await _record_paid_call(2, base_now - timedelta(minutes=10))
+        # 3. Record 3 more paid calls in the last 1h (total 4/4 hourly cap) -> routine blocked, breakout passes
+        await _record_paid_call(1, base_now - timedelta(minutes=25))
+        await _record_paid_call(2, base_now - timedelta(minutes=20))
+        await _record_paid_call(3, base_now - timedelta(minutes=10))
         assert (
             await orch.verification_repo.count_rolling_1h_ai_calls(
                 (base_now - timedelta(hours=1)).isoformat()
             )
-            == 3
+            == 4
         )
 
         assert (
@@ -1181,8 +1276,8 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
         )
         assert [a.symbol_or_market_id for a in passed_breakout_hourly] == ["SOL"]
 
-        # 4. Record 21 older paid calls (3h-10h ago) -> total 24/30 in 24h, 0 in last 1h at base_now + 2h
-        for i in range(3, 24):
+        # 4. Record 30 older paid calls (3h-10h ago) -> total 34/40 in 24h, 0 in last 1h at base_now + 2h
+        for i in range(4, 34):
             await _record_paid_call(i, base_now - timedelta(hours=3, minutes=i))
         later_now = base_now + timedelta(hours=2)
         assert (
@@ -1195,10 +1290,10 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
             await orch.verification_repo.count_rolling_24h_ai_calls(
                 (later_now - timedelta(hours=24)).isoformat()
             )
-            == 24
+            == 34
         )
 
-        # At 24/30 (last 6 slots reserved), routine signals are BLOCKED even with 0 calls in last 1h
+        # At 34/40 (last 6 slots reserved), routine signals are BLOCKED even with 0 calls in last 1h
         assert (
             await orch.portfolio.filter_anomalies_pre_gate2(
                 anomalies=[routine_hl, routine_pm],
@@ -1208,17 +1303,17 @@ async def test_v115_hourly_pacing_and_extreme_breakout_quota_reservation(
             == []
         )
 
-        # Extreme HL breakout claims reserved slot #25
-        passed_slot25 = await orch.portfolio.filter_anomalies_pre_gate2(
+        # Extreme HL breakout claims reserved slot #35
+        passed_slot35 = await orch.portfolio.filter_anomalies_pre_gate2(
             anomalies=[routine_hl, extreme_hl],
             risk_engine=orch.gate3,
             now_utc=later_now,
         )
-        assert [a.symbol_or_market_id for a in passed_slot25] == ["SOL"]
+        assert [a.symbol_or_market_id for a in passed_slot35] == ["SOL"]
 
-        # 5. Fill remaining 6 reserved slots -> at 30/30, EVEN extreme HL breakout is BLOCKED
-        for i in range(24, 30):
-            await _record_paid_call(i, later_now - timedelta(minutes=35 - i))
+        # 5. Fill remaining 6 reserved slots -> at 40/40, EVEN extreme HL breakout is BLOCKED
+        for i in range(34, 40):
+            await _record_paid_call(i, later_now - timedelta(minutes=45 - i))
         assert (
             await orch.portfolio.filter_anomalies_pre_gate2(
                 anomalies=[extreme_hl],

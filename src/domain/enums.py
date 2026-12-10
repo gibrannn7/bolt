@@ -23,6 +23,8 @@ class ExecutionMode(str, Enum):
 class OrderStatus(str, Enum):
     OPEN = "OPEN"
     CLOSED_TP = "CLOSED_TP"
+    CLOSED_TP_TRAIL = "CLOSED_TP_TRAIL"
+    CLOSED_BE = "CLOSED_BE"
     CLOSED_SL = "CLOSED_SL"
     CLOSED_MANUAL = "CLOSED_MANUAL"
     CANCELLED = "CANCELLED"

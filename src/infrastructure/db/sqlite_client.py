@@ -155,6 +155,12 @@ CREATE TABLE IF NOT EXISTS trades (
     cloid TEXT,
     filled_units TEXT,
     strategy_type TEXT DEFAULT 'MOMENTUM_BREAKOUT',
+    initial_stop_loss_price TEXT,
+    ratchet_stage INTEGER DEFAULT 0,
+    runner_peak_price TEXT,
+    macro_theme TEXT,
+    quote_drift_pct REAL,
+    total_exec_delay_ms INTEGER,
     FOREIGN KEY(anomaly_id) REFERENCES anomalies(anomaly_id)
 );
 
@@ -309,6 +315,12 @@ class SQLiteClient:
                     ("cloid", "TEXT"),
                     ("filled_units", "TEXT"),
                     ("strategy_type", "TEXT DEFAULT 'MOMENTUM_BREAKOUT'"),
+                    ("initial_stop_loss_price", "TEXT"),
+                    ("ratchet_stage", "INTEGER DEFAULT 0"),
+                    ("runner_peak_price", "TEXT"),
+                    ("macro_theme", "TEXT"),
+                    ("quote_drift_pct", "REAL"),
+                    ("total_exec_delay_ms", "INTEGER"),
                 ],
             )
             await self._conn.execute(

@@ -256,6 +256,19 @@ class ApprovedOrderDTO(BaseModel):
         Decimal("1.00"),
         description="Dynamic risk multiplier applied to base equity risk",
     )
+    macro_theme: Optional[str] = Field(
+        None,
+        description="Normalized Polymarket macro theme for same-theme exposure lock",
+    )
+    quote_drift_pct: Optional[float] = Field(
+        None,
+        description="Signed adverse quote drift % between anomaly detection and execution quote",
+    )
+    total_exec_delay_ms: Optional[int] = Field(
+        None,
+        ge=0,
+        description="Total elapsed milliseconds from Gate 2 start to execution quote",
+    )
 
 
 class AccountLedgerDTO(BaseModel):
@@ -355,6 +368,12 @@ class TradeRecordDTO(BaseModel):
     cloid: Optional[str] = None
     filled_units: Optional[Decimal] = None
     strategy_type: StrategyType = StrategyType.MOMENTUM_BREAKOUT
+    initial_stop_loss_price: Optional[Decimal] = None
+    ratchet_stage: int = 0
+    runner_peak_price: Optional[Decimal] = None
+    macro_theme: Optional[str] = None
+    quote_drift_pct: Optional[float] = None
+    total_exec_delay_ms: Optional[int] = None
 
 
 class PendingApprovalDTO(BaseModel):

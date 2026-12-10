@@ -274,12 +274,36 @@ async def test_funnel_metrics_ai_latency_vetoed_csv_export_and_legacy_migration(
             )
         return httpx.Response(404)
 
+    def hl_sol_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {"universe": [{"name": "SOL", "szDecimals": 2, "maxLeverage": 20}]},
+                [
+                    {
+                        "dayNtlVlm": "50000000",
+                        "funding": "0.00001",
+                        "openInterest": "100000",
+                        "markPx": "100.00",
+                        "midPx": "100.00",
+                        "oraclePx": "100.00",
+                        "prevDayPx": "99.00",
+                    }
+                ],
+            ],
+        )
+
     orch = BoltEngineOrchestrator(settings=settings)
     await orch.initialize()
     try:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(llm_handler)) as llm_http:
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(llm_handler)) as llm_http,
+            httpx.AsyncClient(transport=httpx.MockTransport(hl_sol_handler)) as hl_http,
+        ):
             orch.llm_router._client = llm_http
             orch.llm_router._external_client = True
+            orch.hl_client._client = hl_http
+            orch.hl_client._external_client = True
 
             day1 = datetime(2026, 11, 21, 12, 0, 0, tzinfo=timezone.utc)
             day2 = datetime(2026, 11, 22, 10, 0, 0, tzinfo=timezone.utc)
@@ -418,12 +442,44 @@ async def test_telegram_per_trade_notifications_send_document_and_digest_idempot
             return httpx.Response(200, json={"ok": True})
         return httpx.Response(404)
 
+    def hl_quote_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {"universe": [{"name": "SOL", "szDecimals": 2, "maxLeverage": 20}]},
+                [
+                    {
+                        "dayNtlVlm": "50000000",
+                        "funding": "0.00001",
+                        "openInterest": "100000",
+                        "markPx": "100.00",
+                        "midPx": "100.00",
+                        "oraclePx": "100.00",
+                        "prevDayPx": "99.00",
+                    }
+                ],
+            ],
+        )
+
+    def pm_quote_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/midpoints"):
+            return httpx.Response(200, json={"yes-mkt-obs-1": "0.42"})
+        return httpx.Response(404)
+
     orch = BoltEngineOrchestrator(settings=settings)
     await orch.initialize()
     try:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(tg_handler)) as tg_http:
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(tg_handler)) as tg_http,
+            httpx.AsyncClient(transport=httpx.MockTransport(hl_quote_handler)) as hl_http,
+            httpx.AsyncClient(transport=httpx.MockTransport(pm_quote_handler)) as pm_http,
+        ):
             orch.telegram_c2._client = tg_http
             orch.telegram_c2._external_client = True
+            orch.hl_client._client = hl_http
+            orch.hl_client._external_client = True
+            orch.pm_client._client = pm_http
+            orch.pm_client._external_client = True
 
             # 1. Open and close a Hyperliquid trade + open a Polymarket trade -> verify rich Telegram messages
             nov_trade_ts = datetime(2026, 11, 20, 12, 0, 0, tzinfo=timezone.utc)
@@ -462,9 +518,9 @@ async def test_telegram_per_trade_notifications_send_document_and_digest_idempot
             assert "POLYMARKET" in open_pm_msg
             assert "PM_1h_Shift=+0.0420" in open_pm_msg
 
-            # Close HL trade at TP ($109.6) -> verify rich Trade Close Telegram message
+            # Close HL trade at 4.0R TP ceiling ($119.2) -> verify rich Trade Close Telegram message
             await orch.portfolio.reconcile_open_positions(
-                live_prices={"SOL": Decimal("110.00")},
+                live_prices={"SOL": Decimal("120.00")},
                 now_utc=nov_trade_ts + timedelta(hours=1),
             )
             close_msg = sent_messages[-1]
@@ -674,8 +730,29 @@ async def test_v113_initial_digest_timestamps_and_batch_shield_deduplication(
         assert res_mon_catchup == {"weekly": True, "monthly": False}
         assert (reports_dir / "bolt_weekly_20261122.csv").exists()
 
-        # Verify process_anomalies_batch calls filter_anomalies_pre_gate2 ONCE (not twice) for 1 item
-        # and TWICE (batch + idx=1 re-check) for 2 items, passing batch_now_utc on the batch call.
+        # Verify process_anomalies_batch calls filter_anomalies_pre_gate2 ONCE atomically per batch
+        # (passing batch_now_utc) before parallel Gate 2 execution.
+        def batch_hl_handler(request: httpx.Request) -> httpx.Response:
+            syms = ("SOL", "ETH", "SUI")
+            return httpx.Response(
+                200,
+                json=[
+                    {"universe": [{"name": s, "szDecimals": 2, "maxLeverage": 20} for s in syms]},
+                    [
+                        {
+                            "dayNtlVlm": "50000000",
+                            "funding": "0.00001",
+                            "openInterest": "100000",
+                            "markPx": "100.00",
+                            "midPx": "100.00",
+                            "oraclePx": "100.00",
+                            "prevDayPx": "99.00",
+                        }
+                        for _ in syms
+                    ],
+                ],
+            )
+
         shield_calls: List[datetime | None] = []
         orig_filter = orch.portfolio.filter_anomalies_pre_gate2
 
@@ -685,17 +762,21 @@ async def test_v113_initial_digest_timestamps_and_batch_shield_deduplication(
 
         orch.portfolio.filter_anomalies_pre_gate2 = _spy_filter  # type: ignore[method-assign]
 
-        batch_ts = datetime(2026, 11, 23, 1, 0, 0, tzinfo=timezone.utc)
-        a1 = _make_hl_anomaly("anom-batch-1", symbol="SOL", ts=batch_ts)
-        await orch.process_anomalies_batch([a1])
-        assert shield_calls == [batch_ts]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(batch_hl_handler)) as hl_http:
+            orch.hl_client._client = hl_http
+            orch.hl_client._external_client = True
 
-        shield_calls.clear()
-        a2 = _make_hl_anomaly("anom-batch-2", symbol="ETH", ts=batch_ts + timedelta(minutes=5))
-        a3 = _make_hl_anomaly("anom-batch-3", symbol="SUI", ts=batch_ts + timedelta(minutes=5))
-        await orch.process_anomalies_batch([a2, a3])
-        # Batch shield (1) + idx=0 bypassed (0) + idx=1 re-checked (1) = 2 calls total!
-        assert len(shield_calls) == 2
-        assert shield_calls[0] == a2.timestamp_utc
+            batch_ts = datetime(2026, 11, 23, 1, 0, 0, tzinfo=timezone.utc)
+            a1 = _make_hl_anomaly("anom-batch-1", symbol="SOL", ts=batch_ts)
+            await orch.process_anomalies_batch([a1])
+            assert shield_calls == [batch_ts]
+
+            shield_calls.clear()
+            a2 = _make_hl_anomaly("anom-batch-2", symbol="ETH", ts=batch_ts + timedelta(minutes=5))
+            a3 = _make_hl_anomaly("anom-batch-3", symbol="SUI", ts=batch_ts + timedelta(minutes=5))
+            await orch.process_anomalies_batch([a2, a3])
+            # v2.1.2 atomic batch shield + parallel Gate 2 calls filter_anomalies_pre_gate2 ONCE per batch!
+            assert len(shield_calls) == 1
+            assert shield_calls[0] == a2.timestamp_utc
     finally:
         await orch.shutdown()

@@ -22,12 +22,31 @@ interface PositionsAndTransactionsPanelProps {
 }
 
 function computeRangeGeometry(pos: OpenPositionItem) {
-  const slDist = Math.abs(pos.entry_price - pos.stop_loss_price);
+  const isLong = pos.direction === "LONG" || pos.direction === "BUY_YES";
+  const initSl =
+    pos.initial_stop_loss_price != null && Number.isFinite(pos.initial_stop_loss_price)
+      ? pos.initial_stop_loss_price
+      : pos.stop_loss_price;
+  const barSlAnchor = isLong
+    ? Math.min(initSl, pos.stop_loss_price)
+    : Math.max(initSl, pos.stop_loss_price);
+  const slDist = Math.abs(pos.entry_price - barSlAnchor);
   const tpDist = Math.abs(pos.take_profit_price - pos.entry_price);
   const totalDist = slDist + tpDist;
   const entryPct = totalDist > 0 ? (slDist / totalDist) * 100 : 33.3;
 
-  // Map MFE (%) and MAE (%) proportionally onto the SL <-> Entry <-> TP track
+  const bracketSpan = isLong
+    ? pos.take_profit_price - barSlAnchor
+    : barSlAnchor - pos.take_profit_price;
+  let activeSlPct: number | null = null;
+  if (bracketSpan > 0 && Math.abs(pos.stop_loss_price - barSlAnchor) > 1e-12) {
+    const rawSlPct = isLong
+      ? ((pos.stop_loss_price - barSlAnchor) / bracketSpan) * 100
+      : ((barSlAnchor - pos.stop_loss_price) / bracketSpan) * 100;
+    activeSlPct = Math.min(100, Math.max(0, rawSlPct));
+  }
+
+  // Map MFE (%) and MAE (%) proportionally onto the Initial SL <-> Entry <-> TP track
   const slPctPrice = pos.entry_price > 0 ? (slDist / pos.entry_price) * 100 : 1;
   const tpPctPrice = pos.entry_price > 0 ? (tpDist / pos.entry_price) * 100 : 2;
   const mfeFrac = tpPctPrice > 0 ? Math.min(1, Math.max(0, pos.mfe_pct / tpPctPrice)) : 0;
@@ -35,7 +54,30 @@ function computeRangeGeometry(pos: OpenPositionItem) {
 
   const mfeWidth = mfeFrac * (100 - entryPct);
   const maeWidth = maeFrac * entryPct;
-  return { entryPct, mfeWidth, maeWidth };
+  return { entryPct, mfeWidth, maeWidth, activeSlPct };
+}
+
+function getRatchetStageBadge(pos: OpenPositionItem): { label: string; className: string } | null {
+  const stage = pos.ratchet_stage ?? 0;
+  if (stage >= 3) {
+    return {
+      label: "S3 RUNNER",
+      className: "border-[#10B981]/60 bg-[#10B981]/15 text-[#10B981]",
+    };
+  }
+  if (stage === 2) {
+    return {
+      label: "S2 LOCK",
+      className: "border-[#10B981]/50 bg-[#10B981]/10 text-[#10B981]",
+    };
+  }
+  if (stage === 1 || pos.trailing_be_activated) {
+    return {
+      label: "S1 BE LOCK",
+      className: "border-[#D97706]/60 bg-[#D97706]/10 text-[#D97706]",
+    };
+  }
+  return null;
 }
 
 export const PositionsAndTransactionsPanel: React.FC<
@@ -65,7 +107,10 @@ export const PositionsAndTransactionsPanel: React.FC<
         ) : (
           <div className="divide-y divide-[#222832]">
             {openPositions.map((pos) => {
-              const { entryPct, mfeWidth, maeWidth } = computeRangeGeometry(pos);
+              const { entryPct, mfeWidth, maeWidth, activeSlPct } =
+                computeRangeGeometry(pos);
+              const ratchetStage = pos.ratchet_stage ?? 0;
+              const stageBadge = getRatchetStageBadge(pos);
               const isBull =
                 pos.direction === "LONG" || pos.direction === "BUY_YES";
               const live = computeLivePositionMetrics(pos, livePrices);
@@ -115,9 +160,16 @@ export const PositionsAndTransactionsPanel: React.FC<
                       <span className="px-1.5 py-0.25 text-[9px] border border-[#222832] bg-[#161B22] text-[#848D97] rounded-[2px]">
                         {pos.conviction_tier}
                       </span>
-                      {pos.trailing_be_activated && (
-                        <span className="px-1.5 py-0.25 text-[9px] border border-[#10B981]/50 bg-[#10B981]/10 text-[#10B981] rounded-[2px]">
-                          BE LOCKED
+                      {stageBadge && (
+                        <span
+                          className={`px-1.5 py-0.25 text-[9px] border rounded-[2px] ${stageBadge.className}`}
+                        >
+                          {stageBadge.label}
+                        </span>
+                      )}
+                      {ratchetStage >= 3 && pos.runner_peak_price != null && (
+                        <span className="px-1.5 py-0.25 text-[9px] border border-[#10B981]/30 bg-[#0A0C0F] text-[#848D97] rounded-[2px]">
+                          PK {formatPrice(pos.runner_peak_price)}
                         </span>
                       )}
                     </div>
@@ -200,6 +252,15 @@ export const PositionsAndTransactionsPanel: React.FC<
                         className="absolute top-0 bottom-0 w-[1px] bg-[#848D97]"
                         style={{ left: `${entryPct}%` }}
                       />
+                      {/* Ratcheted Active SL Hairline when moved past initial SL */}
+                      {activeSlPct !== null && (
+                        <div
+                          className={`absolute top-0 bottom-0 w-[2px] ${
+                            ratchetStage >= 2 ? "bg-[#10B981]" : "bg-[#D97706]"
+                          }`}
+                          style={{ left: `${activeSlPct}%` }}
+                        />
+                      )}
                       {/* Smooth GPU-translated 2px Live Mark Cursor */}
                       {live && (
                         <div className="absolute top-0 bottom-0 left-0 right-[2px] pointer-events-none">
@@ -215,8 +276,17 @@ export const PositionsAndTransactionsPanel: React.FC<
                       )}
                     </div>
                     <div className="flex items-center justify-between font-mono text-[10px] tabular-nums">
-                      <span className="text-[#EF4444]">
-                        SL {formatPrice(pos.stop_loss_price)} (MAE -{pos.mae_pct.toFixed(2)}%)
+                      <span
+                        className={
+                          ratchetStage >= 2
+                            ? "text-[#10B981]"
+                            : ratchetStage === 1
+                            ? "text-[#D97706]"
+                            : "text-[#EF4444]"
+                        }
+                      >
+                        {ratchetStage >= 1 ? `SL[S${ratchetStage}]` : "SL"}{" "}
+                        {formatPrice(pos.stop_loss_price)} (MAE -{pos.mae_pct.toFixed(2)}%)
                       </span>
                       <span className="text-[#E6EDF3]">
                         ENT {formatPrice(pos.entry_price)}
@@ -262,9 +332,13 @@ export const PositionsAndTransactionsPanel: React.FC<
               <tbody className="divide-y divide-[#222832] font-mono text-[11px] tabular-nums">
                 {recentTransactions.map((tx) => {
                   const isOpen = tx.status === "OPEN";
+                  const isBe = tx.status === "CLOSED_BE";
+                  const isTrailWin = tx.status === "CLOSED_TP_TRAIL";
                   const pnlColor = isOpen
                     ? "text-[#848D97]"
-                    : tx.realized_pnl_usd > 0
+                    : isBe
+                    ? "text-[#D97706]"
+                    : isTrailWin || tx.realized_pnl_usd > 0
                     ? "text-[#10B981]"
                     : tx.realized_pnl_usd < 0
                     ? "text-[#EF4444]"
@@ -317,9 +391,13 @@ export const PositionsAndTransactionsPanel: React.FC<
           <div className="md:hidden divide-y divide-[#222832] max-h-[380px] overflow-y-auto">
             {recentTransactions.map((tx) => {
               const isOpen = tx.status === "OPEN";
+              const isBe = tx.status === "CLOSED_BE";
+              const isTrailWin = tx.status === "CLOSED_TP_TRAIL";
               const pnlColor = isOpen
                 ? "text-[#848D97]"
-                : tx.realized_pnl_usd > 0
+                : isBe
+                ? "text-[#D97706]"
+                : isTrailWin || tx.realized_pnl_usd > 0
                 ? "text-[#10B981]"
                 : tx.realized_pnl_usd < 0
                 ? "text-[#EF4444]"

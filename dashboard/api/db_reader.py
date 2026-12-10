@@ -35,7 +35,13 @@ _ALLOWED_TABLES: Set[str] = {
     "brier_tracking",
     "funnel_metrics",
 }
-_CLOSED_STATUSES: Tuple[str, ...] = ("CLOSED_TP", "CLOSED_SL", "CLOSED_MANUAL")
+_CLOSED_STATUSES: Tuple[str, ...] = (
+    "CLOSED_TP",
+    "CLOSED_TP_TRAIL",
+    "CLOSED_BE",
+    "CLOSED_SL",
+    "CLOSED_MANUAL",
+)
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -366,14 +372,29 @@ class ReadOnlyTelemetryReader:
                     if row:
                         eq = f"{row['equity_usd']}:{row['updated_at_utc']}"
                 t_cnt = 0
+                open_sig = ""
                 if "order_id" in trade_cols:
                     row = conn.execute("SELECT COUNT(*) AS c FROM trades").fetchone()
                     t_cnt = int(row["c"]) if row else 0
+                    if "status" in trade_cols and "stop_loss_price" in trade_cols:
+                        stage_expr = (
+                            "COALESCE(ratchet_stage, 0)"
+                            if "ratchet_stage" in trade_cols
+                            else "0"
+                        )
+                        open_rows = conn.execute(
+                            f"SELECT order_id, stop_loss_price, {stage_expr} AS rs "
+                            "FROM trades WHERE status = 'OPEN' ORDER BY order_id ASC"
+                        ).fetchall()
+                        open_sig = ",".join(
+                            f"{r['order_id']}:{r['stop_loss_price']}:{r['rs']}"
+                            for r in open_rows
+                        )
                 v_cnt = 0
                 if "anomaly_id" in verif_cols:
                     row = conn.execute("SELECT COUNT(*) AS c FROM ai_verifications").fetchone()
                     v_cnt = int(row["c"]) if row else 0
-                return f"{eq}|{t_cnt}|{v_cnt}|{last_evt}|{hb_bucket}"
+                return f"{eq}|{t_cnt}|{open_sig}|{v_cnt}|{last_evt}|{hb_bucket}"
             finally:
                 conn.close()
         except Exception:
@@ -411,6 +432,7 @@ class ReadOnlyTelemetryReader:
                     total_closed_trades=0,
                     wins=0,
                     losses=0,
+                    breakevens=0,
                     win_rate_pct=0.0,
                     profit_factor=None,
                     mean_brier_score=None,
@@ -530,6 +552,9 @@ class ReadOnlyTelemetryReader:
                         self._sel(trade_cols, "trailing_be_activated", default_sql="0", prefix="t."),
                         self._sel(trade_cols, "margin_locked_usd", default_sql="0.0", prefix="t."),
                         self._sel(trade_cols, "strategy_type", default_sql="'MOMENTUM_BREAKOUT'", prefix="t."),
+                        self._sel(trade_cols, "initial_stop_loss_price", prefix="t."),
+                        self._sel(trade_cols, "ratchet_stage", default_sql="0", prefix="t."),
+                        self._sel(trade_cols, "runner_peak_price", prefix="t."),
                         tier_expr,
                         mult_expr,
                     ]
@@ -572,6 +597,7 @@ class ReadOnlyTelemetryReader:
                             execution_mode=mode_val or execution_mode,
                             entry_price=_safe_float(row["entry_price"]),
                             stop_loss_price=_safe_float(row["stop_loss_price"]),
+                            initial_stop_loss_price=_safe_opt_float(row["initial_stop_loss_price"]),
                             take_profit_price=_safe_float(row["take_profit_price"]),
                             position_size_usd=round(size_usd, 2),
                             position_size_units=_safe_float(row["position_size_units"]),
@@ -580,6 +606,8 @@ class ReadOnlyTelemetryReader:
                             mfe_pct=round(_safe_float(row["max_favorable_excursion_pct"]), 2),
                             mae_pct=round(_safe_float(row["max_adverse_excursion_pct"]), 2),
                             trailing_be_activated=bool(_safe_int(row["trailing_be_activated"])),
+                            ratchet_stage=_safe_int(row["ratchet_stage"], 0),
+                            runner_peak_price=_safe_opt_float(row["runner_peak_price"]),
                             conviction_tier=str(row["conviction_tier"] or "TIER_2_FULL"),
                             risk_multiplier=_safe_float(row["risk_multiplier"], 1.0),
                             opened_at_utc=str(row["opened_at_utc"] or ""),
@@ -594,8 +622,12 @@ class ReadOnlyTelemetryReader:
             open_positions.sort(key=lambda x: x.opened_at_utc, reverse=True)
 
             # 4. Performance Metrics, Equity Curve, Leaderboards & Strategy Breakdown
+            # Clean W / L / BE accounting:
+            # - CLOSED_TP_TRAIL counts as a Win
+            # - CLOSED_BE is tracked separately and excluded from Win Rate denominator
             wins = 0
             losses = 0
+            breakevens = 0
             gross_profit = 0.0
             gross_loss = 0.0
             sum_closed_pnl = 0.0
@@ -604,11 +636,21 @@ class ReadOnlyTelemetryReader:
             strat_stats: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
             for row in closed_rows:
+                st_val = str(row["status"] or "")
                 pnl = _safe_float(row["realized_pnl_usd"])
                 sum_closed_pnl += pnl
-                if pnl > 0.0:
+                is_be = st_val == "CLOSED_BE"
+                is_win = (not is_be) and (st_val == "CLOSED_TP_TRAIL" or pnl > 0.0)
+                if is_be:
+                    breakevens += 1
+                    if pnl > 0.0:
+                        gross_profit += pnl
+                    elif pnl < 0.0:
+                        gross_loss += abs(pnl)
+                elif is_win:
                     wins += 1
-                    gross_profit += pnl
+                    if pnl > 0.0:
+                        gross_profit += pnl
                 elif pnl < 0.0:
                     losses += 1
                     gross_loss += abs(pnl)
@@ -620,7 +662,8 @@ class ReadOnlyTelemetryReader:
                 mae = _safe_float(row["max_adverse_excursion_pct"])
 
                 entry_px = _safe_float(row["entry_price"])
-                sl_px = _safe_float(row["stop_loss_price"])
+                init_sl_opt = _safe_opt_float(row["initial_stop_loss_price"])
+                sl_px = init_sl_opt if init_sl_opt is not None else _safe_float(row["stop_loss_price"])
                 units = _safe_float(row["position_size_units"])
                 r_dist_usd = abs(entry_px - sl_px) * units
                 r_mult = (pnl / r_dist_usd) if r_dist_usd > 1e-9 else None
@@ -630,6 +673,7 @@ class ReadOnlyTelemetryReader:
                     sym_stats[sk] = {
                         "count": 0,
                         "wins": 0,
+                        "breakevens": 0,
                         "pnl": 0.0,
                         "mfe_sum": 0.0,
                         "mae_sum": 0.0,
@@ -637,7 +681,9 @@ class ReadOnlyTelemetryReader:
                     }
                 sb = sym_stats[sk]
                 sb["count"] += 1
-                if pnl > 0.0:
+                if is_be:
+                    sb["breakevens"] += 1
+                elif is_win:
                     sb["wins"] += 1
                 sb["pnl"] += pnl
                 sb["mfe_sum"] += mfe
@@ -650,21 +696,28 @@ class ReadOnlyTelemetryReader:
                     strat_stats[stk] = {
                         "count": 0,
                         "wins": 0,
+                        "breakevens": 0,
                         "gp": 0.0,
                         "gl": 0.0,
                         "pnl": 0.0,
                     }
                 stb = strat_stats[stk]
                 stb["count"] += 1
-                if pnl > 0.0:
+                if is_be:
+                    stb["breakevens"] += 1
+                elif is_win:
                     stb["wins"] += 1
+                if pnl > 0.0:
                     stb["gp"] += pnl
                 elif pnl < 0.0:
                     stb["gl"] += abs(pnl)
                 stb["pnl"] += pnl
 
             total_closed = len(closed_rows)
-            win_rate_pct = round((wins / total_closed) * 100.0, 2) if total_closed > 0 else 0.0
+            decisive_closed = total_closed - breakevens
+            win_rate_pct = (
+                round((wins / decisive_closed) * 100.0, 2) if decisive_closed > 0 else 0.0
+            )
             if gross_loss > 0.0:
                 profit_factor: Optional[float] = round(gross_profit / gross_loss, 2)
             elif gross_profit > 0.0:
@@ -742,6 +795,7 @@ class ReadOnlyTelemetryReader:
             all_symbol_entries: List[LeaderboardEntry] = []
             for (sym, venue), sb in sym_stats.items():
                 cnt = sb["count"]
+                decisive_sym = cnt - sb["breakevens"]
                 avg_r = (
                     round(sum(sb["r_vals"]) / len(sb["r_vals"]), 3)
                     if sb["r_vals"]
@@ -753,7 +807,12 @@ class ReadOnlyTelemetryReader:
                         venue=venue,
                         trade_count=cnt,
                         wins=sb["wins"],
-                        win_rate_pct=round((sb["wins"] / cnt) * 100.0, 1) if cnt > 0 else 0.0,
+                        breakevens=sb["breakevens"],
+                        win_rate_pct=(
+                            round((sb["wins"] / decisive_sym) * 100.0, 1)
+                            if decisive_sym > 0
+                            else 0.0
+                        ),
                         total_pnl_usd=round(sb["pnl"], 4),
                         avg_r_multiple=avg_r,
                         avg_mfe_pct=round(sb["mfe_sum"] / cnt, 2) if cnt > 0 else 0.0,
@@ -774,9 +833,10 @@ class ReadOnlyTelemetryReader:
             for strat, venue in sorted(all_strat_keys):
                 stb = strat_stats.get(
                     (strat, venue),
-                    {"count": 0, "wins": 0, "gp": 0.0, "gl": 0.0, "pnl": 0.0},
+                    {"count": 0, "wins": 0, "breakevens": 0, "gp": 0.0, "gl": 0.0, "pnl": 0.0},
                 )
                 cnt = stb["count"]
+                decisive_st = cnt - stb["breakevens"]
                 s_pf: Optional[float]
                 if stb["gl"] > 0.0:
                     s_pf = round(stb["gp"] / stb["gl"], 2)
@@ -791,7 +851,12 @@ class ReadOnlyTelemetryReader:
                         trade_count=cnt,
                         open_count=open_count_by_strat.get((strat, venue), 0),
                         wins=stb["wins"],
-                        win_rate_pct=round((stb["wins"] / cnt) * 100.0, 1) if cnt > 0 else 0.0,
+                        breakevens=stb["breakevens"],
+                        win_rate_pct=(
+                            round((stb["wins"] / decisive_st) * 100.0, 1)
+                            if decisive_st > 0
+                            else 0.0
+                        ),
                         profit_factor=s_pf,
                         total_pnl_usd=round(stb["pnl"], 4),
                     )
@@ -883,6 +948,7 @@ class ReadOnlyTelemetryReader:
                         mfe_pct=round(_safe_float(row["max_favorable_excursion_pct"]), 2),
                         mae_pct=round(_safe_float(row["max_adverse_excursion_pct"]), 2),
                         close_reason=str(row["close_reason"]) if row["close_reason"] else None,
+                        ratchet_stage=_safe_int(row["ratchet_stage"], 0),
                         conviction_tier=str(row["conviction_tier"] or "NONE"),
                         opened_at_utc=str(row["opened_at_utc"] or ""),
                         closed_at_utc=str(row["closed_at_utc"]) if row["closed_at_utc"] else None,
@@ -981,6 +1047,7 @@ class ReadOnlyTelemetryReader:
                 total_closed_trades=total_closed,
                 wins=wins,
                 losses=losses,
+                breakevens=breakevens,
                 win_rate_pct=win_rate_pct,
                 profit_factor=profit_factor,
                 mean_brier_score=mean_brier,

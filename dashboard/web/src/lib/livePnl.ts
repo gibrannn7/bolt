@@ -36,7 +36,11 @@ export function computeLivePositionMetrics(
   const unrealizedPnlUsd = priceDelta * units;
   const unrealizedPnlPct = (priceDelta / pos.entry_price) * 100;
 
-  const riskDist = Math.abs(pos.entry_price - pos.stop_loss_price);
+  const initSl =
+    pos.initial_stop_loss_price != null && Number.isFinite(pos.initial_stop_loss_price)
+      ? pos.initial_stop_loss_price
+      : pos.stop_loss_price;
+  const riskDist = Math.abs(pos.entry_price - initSl);
   const rMultiple = riskDist > 0 ? priceDelta / riskDist : null;
 
   const distToTpPct = isLong
@@ -47,20 +51,23 @@ export function computeLivePositionMetrics(
     ? ((mid - pos.stop_loss_price) / mid) * 100
     : ((pos.stop_loss_price - mid) / mid) * 100;
 
-  const slDist = Math.abs(pos.entry_price - pos.stop_loss_price);
+  const barSlAnchor = isLong
+    ? Math.min(initSl, pos.stop_loss_price)
+    : Math.max(initSl, pos.stop_loss_price);
+  const slDist = Math.abs(pos.entry_price - barSlAnchor);
   const tpDist = Math.abs(pos.take_profit_price - pos.entry_price);
   const totalDist = slDist + tpDist;
   const entryPct = totalDist > 0 ? (slDist / totalDist) * 100 : 33.3;
 
   const bracketSpan = isLong
-    ? pos.take_profit_price - pos.stop_loss_price
-    : pos.stop_loss_price - pos.take_profit_price;
+    ? pos.take_profit_price - barSlAnchor
+    : barSlAnchor - pos.take_profit_price;
 
   let rawCursorPct = entryPct;
   if (bracketSpan > 0) {
     rawCursorPct = isLong
-      ? ((mid - pos.stop_loss_price) / bracketSpan) * 100
-      : ((pos.stop_loss_price - mid) / bracketSpan) * 100;
+      ? ((mid - barSlAnchor) / bracketSpan) * 100
+      : ((barSlAnchor - mid) / bracketSpan) * 100;
   }
   const cursorPct = Math.min(100, Math.max(0, rawCursorPct));
 

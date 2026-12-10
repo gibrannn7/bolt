@@ -262,6 +262,8 @@ class TradeRepositoryProtocol(Protocol):
         new_stop_loss: Decimal,
         trailing_be_activated: Optional[bool] = None,
         sl_order_id: Optional[str] = None,
+        ratchet_stage: Optional[int] = None,
+        runner_peak_price: Optional[Decimal] = None,
     ) -> None: ...
 
     async def update_excursions(

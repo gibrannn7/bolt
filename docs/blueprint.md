@@ -1,6 +1,6 @@
 # BOLT: Quantitative Microstructure & Adversarial AI Trading Engine
 
-# Architectural & Execution Blueprint (v2.1.1)
+# Architectural & Execution Blueprint (v2.1.2)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
@@ -38,32 +38,36 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
                                   v
 +-------------------------------------------------------------------+
 | 4-LAYER PRE-GATE-2 COST, PACING & ANTI-SPAM SHIELD ($0 Cost)      |
-| 1. Margin, Open-Symbol & Circuit Breaker Guard (Avail>=$10, < 3)  |
+| 1. Margin, Open-Symbol & Circuit Breaker Guard (Avail>=$10, < 5)  |
+| 1b. PM Entry<=0.65 / R:R>=0.40 Floor + Same-Theme Polymarket Lock |
 | 2. 90m Routine + Hard 30m/Same-Candle Anti-Spam Lock on Breakouts |
-| 3. Top-K Ranking per Scan (Normalized HL & PM Priority Score, K=2)|
-| 4. Adaptive Quota: 3/hr, 30/24h (6 reserve); PM Arb bypasses ($0) |
+| 3. Top-K Ranking per Scan (Normalized HL & PM Priority Score, K=3)|
+| 4. Adaptive Quota: 4/hr, 40/24h (6 reserve); PM Arb bypasses ($0) |
 +-------------------------------------------------------------------+
                                   |
                                   v
 +-------------------------------------------------------------------+
-| GATE 2: DUAL-TRACK AI + EPISODIC MEMORY + EV CONVICTION TIERS     |
+| GATE 2: PARALLEL DUAL-TRACK AI + EPISODIC MEMORY + EV TIERS       |
+| - Parallel Scan Execution: asyncio.gather + Semaphore(3) + QLock  |
 | - POLY_STRUCTURAL_ARB: Deterministic $0-AI bypass (P_win=0.99)    |
 | - Episodic Memory: <= 900 chars of last 5 closed trades injected  |
 | - Explicit CLV: raw_clv_0_to_1 + directional_close_strength_0_to_1|
 | - Step 2A (DeepSeek-V4.1-Flash `deepseek-flash`, <= 2 tools):     |
 |   Track A HL Minefield/Hazard Audit; Track B PM <= 180m Catalyst  |
 | - Step 2B (Gemini Decision-1 Free Tier $0 / deepseek-flash FB):   |
-|   EV tiers (0.5x/1.0x/1.25x), Hard Veto trap>=0.40; NO HL news    |
+|   EV strictly anchored to 2.0R; Hard Veto trap>=0.40; NO HL news  |
 |   freshness veto when catalyst_found==False                       |
 +-------------------------------------------------------------------+
                                   | (Passes Tier 1/2/3 & Veto==False)
                                   v
 +-------------------------------------------------------------------+
-| GATE 3: DYNAMIC CONVICTION RISK ENGINE, TIME-STOP & CIRCUIT BREAKER|
-| - Hyperliquid: 2% base risk * multiplier (0.5x/1.0x/1.25x), 2.4ATR|
-| - Engine A TP 2.0R (+1.80R BE); Engine B min(1.6R,VWAP) (+1.25RBE)|
-| - 18h Stagnation Time-Stop closes HL trades in [-0.30R, +0.40R]   |
-| - Polymarket: Quarter-Kelly (min edge 0.06) + <=5%/leg Arb sizing |
+| GATE 3: RISK ENGINE, 3-STAGE STEPPED RATCHET & HONEST RE-QUOTE    |
+| - Hyperliquid: 2% base risk * multiplier, 2.4ATR SL, 25% margin   |
+| - Engine A: 4.0R TP ceiling; 3-stage ratchet (+1.0/+1.45/+1.85R)  |
+| - Engine B: fixed TP min(1.6R,VWAP); 2-stage ratchet (+0.85/1.25R)|
+| - 18h Stagnation Time-Stop (Stage 2+ runners exempt); CLOSED_BE   |
+| - Polymarket: Risk-based sizing (<=2% risk, <=3% stake), ThemeLock|
+| - Post-Gate-2 Live Re-Quote + Loose Spike Guard & Honest Fill     |
 +-------------------------------------------------------------------+
                                   |
                                   v
@@ -650,3 +654,31 @@ BOLT v2.1.1 operates a strictly read-only real-time pipeline visualizer, perform
 3. **Institutional Swiss-Quant Single-Page UI (`dashboard/web/`):**
    - Built with React 19 + TypeScript + Vite + Tailwind CSS v4 + `lightweight-charts` into a static production bundle served by FastAPI (zero Node.js at runtime; decoupled via `VITE_API_BASE_URL` for optional standalone Vercel hosting).
    - Matte obsidian/graphite execution terminal featuring live Watchlist Ticker Strip (`MarketTickerStrip`, pinning open positions first with adaptive precision and `350ms` directional micro-flashes), Floating Equity (`equity_usd + totalUnrealizedPnl`) + `WS` health indicator in `HeaderBar`, live Mark Price / uPnL / R-multiple / TP-SL distances and smooth GPU-translated Live Mark Cursor along open position `SL <-> Entry <-> TP` range bars, `NEXT SCAN MM:SS` countdown in `DecisionPipeline`, GPU-accelerated SVG laser flow, Replay Last Cycle control, inline Decision Inspector Drawer, baseline equity curve, Top 10 Profit/Loss leaderboard, and minimal `401`/`4401` sessionStorage token unlock gate.
+
+---
+
+## 11. BOLT v2.1.2 -- DYNAMIC 3-STAGE STEPPED RATCHET TP, 5-SLOT CONCURRENCY, PARALLEL GATE 2 & POLYMARKET RISK HYGIENE
+
+BOLT v2.1.2 applies a minimal surgical patch over v2.1.1 without altering Gate 1 quant math (`src/use_cases/gate1_quant_filter.py`), Gate 2 AI verification or `2.0R` EV math (`src/use_cases/gate2_ai_verifier.py`, `src/infrastructure/llm/prompts.py`), or the on-demand WebSocket relay (`dashboard/api/market_relay.py`):
+
+1. **Dynamic 3-Stage Monotonic Stepped Ratchet & Runner (Zero Partial Closes):**
+   - `OrderStatus` adds `CLOSED_BE` and `CLOSED_TP_TRAIL`. Backward-compatible SQLite `ALTER TABLE` migrations add `initial_stop_loss_price TEXT`, `ratchet_stage INTEGER DEFAULT 0`, `runner_peak_price TEXT`, `macro_theme TEXT`, `quote_drift_pct REAL`, and `total_exec_delay_ms INTEGER` to `trades`.
+   - `initial_stop_loss_price` is captured at trade open so `1R = abs(entry_price - initial_stop_loss_price)` remains invariant after SL ratchets.
+   - **Engine A (`MOMENTUM_BREAKOUT`):** Gate 2/3 EV stays anchored strictly to `TP_SL_RATIO=2.0`, while the order's protective upper TP ceiling sits at `RUNNER_MAX_TP_R=4.0`. Monotonic stepped ratchet:
+     - Stage 1 (`>= +1.00R`): lock SL to `entry +/- 0.10R` (`ratchet_stage=1`, `trailing_be_activated=1`).
+     - Stage 2 (`>= +1.45R`): lock SL to `entry +/- 0.70R` (`ratchet_stage=2`).
+     - Stage 3 (`>= +1.85R`): floor at `entry +/- 1.35R`, track `runner_peak_price`, and trail monotonically behind peak by `0.50R` (`ratchet_stage=3`). In `LIVE`/`SEMI_AUTO`, replaces the exchange SL trigger order on material improvement via `precision.py` rounding.
+   - **Engine B (`MEAN_REVERSION_SQUEEZE`):** Preserves fixed TP at closer of `1.6R` or `daily_vwap_price`, with 2-stage ratchet (`>= +0.85R -> +0.10R`, `>= +1.25R -> +0.65R`).
+   - **Exit Classification, Brier & Circuit Breaker Hygiene:** Stage 1 stop-outs settle as `CLOSED_BE` (`TRAILING_BE_HIT`), leaving `brier_tracking.actual_outcome = NULL` (no failure penalty) and excluded from Gate 3 Rule 1 consecutive-loss streaks. Profitable Stage 2/3 stop-outs settle as `CLOSED_TP_TRAIL` (`TRAILING_PROFIT_LOCK_HIT`, Brier `actual_outcome = 1`). Active Stage 2/3 runners (`ratchet_stage >= 2`) are exempt from `HL_MAX_HOLD_HOURS_STAGNANT`.
+2. **5-Slot Concurrency ("Beast Capacity"):**
+   - Defaults upgraded to `MAX_CONCURRENT_OPEN_POSITIONS=5`, `MAX_MARGIN_ALLOCATION_PER_TRADE_PCT=0.25`, `MAX_GATE2_CALLS_PER_SCAN=3`, `MAX_HOURLY_AI_CALLS=4`, and `MAX_DAILY_AI_CALLS=40` (supporting 3 concurrent Hyperliquid + 2 concurrent Polymarket slots within the 70/30 capital split without Layer 1 margin starvation). All hardcoded 3-slot assumptions are removed in favor of `settings.max_concurrent_open_positions`.
+3. **Surgical Polymarket Risk Hygiene:**
+   - Preserves the wide `-75%` binary SL (`0.25 * entry_price`) while bounding stake by dollar risk: `stake_usd = min(quarter_kelly_usd, (0.02 * equity) / sl_distance_pct, 0.03 * equity)` respecting `POLYMARKET_MIN_SHARES=5.0`.
+   - Light Pre-Gate-2 (`$0` AI) & Gate 3 sanity floor rejects `entry_price > PM_MAX_ENTRY_PRICE (0.65)` or implied R:R `< PM_MIN_RR_RATIO (0.40)`.
+   - Same-Theme Polymarket Lock extracts normalized `macro_theme` (`BTC`, `ETH`, `SOL`, `MACRO_FED`, etc. or fallback market slug) and allows max 1 active Polymarket position per theme without restricting Hyperliquid positions.
+4. **Parallel Gate 2 & Honest Paper Fill:**
+   - `main.py` runs batch shield and atomic paid-quota reservation under `self._quota_lock`, evaluates surviving candidates in parallel via `asyncio.gather` bounded by `asyncio.Semaphore(3)`, and serializes Gate 3 + execution under `self._funnel_lock`.
+   - Immediately after Gate 2 approval, fetches a fresh live quote (`execution_quote_price`), aborts with `STALE_PRICE_ABORT` only on extreme spikes (HL adverse drift `> max(0.75 * sl_pct, 1.5%)`; PM adverse move `> 0.05` or `> 0.65`), and in `PAPER` mode fills at the fresh quote (+ slippage model), rebases SL/TP around the actual fill price, and persists `quote_drift_pct` and `total_exec_delay_ms`.
+5. **Read-Only Dashboard Compatibility (`dashboard/api/`, `dashboard/web/`):**
+   - `CLOSED_TP_TRAIL` counts as a Win; `CLOSED_BE` is excluded from the Win Rate denominator (`W / L / BE` accounting).
+   - Open position cards display `ratchet_stage` badges (`S1 BE LOCK`, `S2 LOCK`, `S3 RUNNER` + peak), anchor range-bar and live R-multiple geometry to invariant `initial_stop_loss_price`, and render active ratcheted SL hairlines without disturbing the 500ms WS relay or 192m RAM envelope.

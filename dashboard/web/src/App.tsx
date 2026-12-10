@@ -206,7 +206,7 @@ export const App: React.FC = () => {
       <div className="min-h-screen bg-[#0A0C0F] text-[#E6EDF3] flex items-center justify-center p-4">
         <div className="w-full max-w-md bg-[#111419] border border-[#222832] rounded-[3px] p-5 space-y-2 font-mono text-xs">
           <div className="text-[#10B981] font-semibold tracking-wider">
-            BOLT // v2.1.1 TELEMETRY
+            BOLT // v2.1.2 TELEMETRY
           </div>
           {loadError ? (
             <div className="text-[#EF4444]">
@@ -298,7 +298,7 @@ export const App: React.FC = () => {
       <footer className="border-t border-[#222832] bg-[#111419] px-3 sm:px-5 py-2">
         <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[#484F58] tabular-nums">
           <span>
-            BOLT v2.1.1 // READ-ONLY TELEMETRY SIDECAR // SCHEMA v{snapshot.schema_version}
+            BOLT v2.1.2 // READ-ONLY TELEMETRY SIDECAR // SCHEMA v{snapshot.schema_version}
           </span>
           <span>SNAPSHOT UTC: {snapshot.generated_at_utc}</span>
         </div>

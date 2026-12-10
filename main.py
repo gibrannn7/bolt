@@ -5,7 +5,7 @@ from logging.handlers import RotatingFileHandler
 import signal
 import time
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -23,7 +23,8 @@ from src.domain.dtos import (
     RiskStateDTO,
     TradeRecordDTO,
 )
-from src.domain.enums import ExecutionMode, VenueType
+from src.domain.enums import ExecutionMode, SignalDirection, StrategyType, VenueType
+from src.domain.precision import round_hyperliquid_price, round_polymarket_price
 from src.infrastructure.db.audit_exporter import export_audit_report_csv
 from src.infrastructure.db.repositories import (
     AIVerificationRepository,
@@ -128,6 +129,8 @@ class BoltEngineOrchestrator:
         self._initialized: bool = False
         self._shutdown_done: bool = False
         self._funnel_lock = asyncio.Lock()
+        self._quota_lock = asyncio.Lock()
+        self._gate2_semaphore = asyncio.Semaphore(3)
         self._latest_live_prices: Dict[str, Decimal] = {}
         self._latest_pm_token_prices: Dict[str, Decimal] = {}
         self._empty_reconcile_ticks: int = 0
@@ -202,8 +205,11 @@ class BoltEngineOrchestrator:
             hl_sl_atr_multiplier=self.settings.hl_sl_atr_multiplier,
             tp_sl_ratio=self.settings.tp_sl_ratio,
             tp_sl_ratio_mean_rev=self.settings.tp_sl_ratio_mean_rev,
+            runner_max_tp_r=self.settings.runner_max_tp_r,
             trailing_be_multiplier=self.settings.trailing_be_multiplier,
             trailing_be_multiplier_mean_rev=self.settings.trailing_be_multiplier_mean_rev,
+            pm_max_entry_price=self.settings.pm_max_entry_price,
+            pm_min_rr_ratio=self.settings.pm_min_rr_ratio,
             telemetry_bus=self.telemetry_bus,
         )
         self.portfolio = PortfolioManager(
@@ -470,26 +476,319 @@ class BoltEngineOrchestrator:
             )
         return None
 
+    async def _apply_live_requote_and_spike_guard(
+        self,
+        anomaly: MarketAnomalyDTO,
+        order: ApprovedOrderDTO,
+        started_monotonic: float,
+    ) -> Optional[ApprovedOrderDTO]:
+        """
+        BOLT v2.1.2 Post-Gate-2 Live Re-Quote, Loose Flash-Spike Guard & Honest Paper Fill:
+        - Fetches fresh `execution_quote_price` immediately after Gate 2 approval.
+        - Aborts with `STALE_PRICE_ABORT` ONLY on extreme adverse flash spikes:
+          * Hyperliquid: adverse drift > max(0.75 * init_sl_distance_pct, 0.015)
+          * Polymarket: adverse price move > $0.05 (5 cents) OR live > PM_MAX_ENTRY_PRICE (0.65)
+        - In PAPER mode, rebases entry_price_limit, stop_loss_price, take_profit_price,
+          and notional around the fresh execution quote (+ existing slippage model) and
+          records `quote_drift_pct` and `total_exec_delay_ms`.
+        """
+        total_delay_ms = max(0, int(round((time.monotonic() - started_monotonic) * 1000.0)))
+
+        # Mode 1 POLY_STRUCTURAL_ARB uses paired YES+NO combined ask (0ms bypass)
+        if order.strategy_type == StrategyType.POLY_STRUCTURAL_ARB:
+            return order.model_copy(
+                update={
+                    "quote_drift_pct": 0.0,
+                    "total_exec_delay_ms": total_delay_ms,
+                }
+            )
+
+        live_quote = await self.fetch_live_price_for_order(order)
+        if live_quote is None or not live_quote.is_finite() or live_quote <= Decimal("0"):
+            return order.model_copy(
+                update={
+                    "quote_drift_pct": 0.0,
+                    "total_exec_delay_ms": total_delay_ms,
+                }
+            )
+
+        ref_px = order.entry_price_limit
+        if ref_px <= Decimal("0"):
+            return None
+
+        if order.venue == VenueType.HYPERLIQUID:
+            is_long = order.direction == SignalDirection.LONG
+            init_sl_dist = abs(order.entry_price_limit - order.stop_loss_price)
+            init_sl_dist_pct = init_sl_dist / ref_px
+            adverse_move = (live_quote - ref_px) if is_long else (ref_px - live_quote)
+            signed_drift_ratio = adverse_move / ref_px
+            adverse_drift_ratio = max(Decimal("0"), signed_drift_ratio)
+            quote_drift_pct = round(float(signed_drift_ratio) * 100.0, 4)
+
+            max_adverse_ratio = max(
+                self.settings.max_chase_drift_r * init_sl_dist_pct,
+                self.settings.max_chase_drift_pct,
+            )
+            if adverse_drift_ratio > max_adverse_ratio:
+                logger.warning(
+                    "[VETO] STALE_PRICE_ABORT on HYPERLIQUID %s: adverse_drift=%.2f%% > max=%.2f%% "
+                    "(anomaly_px=%s, live_px=%s, delay_ms=%d)",
+                    order.symbol_or_market_id,
+                    float(adverse_drift_ratio) * 100.0,
+                    float(max_adverse_ratio) * 100.0,
+                    ref_px,
+                    live_quote,
+                    total_delay_ms,
+                )
+                self.telemetry_bus.emit(
+                    venue=order.venue.value,
+                    symbol=order.symbol_or_market_id,
+                    strategy=order.strategy_type.value,
+                    stage="EXECUTION",
+                    outcome="DROP",
+                    direction=order.direction.value,
+                    reason=(
+                        f"STALE_PRICE_ABORT: adverse drift {float(adverse_drift_ratio) * 100.0:.2f}% "
+                        f"> {float(max_adverse_ratio) * 100.0:.2f}%"
+                    ),
+                    metrics={
+                        "anomaly_price": ref_px,
+                        "execution_quote_price": live_quote,
+                        "quote_drift_pct": quote_drift_pct,
+                        "total_exec_delay_ms": total_delay_ms,
+                    },
+                )
+                return None
+
+            if self.settings.execution_mode == ExecutionMode.PAPER:
+                sz_dec = order.sz_decimals if order.sz_decimals is not None else 2
+                fill_px = round_hyperliquid_price(live_quote, sz_decimals=sz_dec)
+                delta_sl = abs(order.entry_price_limit - order.stop_loss_price)
+                delta_tp = abs(order.take_profit_price - order.entry_price_limit)
+                if is_long:
+                    new_sl_raw = fill_px - delta_sl
+                    new_tp_raw = fill_px + delta_tp
+                    if (
+                        order.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+                        and anomaly.daily_vwap_price is not None
+                        and anomaly.daily_vwap_price.is_finite()
+                        and anomaly.daily_vwap_price > fill_px
+                    ):
+                        new_tp_raw = min(new_tp_raw, anomaly.daily_vwap_price)
+                    if new_sl_raw <= Decimal("0"):
+                        return None
+                else:
+                    new_sl_raw = fill_px + delta_sl
+                    new_tp_raw = fill_px - delta_tp
+                    if new_tp_raw <= Decimal("0"):
+                        new_tp_raw = max(
+                            fill_px * Decimal("0.01"),
+                            fill_px - (self.settings.tp_sl_ratio * delta_sl),
+                        )
+                    if (
+                        order.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+                        and anomaly.daily_vwap_price is not None
+                        and anomaly.daily_vwap_price.is_finite()
+                        and Decimal("0") < anomaly.daily_vwap_price < fill_px
+                    ):
+                        new_tp_raw = max(new_tp_raw, anomaly.daily_vwap_price)
+                    if new_tp_raw <= Decimal("0"):
+                        return None
+
+                new_sl = round_hyperliquid_price(new_sl_raw, sz_decimals=sz_dec)
+                new_tp = round_hyperliquid_price(new_tp_raw, sz_decimals=sz_dec)
+                if is_long and not (Decimal("0") < new_sl < fill_px < new_tp):
+                    return None
+                if (not is_long) and not (Decimal("0") < new_tp < fill_px < new_sl):
+                    return None
+
+                new_notional = (order.position_size_units * fill_px).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                new_risk = (order.position_size_units * abs(fill_px - new_sl)).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                return order.model_copy(
+                    update={
+                        "entry_price_limit": fill_px,
+                        "stop_loss_price": new_sl,
+                        "take_profit_price": new_tp,
+                        "position_size_usd": new_notional,
+                        "risk_amount_usd": new_risk,
+                        "quote_drift_pct": quote_drift_pct,
+                        "total_exec_delay_ms": total_delay_ms,
+                    }
+                )
+
+            return order.model_copy(
+                update={
+                    "quote_drift_pct": quote_drift_pct,
+                    "total_exec_delay_ms": total_delay_ms,
+                }
+            )
+
+        if order.venue == VenueType.POLYMARKET:
+            adverse_diff = live_quote - ref_px
+            quote_drift_pct = round(float(adverse_diff / ref_px) * 100.0, 4)
+            if (
+                adverse_diff > self.settings.pm_max_chase_drift
+                or live_quote > self.settings.pm_max_entry_price
+            ):
+                logger.warning(
+                    "[VETO] STALE_PRICE_ABORT on POLYMARKET %s: live=%s vs ref=%s "
+                    "(diff=%+.4f, max_drift=%s, max_entry=%s, delay_ms=%d)",
+                    order.symbol_or_market_id,
+                    live_quote,
+                    ref_px,
+                    adverse_diff,
+                    self.settings.pm_max_chase_drift,
+                    self.settings.pm_max_entry_price,
+                    total_delay_ms,
+                )
+                self.telemetry_bus.emit(
+                    venue=order.venue.value,
+                    symbol=order.symbol_or_market_id,
+                    strategy=order.strategy_type.value,
+                    stage="EXECUTION",
+                    outcome="DROP",
+                    direction=order.direction.value,
+                    reason=(
+                        f"STALE_PRICE_ABORT: PM live={live_quote} vs ref={ref_px} "
+                        f"(diff={adverse_diff:+.4f})"
+                    ),
+                    metrics={
+                        "anomaly_price": ref_px,
+                        "execution_quote_price": live_quote,
+                        "quote_drift_pct": quote_drift_pct,
+                        "total_exec_delay_ms": total_delay_ms,
+                    },
+                )
+                return None
+
+            if self.settings.execution_mode == ExecutionMode.PAPER:
+                tick = order.tick_size
+                fill_px = round_polymarket_price(
+                    live_quote, tick_size=tick, rounding=ROUND_DOWN
+                )
+                new_sl = round_polymarket_price(
+                    max(tick, fill_px * Decimal("0.25")),
+                    tick_size=tick,
+                    rounding=ROUND_DOWN,
+                )
+                if new_sl >= fill_px:
+                    new_sl = max(tick, fill_px - tick)
+                new_tp = order.take_profit_price
+                if new_tp <= fill_px:
+                    new_tp = round_polymarket_price(
+                        min(Decimal("0.98"), fill_px + tick),
+                        tick_size=tick,
+                        rounding=ROUND_DOWN,
+                    )
+                new_notional = (order.position_size_units * fill_px).quantize(
+                    Decimal("0.01"), rounding=ROUND_DOWN
+                )
+                new_risk = ((fill_px - new_sl) * order.position_size_units).quantize(
+                    Decimal("0.01"), rounding=ROUND_DOWN
+                )
+                return order.model_copy(
+                    update={
+                        "entry_price_limit": fill_px,
+                        "stop_loss_price": new_sl,
+                        "take_profit_price": new_tp,
+                        "position_size_usd": new_notional,
+                        "risk_amount_usd": new_risk,
+                        "quote_drift_pct": quote_drift_pct,
+                        "total_exec_delay_ms": total_delay_ms,
+                    }
+                )
+
+            return order.model_copy(
+                update={
+                    "quote_drift_pct": quote_drift_pct,
+                    "total_exec_delay_ms": total_delay_ms,
+                }
+            )
+
+        return order.model_copy(
+            update={
+                "quote_drift_pct": 0.0,
+                "total_exec_delay_ms": total_delay_ms,
+            }
+        )
+
+    async def _finalize_post_gate2_execution(
+        self,
+        anomaly: MarketAnomalyDTO,
+        verification: AIVerificationResultDTO,
+        started_monotonic: float,
+        account_equity_usd: Optional[Decimal] = None,
+    ) -> Optional[ApprovedOrderDTO]:
+        approved_order = await self.gate3.evaluate_and_size(
+            anomaly=anomaly,
+            verification=verification,
+            account_equity_usd=account_equity_usd,
+        )
+        if approved_order is None:
+            return None
+
+        final_order = await self._apply_live_requote_and_spike_guard(
+            anomaly=anomaly,
+            order=approved_order,
+            started_monotonic=started_monotonic,
+        )
+        if final_order is None:
+            return None
+
+        if self.settings.execution_mode == ExecutionMode.SEMI_AUTO:
+            await self.telegram_c2.queue_semi_auto_order(
+                anomaly=anomaly,
+                verification=verification,
+                order=final_order,
+            )
+        else:
+            await self.portfolio.execute_approved_order(
+                order=final_order,
+                verification=verification,
+            )
+            await self._record_funnel_metrics(
+                now_utc=anomaly.timestamp_utc,
+                trades_opened=1,
+            )
+        return final_order
+
     async def process_anomaly_through_funnel(
         self,
         anomaly: MarketAnomalyDTO,
         account_equity_usd: Optional[Decimal] = None,
         bypass_pre_gate2_shield: bool = False,
     ) -> Optional[ApprovedOrderDTO]:
+        started_mono = time.monotonic()
         if not bypass_pre_gate2_shield:
-            allowed = await self.portfolio.filter_anomalies_pre_gate2(
-                anomalies=[anomaly],
-                risk_engine=self.gate3,
-                now_utc=anomaly.timestamp_utc,
-            )
-            if not allowed:
-                await self._record_funnel_metrics(
+            async with self._quota_lock:
+                allowed = await self.portfolio.filter_anomalies_pre_gate2(
+                    anomalies=[anomaly],
+                    risk_engine=self.gate3,
                     now_utc=anomaly.timestamp_utc,
-                    pre_gate2_shield_blocked=1,
                 )
-                return None
+                if not allowed:
+                    await self._record_funnel_metrics(
+                        now_utc=anomaly.timestamp_utc,
+                        pre_gate2_shield_blocked=1,
+                    )
+                    return None
+                if (
+                    anomaly.strategy_type != StrategyType.POLY_STRUCTURAL_ARB
+                    and not self.gate2.is_fallback_quant_only_mode()
+                ):
+                    await self.anomaly_repo.save_anomaly(anomaly, passed_gate2=False)
+                    await self.verification_repo.record_evaluation_attempt(
+                        anomaly.anomaly_id,
+                        is_paid_call=True,
+                        evaluated_at_utc=anomaly.timestamp_utc,
+                    )
 
-        verification, passed_gate2 = await self.gate2.verify_anomaly(anomaly)
+        async with self._gate2_semaphore:
+            verification, passed_gate2 = await self.gate2.verify_anomaly(anomaly)
         if not passed_gate2:
             await self._record_funnel_metrics(
                 now_utc=anomaly.timestamp_utc,
@@ -502,30 +801,12 @@ class BoltEngineOrchestrator:
             gate2_approved=1,
         )
 
-        approved_order = await self.gate3.evaluate_and_size(
+        return await self._finalize_post_gate2_execution(
             anomaly=anomaly,
             verification=verification,
+            started_monotonic=started_mono,
             account_equity_usd=account_equity_usd,
         )
-        if approved_order is None:
-            return None
-
-        if self.settings.execution_mode == ExecutionMode.SEMI_AUTO:
-            await self.telegram_c2.queue_semi_auto_order(
-                anomaly=anomaly,
-                verification=verification,
-                order=approved_order,
-            )
-        else:
-            await self.portfolio.execute_approved_order(
-                order=approved_order,
-                verification=verification,
-            )
-            await self._record_funnel_metrics(
-                now_utc=anomaly.timestamp_utc,
-                trades_opened=1,
-            )
-        return approved_order
 
     async def process_anomalies_batch(
         self,
@@ -533,8 +814,11 @@ class BoltEngineOrchestrator:
     ) -> list[ApprovedOrderDTO]:
         if not anomalies:
             return []
-        async with self._funnel_lock:
-            batch_now_utc = anomalies[0].timestamp_utc
+
+        batch_now_utc = anomalies[0].timestamp_utc
+
+        # Stage 1: Atomic Pre-Gate-2 Cost Shield & quota reservation under self._quota_lock
+        async with self._quota_lock:
             shielded = await self.portfolio.filter_anomalies_pre_gate2(
                 anomalies=anomalies,
                 risk_engine=self.gate3,
@@ -546,14 +830,67 @@ class BoltEngineOrchestrator:
                     now_utc=batch_now_utc,
                     pre_gate2_shield_blocked=blocked_count,
                 )
-            approved_orders: list[ApprovedOrderDTO] = []
-            for idx, anomaly in enumerate(shielded):
-                order = await self.process_anomaly_through_funnel(
-                    anomaly, bypass_pre_gate2_shield=(idx == 0)
+            is_paid_mode = not self.gate2.is_fallback_quant_only_mode()
+            for anom in shielded:
+                if (
+                    is_paid_mode
+                    and anom.strategy_type != StrategyType.POLY_STRUCTURAL_ARB
+                ):
+                    await self.anomaly_repo.save_anomaly(anom, passed_gate2=False)
+                    await self.verification_repo.record_evaluation_attempt(
+                        anom.anomaly_id,
+                        is_paid_call=True,
+                        evaluated_at_utc=anom.timestamp_utc,
+                    )
+
+        if not shielded:
+            return []
+
+        # Stage 2: Parallel Gate 2 evaluation bounded by asyncio.Semaphore(3)
+        async def _eval_single_gate2(
+            anom: MarketAnomalyDTO,
+        ) -> Tuple[MarketAnomalyDTO, AIVerificationResultDTO, bool, float]:
+            t_start = time.monotonic()
+            async with self._gate2_semaphore:
+                verif, passed = await self.gate2.verify_anomaly(anom)
+                return anom, verif, passed, t_start
+
+        raw_results = await asyncio.gather(
+            *[_eval_single_gate2(anom) for anom in shielded],
+            return_exceptions=True,
+        )
+
+        # Stage 3: Serialized Gate 3, Live Re-Quote & Execution under self._funnel_lock
+        approved_orders: list[ApprovedOrderDTO] = []
+        for idx, res in enumerate(raw_results):
+            if isinstance(res, BaseException):
+                logger.error(
+                    "[ERROR] Parallel Gate 2 evaluation failed for %s: %s",
+                    shielded[idx].symbol_or_market_id,
+                    res,
+                )
+                continue
+            anom, verif, passed_gate2, t_start = res
+            if not passed_gate2:
+                await self._record_funnel_metrics(
+                    now_utc=anom.timestamp_utc,
+                    gate2_vetoed=1,
+                )
+                continue
+            await self._record_funnel_metrics(
+                now_utc=anom.timestamp_utc,
+                gate2_approved=1,
+            )
+            async with self._funnel_lock:
+                order = await self._finalize_post_gate2_execution(
+                    anomaly=anom,
+                    verification=verif,
+                    started_monotonic=t_start,
                 )
                 if order is not None:
                     approved_orders.append(order)
-            return approved_orders
+
+        return approved_orders
 
     async def run_single_scan_cycle(self) -> int:
         hl_anomalies = await self.gate1.scan_hyperliquid()

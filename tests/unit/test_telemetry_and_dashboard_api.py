@@ -711,39 +711,61 @@ async def test_engine_pipeline_emits_telemetry_events_end_to_end(tmp_path: Path)
         LOGS_DIR=str(tmp_path / "logs"),
         DEEPSEEK_API_KEY="MOCK",
     )
+    def _hl_quote_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {"universe": [{"name": "SOL", "szDecimals": 2, "maxLeverage": 20}]},
+                [
+                    {
+                        "dayNtlVlm": "50000000",
+                        "funding": "0.00001",
+                        "openInterest": "100000",
+                        "markPx": "100.00",
+                        "midPx": "100.00",
+                        "oraclePx": "100.00",
+                        "prevDayPx": "99.00",
+                    }
+                ],
+            ],
+        )
+
     orch = BoltEngineOrchestrator(settings=settings)
     await orch.initialize()
     try:
-        now = datetime.now(timezone.utc)
-        anom = MarketAnomalyDTO(
-            anomaly_id="anom-e2e-tel-1",
-            timestamp_utc=now,
-            venue=VenueType.HYPERLIQUID,
-            symbol_or_market_id="SOL",
-            asset_name_or_question="SOL Hyperliquid Perpetuals",
-            sz_decimals=2,
-            current_price=Decimal("100.00"),
-            rvol_ratio=3.1,
-            oi_delta_1h_pct=0.05,
-            atr_14=Decimal("2.00"),
-            bid_ask_spread=Decimal("0.01"),
-            proposed_direction=SignalDirection.LONG,
-            strategy_type=StrategyType.MOMENTUM_BREAKOUT,
-            quant_composite_score=Decimal("84.0"),
-        )
-        passed_shield = await orch.portfolio.filter_anomalies_pre_gate2(
-            [anom], risk_engine=orch.gate3, now_utc=now
-        )
-        assert len(passed_shield) == 1
-        order = await orch.process_anomaly_through_funnel(passed_shield[0])
-        assert order is not None
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_hl_quote_handler)) as hl_http:
+            orch.hl_client._client = hl_http
+            orch.hl_client._external_client = True
+            now = datetime.now(timezone.utc)
+            anom = MarketAnomalyDTO(
+                anomaly_id="anom-e2e-tel-1",
+                timestamp_utc=now,
+                venue=VenueType.HYPERLIQUID,
+                symbol_or_market_id="SOL",
+                asset_name_or_question="SOL Hyperliquid Perpetuals",
+                sz_decimals=2,
+                current_price=Decimal("100.00"),
+                rvol_ratio=3.1,
+                oi_delta_1h_pct=0.05,
+                atr_14=Decimal("2.00"),
+                bid_ask_spread=Decimal("0.01"),
+                proposed_direction=SignalDirection.LONG,
+                strategy_type=StrategyType.MOMENTUM_BREAKOUT,
+                quant_composite_score=Decimal("84.0"),
+            )
+            passed_shield = await orch.portfolio.filter_anomalies_pre_gate2(
+                [anom], risk_engine=orch.gate3, now_utc=now
+            )
+            assert len(passed_shield) == 1
+            order = await orch.process_anomaly_through_funnel(passed_shield[0])
+            assert order is not None
 
-        # Close trade at TP ($109.60)
-        closed = await orch.portfolio.reconcile_open_positions(
-            live_prices={"SOL": Decimal("110.00")},
-            now_utc=now + timedelta(minutes=15),
-        )
-        assert len(closed) == 1
+            # Close trade at 4.0R TP ceiling ($119.20)
+            closed = await orch.portfolio.reconcile_open_positions(
+                live_prices={"SOL": Decimal("120.00")},
+                now_utc=now + timedelta(minutes=15),
+            )
+            assert len(closed) == 1
     finally:
         await orch.shutdown()
 

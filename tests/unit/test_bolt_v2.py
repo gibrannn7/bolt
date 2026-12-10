@@ -370,7 +370,7 @@ def test_v20_ev_conviction_tiers_and_gate3_dynamic_risk_sizing() -> None:
         current_price=Decimal("100.00"),
         rvol_ratio=2.6,
         oi_delta_1h_pct=0.04,
-        atr_14=Decimal("2.00"),  # Delta SL = 1.8 * 2.00 = 3.60 -> clean sizing well above $10 floor
+        atr_14=Decimal("2.50"),  # Delta SL = 2.4 * 2.50 = 6.00 -> unconstrained Tier 3 ($25 risk = $416 notional <= $500 25% margin cap)
         bid_ask_spread=Decimal("0.01"),
         proposed_direction=SignalDirection.LONG,
     )

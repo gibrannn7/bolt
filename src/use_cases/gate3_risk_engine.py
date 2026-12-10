@@ -1,9 +1,10 @@
 import logging
 import math
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
-from typing import Any, Callable, Coroutine, Optional, Sequence
+from typing import Any, Callable, Coroutine, Optional, Sequence, Tuple
 
 from src.domain.dtos import (
     AIVerificationResultDTO,
@@ -13,7 +14,7 @@ from src.domain.dtos import (
     RiskStateDTO,
     TradeRecordDTO,
 )
-from src.domain.enums import SignalDirection, StrategyType, VenueType
+from src.domain.enums import OrderStatus, SignalDirection, StrategyType, VenueType
 from src.domain.interfaces import (
     AccountLedgerRepositoryProtocol,
     RiskStateRepositoryProtocol,
@@ -29,6 +30,53 @@ from src.domain.precision import (
 from src.use_cases.gate2_ai_verifier import Gate2AIVerifier
 
 logger = logging.getLogger(__name__)
+
+_PM_THEME_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("BTC", re.compile(r"\b(?:btc|bitcoin)\b", re.IGNORECASE)),
+    ("ETH", re.compile(r"\b(?:eth|ethereum|ether)\b", re.IGNORECASE)),
+    ("SOL", re.compile(r"\b(?:sol|solana)\b", re.IGNORECASE)),
+    ("XRP", re.compile(r"\b(?:xrp|ripple)\b", re.IGNORECASE)),
+    ("DOGE", re.compile(r"\b(?:doge|dogecoin)\b", re.IGNORECASE)),
+    ("SUI", re.compile(r"\b(?:sui)\b", re.IGNORECASE)),
+    ("HYPE", re.compile(r"\b(?:hype|hyperliquid)\b", re.IGNORECASE)),
+    ("ADA", re.compile(r"\b(?:ada|cardano)\b", re.IGNORECASE)),
+    ("AVAX", re.compile(r"\b(?:avax|avalanche)\b", re.IGNORECASE)),
+    ("BNB", re.compile(r"\b(?:bnb|binance)\b", re.IGNORECASE)),
+    ("LINK", re.compile(r"\b(?:chainlink)\b", re.IGNORECASE)),
+    (
+        "MACRO_FED",
+        re.compile(
+            r"\b(?:fed|fomc|powell|federal\s+reserve|interest\s+rate|rate\s+cut|rate\s+hike|bps\s+cut|bps\s+hike)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("MACRO_CPI", re.compile(r"\b(?:cpi|inflation|pce|ppi)\b", re.IGNORECASE)),
+    ("MACRO_JOBS", re.compile(r"\b(?:nonfarm|payroll|unemployment|jobless|nfp)\b", re.IGNORECASE)),
+    ("MACRO_GDP", re.compile(r"\b(?:gdp|recession)\b", re.IGNORECASE)),
+    ("MACRO_TARIFF", re.compile(r"\b(?:tariff|trade\s+war)\b", re.IGNORECASE)),
+    ("MACRO_SEC", re.compile(r"\b(?:sec|spot\s+etf|etf\s+approv)\b", re.IGNORECASE)),
+    ("MACRO_OIL", re.compile(r"\b(?:crude\s+oil|wti|brent|opec)\b", re.IGNORECASE)),
+    ("MACRO_GOLD", re.compile(r"\b(?:gold\s+price|xau)\b", re.IGNORECASE)),
+)
+
+
+def extract_polymarket_macro_theme(
+    question: str,
+    symbol_or_market_id: str = "",
+) -> str:
+    """
+    Extracts a normalized macro theme from a Polymarket question (e.g., BTC, ETH, SOL,
+    MACRO_FED, MACRO_CPI) with deterministic slug/market_id fallback so BOLT enforces
+    at most 1 active Polymarket position per correlated theme.
+    """
+    text = (question or "").strip()
+    if text:
+        for theme, pattern in _PM_THEME_PATTERNS:
+            if pattern.search(text):
+                return theme
+    fallback_raw = (symbol_or_market_id or text).strip().upper()
+    slug = re.sub(r"[^A-Z0-9]+", "_", fallback_raw).strip("_")
+    return f"MKT_{slug}" if slug else "MKT_UNKNOWN"
 
 
 class Gate3RiskEngine:
@@ -50,11 +98,12 @@ class Gate3RiskEngine:
 
     RISK_PER_TRADE_PCT: Decimal = Decimal("0.02")
     MAX_FLOOR_SCALED_RISK_PCT: Decimal = Decimal("0.03")
-    MAX_MARGIN_ALLOCATION_PER_TRADE_PCT: Decimal = Decimal("0.35")
-    MAX_CONCURRENT_OPEN_POSITIONS: int = 3
+    MAX_MARGIN_ALLOCATION_PER_TRADE_PCT: Decimal = Decimal("0.25")
+    MAX_CONCURRENT_OPEN_POSITIONS: int = 5
     ATR_STOP_MULTIPLIER: Decimal = Decimal("2.4")
     TP_SL_RATIO: Decimal = Decimal("2.0")
     TP_SL_RATIO_MEAN_REV: Decimal = Decimal("1.6")
+    RUNNER_MAX_TP_R: Decimal = Decimal("4.0")
     TP_R_MULTIPLIER: Decimal = Decimal("2.0")
     TRAILING_BE_MULTIPLIER: Decimal = Decimal("1.80")
     TRAILING_BE_MULTIPLIER_MEAN_REV: Decimal = Decimal("1.25")
@@ -66,6 +115,10 @@ class Gate3RiskEngine:
     MAX_PM_ARB_COMBINED_ASK: Decimal = Decimal("0.985")
     KELLY_FRACTION: Decimal = Decimal("0.25")
     MAX_POLYMARKET_BANKROLL_PCT: Decimal = Decimal("0.05")
+    MAX_POLYMARKET_STAKE_PCT: Decimal = Decimal("0.03")
+    MAX_POLYMARKET_RISK_PCT: Decimal = Decimal("0.02")
+    PM_MAX_ENTRY_PRICE: Decimal = Decimal("0.65")
+    PM_MIN_RR_RATIO: Decimal = Decimal("0.40")
     POLYMARKET_MIN_ORDER_USD: Decimal = Decimal("1.00")
 
     MAX_CONSECUTIVE_LOSSES: int = 3
@@ -81,15 +134,18 @@ class Gate3RiskEngine:
         hl_min_order_usd: Decimal = Decimal("10.00"),
         polymarket_min_shares: Decimal = Decimal("5.0"),
         polymarket_min_edge: Optional[float | Decimal] = None,
-        max_margin_allocation_per_trade_pct: Decimal = Decimal("0.35"),
-        max_concurrent_open_positions: int = 3,
+        max_margin_allocation_per_trade_pct: Decimal = Decimal("0.25"),
+        max_concurrent_open_positions: int = 5,
         hyperliquid_allocation_pct: Decimal = Decimal("0.70"),
         polymarket_allocation_pct: Decimal = Decimal("0.30"),
         hl_sl_atr_multiplier: Optional[Decimal] = None,
         tp_sl_ratio: Optional[Decimal] = None,
         tp_sl_ratio_mean_rev: Optional[Decimal] = None,
+        runner_max_tp_r: Optional[Decimal] = None,
         trailing_be_multiplier: Optional[Decimal] = None,
         trailing_be_multiplier_mean_rev: Optional[Decimal] = None,
+        pm_max_entry_price: Optional[Decimal] = None,
+        pm_min_rr_ratio: Optional[Decimal] = None,
         on_emergency_halt: Optional[
             Callable[[datetime, str], Coroutine[Any, Any, int]]
         ] = None,
@@ -124,6 +180,11 @@ class Gate3RiskEngine:
             if tp_sl_ratio_mean_rev is not None
             else self.TP_SL_RATIO_MEAN_REV
         )
+        self._runner_max_tp_r = (
+            runner_max_tp_r
+            if runner_max_tp_r is not None
+            else self.RUNNER_MAX_TP_R
+        )
         self._trailing_be_multiplier = (
             trailing_be_multiplier
             if trailing_be_multiplier is not None
@@ -133,6 +194,16 @@ class Gate3RiskEngine:
             trailing_be_multiplier_mean_rev
             if trailing_be_multiplier_mean_rev is not None
             else self.TRAILING_BE_MULTIPLIER_MEAN_REV
+        )
+        self._pm_max_entry_price = (
+            pm_max_entry_price
+            if pm_max_entry_price is not None
+            else self.PM_MAX_ENTRY_PRICE
+        )
+        self._pm_min_rr_ratio = (
+            pm_min_rr_ratio
+            if pm_min_rr_ratio is not None
+            else self.PM_MIN_RR_RATIO
         )
         self._on_emergency_halt = on_emergency_halt
 
@@ -145,6 +216,89 @@ class Gate3RiskEngine:
             daily_equity_anchor_date_utc="",
             updated_at_utc=datetime.now(timezone.utc),
         )
+
+    @staticmethod
+    def extract_polymarket_macro_theme(
+        question: str,
+        symbol_or_market_id: str = "",
+    ) -> str:
+        return extract_polymarket_macro_theme(question, symbol_or_market_id)
+
+    @classmethod
+    def check_polymarket_entry_and_rr_sanity(
+        cls,
+        entry_price: Decimal,
+        tick_size: Decimal = Decimal("0.01"),
+        max_entry_price: Optional[Decimal] = None,
+        min_rr_ratio: Optional[Decimal] = None,
+        tp_price: Optional[Decimal] = None,
+        sl_price: Optional[Decimal] = None,
+    ) -> tuple[bool, str]:
+        """
+        BOLT v2.1.2 light entry & R:R sanity floor ($0 AI cost in Pre-Gate-2 and
+        post-Gate-2 direction check in Gate 3):
+        Rejects extreme asymmetric binary traps where entry_price > PM_MAX_ENTRY_PRICE (0.65)
+        or implied (tp_price - entry_price) / (entry_price - sl_price) < PM_MIN_RR_RATIO (0.40).
+        """
+        max_entry = (
+            max_entry_price
+            if max_entry_price is not None
+            else cls.PM_MAX_ENTRY_PRICE
+        )
+        min_rr = (
+            min_rr_ratio
+            if min_rr_ratio is not None
+            else cls.PM_MIN_RR_RATIO
+        )
+        if (
+            not entry_price.is_finite()
+            or entry_price <= Decimal("0")
+            or entry_price >= Decimal("1")
+        ):
+            return False, f"Invalid Polymarket entry price ({entry_price})"
+        if entry_price > max_entry:
+            return (
+                False,
+                f"PM entry price {entry_price} exceeds PM_MAX_ENTRY_PRICE ({max_entry})",
+            )
+
+        tick = (
+            tick_size
+            if (tick_size.is_finite() and Decimal("0") < tick_size < Decimal("1"))
+            else Decimal("0.01")
+        )
+        resolved_sl = (
+            sl_price
+            if sl_price is not None
+            else round_polymarket_price(
+                max(tick, entry_price * Decimal("0.25")),
+                tick_size=tick,
+                rounding=ROUND_DOWN,
+            )
+        )
+        if resolved_sl >= entry_price:
+            resolved_sl = max(tick, entry_price - tick)
+        resolved_tp = (
+            tp_price
+            if tp_price is not None
+            else round_polymarket_price(
+                min(Decimal("0.98"), Decimal("1") - tick),
+                tick_size=tick,
+                rounding=ROUND_DOWN,
+            )
+        )
+        sl_dist = entry_price - resolved_sl
+        tp_dist = resolved_tp - entry_price
+        if sl_dist <= Decimal("0") or tp_dist <= Decimal("0"):
+            return False, "PM degenerate TP/SL bracket"
+
+        implied_rr = tp_dist / sl_dist
+        if implied_rr < min_rr:
+            return (
+                False,
+                f"PM implied R:R {float(implied_rr):.3f} below PM_MIN_RR_RATIO ({min_rr})",
+            )
+        return True, "OK"
 
     def set_emergency_halt_handler(
         self,
@@ -336,6 +490,8 @@ class Gate3RiskEngine:
         loss_threshold_usd = -(self.BREAKEVEN_SCRATCH_TOLERANCE_PCT * anchor_equity)
         consecutive_losses = 0
         for t in recent_closed:
+            if t.status == OrderStatus.CLOSED_BE:
+                break
             if t.realized_pnl_usd < loss_threshold_usd:
                 consecutive_losses += 1
             else:
@@ -438,7 +594,11 @@ class Gate3RiskEngine:
             return None
 
         is_mean_rev = anomaly.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
-        eff_tp_ratio = self._tp_sl_ratio_mean_rev if is_mean_rev else self._tp_sl_ratio
+        # Engine A protective upper TP ceiling uses RUNNER_MAX_TP_R (default 4.0R) while
+        # Gate 2 & Gate 3 EV math stays strictly anchored to TP_SL_RATIO (2.0R).
+        eff_tp_ratio = (
+            self._tp_sl_ratio_mean_rev if is_mean_rev else self._runner_max_tp_r
+        )
         eff_be_mult = (
             self._trailing_be_multiplier_mean_rev
             if is_mean_rev
@@ -480,6 +640,12 @@ class Gate3RiskEngine:
             stop_px_raw = entry_px_raw + delta_sl_raw
             tp_px_raw = entry_px_raw - (eff_tp_ratio * delta_sl_raw)
             if (
+                not is_mean_rev
+                and tp_px_raw <= Decimal("0")
+            ):
+                # High-volatility short fallback: keep protective ceiling positive when 4.0R < 0
+                tp_px_raw = entry_px_raw - (self._tp_sl_ratio * delta_sl_raw)
+            if (
                 is_mean_rev
                 and anomaly.daily_vwap_price is not None
                 and anomaly.daily_vwap_price.is_finite()
@@ -507,7 +673,9 @@ class Gate3RiskEngine:
         if delta_sl <= Decimal("0") or delta_tp <= Decimal("0"):
             return None
 
-        realized_rr = float(delta_tp / delta_sl)
+        # CRITICAL: Engine A EV math MUST stay strictly anchored to TP_SL_RATIO=2.0
+        # (never let RUNNER_MAX_TP_R=4.0 inflate EV validation).
+        realized_rr = float(delta_tp / delta_sl) if is_mean_rev else float(self._tp_sl_ratio)
         ev_ratio = (p_win * realized_rr) - ((1.0 - p_win) * 1.0)
         if ev_ratio <= 0.0:
             return None
@@ -644,6 +812,11 @@ class Gate3RiskEngine:
             )
         )
 
+        macro_theme = self.extract_polymarket_macro_theme(
+            anomaly.asset_name_or_question,
+            anomaly.symbol_or_market_id,
+        )
+
         if anomaly.strategy_type == StrategyType.POLY_STRUCTURAL_ARB:
             ask_yes = anomaly.best_ask_yes
             ask_no = anomaly.best_ask_no
@@ -711,6 +884,7 @@ class Gate3RiskEngine:
                 strategy_type=StrategyType.POLY_STRUCTURAL_ARB,
                 conviction_tier=verification.conviction_tier,
                 risk_multiplier=verification.risk_multiplier,
+                macro_theme=macro_theme,
             )
 
         p_model = Decimal(f"{verification.estimated_win_probability:.6f}")
@@ -753,24 +927,65 @@ class Gate3RiskEngine:
         if denom <= Decimal("0") or entry_px <= Decimal("0"):
             return None
 
+        # Preserve wide -75% binary SL (0.25 * entry_price) and fair-value convergence TP
+        stop_px = round_polymarket_price(
+            max(tick, entry_px * Decimal("0.25")), tick_size=tick, rounding=ROUND_DOWN
+        )
+        tp_px = round_polymarket_price(
+            min(Decimal("0.98"), entry_px + (Decimal("0.85") * edge)),
+            tick_size=tick,
+            rounding=ROUND_DOWN,
+        )
+        if stop_px >= entry_px:
+            stop_px = max(tick, entry_px - tick)
+        if tp_px <= entry_px:
+            tp_px = min(Decimal("1") - tick, entry_px + tick)
+
+        # Light entry & R:R sanity floor on final resolved direction (BUY_YES or BUY_NO)
+        ok_sanity, sanity_reason = self.check_polymarket_entry_and_rr_sanity(
+            entry_price=entry_px,
+            tick_size=tick,
+            max_entry_price=self._pm_max_entry_price,
+            min_rr_ratio=self._pm_min_rr_ratio,
+            sl_price=stop_px,
+        )
+        if not ok_sanity:
+            logger.warning(
+                "[WARN] Rejecting Polymarket %s on %s: %s",
+                direction.value,
+                anomaly.symbol_or_market_id,
+                sanity_reason,
+            )
+            return None
+
         kelly_f = self.KELLY_FRACTION * (edge / denom)
         if kelly_f <= Decimal("0"):
             return None
 
+        # BOLT v2.1.2 Risk-Based Polymarket Sizing:
+        # stake_usd = min(quarter_kelly_usd, risk_usd / sl_distance_pct, equity * 0.03)
+        # bounding max SL loss <= 2.0% equity and max stake <= 3.0% equity.
+        sl_distance_pct = (entry_px - stop_px) / entry_px
+        if sl_distance_pct <= Decimal("0"):
+            return None
+        max_risk_usd = self.MAX_POLYMARKET_RISK_PCT * account_equity_usd
+        risk_bounded_stake_usd = max_risk_usd / sl_distance_pct
+        equity_stake_cap_usd = self.MAX_POLYMARKET_STAKE_PCT * account_equity_usd
         hard_cap_usd = min(
-            self.MAX_POLYMARKET_BANKROLL_PCT * account_equity_usd,
+            risk_bounded_stake_usd,
+            equity_stake_cap_usd,
             avail_margin,
         ).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
         if hard_cap_usd < self.POLYMARKET_MIN_ORDER_USD:
             logger.warning(
-                "[WARN] Insufficient bankroll cap/margin on Polymarket %s (hard_cap=$%s)",
+                "[WARN] Insufficient risk-bounded stake cap/margin on Polymarket %s (hard_cap=$%s)",
                 anomaly.symbol_or_market_id,
                 hard_cap_usd,
             )
             return None
 
-        uncapped_usd = kelly_f * account_equity_usd
-        position_usd = min(uncapped_usd, hard_cap_usd).quantize(
+        quarter_kelly_usd = kelly_f * account_equity_usd
+        position_usd = min(quarter_kelly_usd, hard_cap_usd).quantize(
             Decimal("0.01"), rounding=ROUND_DOWN
         )
         if position_usd <= Decimal("0"):
@@ -778,7 +993,7 @@ class Gate3RiskEngine:
 
         units = (position_usd / entry_px).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
 
-        # Minimum shares & $1.00 notional floor strictly bounded by 5% bankroll cap & available margin
+        # Minimum shares & $1.00 notional floor strictly bounded by risk & 3% stake cap
         min_units_for_notional = (self.POLYMARKET_MIN_ORDER_USD / entry_px).quantize(
             Decimal("0.01"), rounding=ROUND_CEILING
         )
@@ -795,7 +1010,7 @@ class Gate3RiskEngine:
                 )
             else:
                 logger.warning(
-                    "[WARN] Polymarket floor ($%s for %s shares) exceeds strict 5%% bankroll cap ($%s) on %s",
+                    "[WARN] Polymarket floor ($%s for %s shares) exceeds risk-bounded stake cap ($%s) on %s",
                     min_floor_usd,
                     min_units_required,
                     hard_cap_usd,
@@ -809,19 +1024,6 @@ class Gate3RiskEngine:
             or position_usd > hard_cap_usd
         ):
             return None
-
-        stop_px = round_polymarket_price(
-            max(tick, entry_px * Decimal("0.25")), tick_size=tick, rounding=ROUND_DOWN
-        )
-        tp_px = round_polymarket_price(
-            min(Decimal("0.98"), entry_px + (Decimal("0.85") * edge)),
-            tick_size=tick,
-            rounding=ROUND_DOWN,
-        )
-        if stop_px >= entry_px:
-            stop_px = max(tick, entry_px - tick)
-        if tp_px <= entry_px:
-            tp_px = min(Decimal("1") - tick, entry_px + tick)
 
         risk_usd = ((entry_px - stop_px) * units).quantize(
             Decimal("0.01"), rounding=ROUND_DOWN
@@ -851,6 +1053,7 @@ class Gate3RiskEngine:
             strategy_type=anomaly.strategy_type,
             conviction_tier=verification.conviction_tier,
             risk_multiplier=verification.risk_multiplier,
+            macro_theme=macro_theme,
         )
 
     @classmethod
@@ -989,6 +1192,40 @@ class Gate3RiskEngine:
                         ts_utc=now_utc,
                     )
                 return None
+
+            # BOLT v2.1.2 Same-Theme Polymarket Lock: max 1 active Polymarket position per normalized macro_theme
+            # (never restricts Hyperliquid positions).
+            if anomaly.venue == VenueType.POLYMARKET:
+                cand_theme = self.extract_polymarket_macro_theme(
+                    anomaly.asset_name_or_question,
+                    anomaly.symbol_or_market_id,
+                )
+                for open_t in open_trades:
+                    if open_t.venue != VenueType.POLYMARKET:
+                        continue
+                    existing_theme = open_t.macro_theme or self.extract_polymarket_macro_theme(
+                        "", open_t.symbol_or_market_id
+                    )
+                    if existing_theme == cand_theme:
+                        logger.info(
+                            "[VETO] Gate 3 blocked Polymarket %s: active same-theme exposure (%s on %s)",
+                            anomaly.symbol_or_market_id,
+                            cand_theme,
+                            open_t.symbol_or_market_id,
+                        )
+                        if self._telemetry_bus is not None:
+                            self._telemetry_bus.emit(
+                                venue=anomaly.venue.value,
+                                symbol=anomaly.symbol_or_market_id,
+                                strategy=anomaly.strategy_type.value,
+                                stage="GATE3_RISK",
+                                outcome="DROP",
+                                direction=anomaly.proposed_direction.value,
+                                reason=f"Same-theme Polymarket lock active ({cand_theme})",
+                                metrics={"macro_theme": cand_theme},
+                                ts_utc=now_utc,
+                            )
+                        return None
 
         # Enforce 70% Hyperliquid / 30% Polymarket venue capital allocation cap
         venue_remaining_margin = self.compute_venue_remaining_allocation_usd(
