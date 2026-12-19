@@ -1,5 +1,6 @@
 import React, { useMemo } from "react";
 import type {
+  BtcRegimeStatus,
   LivePriceEntry,
   MarketFeedStatus,
   OpenPositionItem,
@@ -11,6 +12,7 @@ import { computeTotalUnrealizedPnl } from "../lib/livePnl";
 
 interface HeaderBarProps {
   summary: SummaryMetrics;
+  btcRegimeOverride?: BtcRegimeStatus | null;
   openPositions: OpenPositionItem[];
   livePrices: Record<string, LivePriceEntry>;
   streamState: StreamConnectionState;
@@ -22,6 +24,7 @@ interface HeaderBarProps {
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
   summary,
+  btcRegimeOverride,
   openPositions,
   livePrices,
   streamState,
@@ -90,6 +93,44 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
       ? Math.min(100, (summary.ai_calls_24h_used / summary.ai_calls_24h_cap) * 100)
       : 0;
 
+  const regime: BtcRegimeStatus = btcRegimeOverride ??
+    summary.btc_regime ?? {
+      state: "NEUTRAL",
+      btc_6h_chg_pct: null,
+      btc_24h_chg_pct: null,
+    };
+
+  const regimeShortLabel =
+    regime.state === "SEVERE_BEAR"
+      ? "BEAR"
+      : regime.state === "SEVERE_BULL"
+      ? "BULL"
+      : "NEUTRAL";
+
+  const regimeBadgeClass =
+    regime.state === "SEVERE_BEAR"
+      ? "border-[#EF4444]/50 text-[#EF4444] bg-[#EF4444]/10"
+      : regime.state === "SEVERE_BULL"
+      ? "border-[#10B981]/50 text-[#10B981] bg-[#10B981]/10"
+      : "border-[#30363D] text-[#848D97] bg-[#0A0C0F]";
+
+  const regimeTitle = `BTC 4H Regime: ${regime.state} | 6h: ${
+    regime.btc_6h_chg_pct !== null ? formatPct(regime.btc_6h_chg_pct, true) : "N/A"
+  } | 24h: ${
+    regime.btc_24h_chg_pct !== null ? formatPct(regime.btc_24h_chg_pct, true) : "N/A"
+  }`;
+
+  const openRiskUsd = summary.portfolio_open_risk_usd ?? 0;
+  const maxRiskUsd =
+    summary.portfolio_max_risk_usd ?? Math.round(summary.equity_usd * 0.06 * 100) / 100;
+  const riskUtilPct = maxRiskUsd > 0 ? (openRiskUsd / maxRiskUsd) * 100 : 0;
+  const riskBadgeClass =
+    riskUtilPct >= 95
+      ? "border-[#EF4444]/60 text-[#EF4444] bg-[#EF4444]/10"
+      : riskUtilPct >= 75
+      ? "border-[#D97706]/60 text-[#D97706] bg-[#D97706]/10"
+      : "border-[#30363D] text-[#848D97] bg-[#0A0C0F]";
+
   return (
     <header className="bg-[#111419] border-b border-[#222832]">
       {/* Top Status Bar */}
@@ -98,7 +139,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           <div className="flex items-center gap-2">
             <span className="inline-block w-1.5 h-4 bg-[#10B981] rounded-[1px]" />
             <span className="font-mono text-xs sm:text-sm font-semibold tracking-wider text-[#E6EDF3]">
-              BOLT // v2.1.2 TELEMETRY
+              BOLT // v2.1.3 TELEMETRY
             </span>
           </div>
           <span className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-[#30363D] bg-[#0A0C0F] text-[#848D97] rounded-[2px]">
@@ -109,9 +150,21 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           >
             {summary.execution_mode}
           </span>
-          {summary.circuit_breaker_active && (
+          <span
+            title={regimeTitle}
+            className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border rounded-[2px] tabular-nums ${regimeBadgeClass}`}
+          >
+            REGIME: {regimeShortLabel}
+          </span>
+          <span
+            title={`Portfolio Open Downside Risk: ${formatUsd(openRiskUsd)} of ${formatUsd(maxRiskUsd)} max cap`}
+            className={`font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border rounded-[2px] tabular-nums ${riskBadgeClass}`}
+          >
+            RISK: {formatUsd(openRiskUsd)} / {formatUsd(maxRiskUsd)}
+          </span>
+          {(summary.circuit_breaker?.active ?? summary.circuit_breaker_active) && (
             <span
-              title={summary.circuit_breaker_reason}
+              title={summary.circuit_breaker?.reason ?? summary.circuit_breaker_reason}
               className="font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 border border-[#EF4444] bg-[#EF4444]/15 text-[#EF4444] rounded-[2px]"
             >
               CB ACTIVE

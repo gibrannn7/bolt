@@ -47,7 +47,7 @@ def _make_candles(
     high_offset: Decimal = Decimal("0.5"),
     low_offset: Decimal = Decimal("0.5"),
     start_ms: int = 1_760_000_000_000,
-    session_swing: Decimal = Decimal("1.5"),
+    session_swing: Decimal = Decimal("2.0"),
 ) -> List[CandleDTO]:
     candles: List[CandleDTO] = []
     for i in range(count):
@@ -490,7 +490,7 @@ async def test_venue_clients_parsing_pagination_and_error_isolation() -> None:
                         if i == 20:
                             o_px, h_px, l_px, c_px, vol = "24.70", "25.50", "24.60", "25.41", "3000.0"
                         else:
-                            bar = "24.40" if (i % 2 == 0) else "25.00"
+                            bar = "24.20" if (i % 2 == 0) else "25.20"
                             o_px, h_px, l_px, c_px, vol = bar, str(Decimal(bar) + Decimal("0.10")), str(Decimal(bar) - Decimal("0.10")), bar, "1000.0"
                     else:
                         o_px, h_px, l_px, c_px, vol = "90000.0", "90100.0", "89900.0", "90000.0", "1000.0"
@@ -630,7 +630,7 @@ def test_v11_clv_wick_rejection_filter() -> None:
         last_close=Decimal("103.0"),
         base_volume=Decimal("1000.0"),
         last_volume=Decimal("3000.0"),
-        session_swing=Decimal("1.5"),
+        session_swing=Decimal("2.0"),
     )
     asset_long = _sample_hl_asset(price=Decimal("103.0"))
 
@@ -689,7 +689,7 @@ def test_v11_clv_wick_rejection_filter() -> None:
         last_close=Decimal("97.5"),
         base_volume=Decimal("1000.0"),
         last_volume=Decimal("3000.0"),
-        session_swing=Decimal("1.5"),
+        session_swing=Decimal("2.0"),
     )
     asset_short = _sample_hl_asset(price=Decimal("97.5"), funding_hourly=-0.00001)
     assert (
@@ -726,7 +726,7 @@ def test_v11_spot_perp_basis_guard() -> None:
         count=21,
         base_price=Decimal("100.0"),
         last_close=Decimal("103.0"),
-        session_swing=Decimal("1.5"),
+        session_swing=Decimal("2.0"),
     )
     # +0.40% basis passes LONG
     ok_long_asset = _sample_hl_asset(
@@ -763,7 +763,7 @@ def test_v11_spot_perp_basis_guard() -> None:
         count=21,
         base_price=Decimal("100.0"),
         last_close=Decimal("97.5"),
-        session_swing=Decimal("1.5"),
+        session_swing=Decimal("2.0"),
     )
     # -0.40% basis passes SHORT
     ok_short_asset = _sample_hl_asset(
@@ -971,7 +971,7 @@ async def test_v11_oi_4quadrant_liquidation_exhaustion_and_funding_migration(
             count=21,
             base_price=Decimal("100.0"),
             last_close=Decimal("103.0"),
-            session_swing=Decimal("1.5"),
+            session_swing=Decimal("2.0"),
         )
         asset_long = _sample_hl_asset(price=Decimal("103.0"))
 
@@ -1021,7 +1021,7 @@ async def test_v11_oi_4quadrant_liquidation_exhaustion_and_funding_migration(
             count=21,
             base_price=Decimal("100.0"),
             last_close=Decimal("97.5"),
-            session_swing=Decimal("1.5"),
+            session_swing=Decimal("2.0"),
         )
         short_pos_1h = list(short_candles)
         short_pos_1h[-5] = short_candles[-5].model_copy(update={"close": Decimal("96.0")})
@@ -1395,7 +1395,7 @@ def test_v112_closed_candle_atr14_excludes_forming_bar() -> None:
         count=21,
         base_price=Decimal("100.0"),
         last_close=Decimal("102.5"),
-        session_swing=Decimal("1.5"),
+        session_swing=Decimal("2.0"),
     )
     last_close_ms = base_closed[-1].timestamp_close_ms
     # Append an in-progress forming 15m bar (1 second old, tiny TR = 0.04)

@@ -18,7 +18,7 @@ from dashboard.api.auth import (
 )
 from dashboard.api.db_reader import ReadOnlyTelemetryReader
 from dashboard.api.market_relay import HyperliquidMarketRelay
-from dashboard.api.schemas import HealthResponse, SnapshotResponse
+from dashboard.api.schemas import HealthResponse, OverviewResponse, SnapshotResponse
 
 logger = logging.getLogger("bolt.dashboard.api")
 
@@ -64,8 +64,8 @@ def create_app(
             await relay.shutdown()
 
     app = FastAPI(
-        title="BOLT v2.1.2 Tactical Telemetry API (Read-Only)",
-        version="2.1.2",
+        title="BOLT v2.1.3 Tactical Telemetry API (Read-Only)",
+        version="2.1.3",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -88,6 +88,11 @@ def create_app(
     @app.get("/api/v1/health", response_model=HealthResponse)
     async def get_health() -> HealthResponse:
         return await asyncio.to_thread(reader.read_health)
+
+    @app.get("/api/v1/overview", response_model=OverviewResponse)
+    async def get_overview(request: Request) -> OverviewResponse:
+        verify_dashboard_token(request, cfg.access_token)
+        return await asyncio.to_thread(reader.build_overview)
 
     @app.get("/api/v1/snapshot", response_model=SnapshotResponse)
     async def get_snapshot(request: Request) -> SnapshotResponse:

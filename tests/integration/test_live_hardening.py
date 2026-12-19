@@ -16,6 +16,7 @@ def _make_live_settings(db_path: Path, mode: ExecutionMode) -> Settings:
     return Settings(
         _env_file=None,  # type: ignore[call-arg]
         EXECUTION_MODE=mode,
+        ENABLE_POLYMARKET=True,
         PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
         SQLITE_DB_PATH=str(db_path),
         XAI_API_KEY="xai-live-test-key",
@@ -35,7 +36,7 @@ def _sample_hl_anomaly(
     anomaly_id: str,
     symbol: str = "SOL",
     price: Decimal = Decimal("100.0"),
-    atr: Decimal = Decimal("2.0"),
+    atr: Decimal = Decimal("1.0"),
     now: datetime | None = None,
 ) -> MarketAnomalyDTO:
     return MarketAnomalyDTO(
@@ -474,9 +475,9 @@ async def test_live_hyperliquid_trailing_reconcile_and_polymarket_sell_and_resol
             assert hl_trade.sl_order_id == "4002"
             assert hl_trade.tp_order_id == "4003"
 
-            # Open live PM trade 1 (neg_risk=True, prob=0.56 -> edge=0.16 -> TP=0.72; midpoint 0.80 triggers live SELL)
+            # Open live PM trade 1 (neg_risk=True, prob=0.58 -> edge=0.18 -> TP=0.55, RR=0.50 >= 0.45; midpoint 0.80 triggers live SELL)
             pm_anom1 = _sample_pm_anomaly("anom-pm-rec-1", market_id="mkt-live-500", yes_tok="yes-tok-500", no_tok="no-tok-500", neg_risk=True, now=now_utc)
-            pm_verif1 = _sample_verification("anom-pm-rec-1", prob=0.56)
+            pm_verif1 = _sample_verification("anom-pm-rec-1", prob=0.58)
             await orch.anomaly_repo.save_anomaly(pm_anom1, passed_gate2=True)
             pm_ord1 = await orch.gate3.evaluate_and_size(pm_anom1, pm_verif1, now_utc=now_utc)
             assert pm_ord1 is not None
@@ -499,10 +500,10 @@ async def test_live_hyperliquid_trailing_reconcile_and_polymarket_sell_and_resol
             pm_trade2 = await orch.portfolio.execute_approved_order(pm_ord2, pm_verif2, now_utc=now_utc)
 
             # Reconcile tick 1:
-            # - Move SOL to $109.1 (+8.75 from 100.35 avg_px >= +1.80 * 4.8 = +8.64, below TP $109.6) -> live replace_stop_loss_trigger!
+            # - Move SOL to $104.8 (+4.45 from 100.35 avg_px >= +1.85R, below TP $109.6) -> live replace_stop_loss_trigger!
             # - PM trade 1 midpoint 0.80 >= TP -> live SELL order with neg_risk=True!
             # - PM trade 2 resolves YES on Gamma -> settles at $1.00!
-            hl_state_ctl["mid"] = "109.1"
+            hl_state_ctl["mid"] = "104.8"
             pm_state_ctl["resolved"]["mkt-live-501"] = {
                 "id": "mkt-live-501",
                 "closed": True,
@@ -698,12 +699,12 @@ async def test_live_halt_and_rule2_drawdown_cancel_orders_and_flatten_exposure(
                 rs.model_copy(update={"circuit_breaker_until_utc": None, "circuit_breaker_reason": ""})
             )
 
-            # Open live ETH trade with wide SL ($3000 -> SL $2640) and fail_close=True first
+            # Open live ETH trade with valid SL <= 3.5% (2.4 * 30 / 3000 = 2.4%) and fail_close=True first
             eth_anom = _sample_hl_anomaly(
                 "anom-rule2-eth",
                 symbol="ETH",
                 price=Decimal("3000.0"),
-                atr=Decimal("200.0"),
+                atr=Decimal("30.0"),
                 now=now_utc + timedelta(minutes=10),
             ).model_copy(update={"sz_decimals": 4})
             eth_verif = _sample_verification("anom-rule2-eth")
@@ -714,9 +715,13 @@ async def test_live_halt_and_rule2_drawdown_cancel_orders_and_flatten_exposure(
                 )
             )
             assert eth_ord is not None
-            # Size up to $70 notional (0.0233 ETH) so -$200 drop = -$4.66 + earlier fees/loss <= -5%!
+            # Size up to $70 notional (0.0250 ETH) with wide SL=2640 so -$200 drop = -$5.00 triggers Rule 2 without SL hit
             big_eth = eth_ord.model_copy(
-                update={"position_size_usd": Decimal("70.00"), "position_size_units": Decimal("0.0250")}
+                update={
+                    "position_size_usd": Decimal("70.00"),
+                    "position_size_units": Decimal("0.0250"),
+                    "stop_loss_price": Decimal("2640.0"),
+                }
             )
             await orch.portfolio.execute_approved_order(
                 big_eth, eth_verif, now_utc=now_utc + timedelta(minutes=10)
@@ -909,7 +914,7 @@ async def test_v112_live_hl_multifill_orphan_sz_decimals_missing_sl_rehedge_and_
             assert hl_trade.sl_order_id == "4002"
 
             pm_anom = _sample_pm_anomaly("anom-v112-pm", now=now_utc)
-            pm_verif = _sample_verification("anom-v112-pm", prob=0.56)
+            pm_verif = _sample_verification("anom-v112-pm", prob=0.58)
             await orch.anomaly_repo.save_anomaly(pm_anom, passed_gate2=True)
             pm_ord = await orch.gate3.evaluate_and_size(pm_anom, pm_verif, now_utc=now_utc)
             assert pm_ord is not None
@@ -1140,9 +1145,9 @@ async def test_v113_polymarket_partial_sell_decrement_and_empty_book_hl_orphan_a
             orch.telegram_c2._client = tg_http
             orch.telegram_c2._external_client = True
 
-            # 1. Reconcile partial SELL: open 6.65 shares (v2.1.2 2% risk sizing) -> partial sell 3.65 -> persists filled_units=3.00
+            # 1. Reconcile partial SELL: open 6.65 shares (v2.1.2/v2.1.3 2% risk sizing) -> partial sell 3.65 -> persists filled_units=3.00
             pm_anom1 = _sample_pm_anomaly("anom-v113-pm1", now=now_utc)
-            pm_verif1 = _sample_verification("anom-v113-pm1", prob=0.56)
+            pm_verif1 = _sample_verification("anom-v113-pm1", prob=0.58)
             await orch.anomaly_repo.save_anomaly(pm_anom1, passed_gate2=True)
             pm_ord1 = await orch.gate3.evaluate_and_size(pm_anom1, pm_verif1, now_utc=now_utc)
             assert pm_ord1 is not None

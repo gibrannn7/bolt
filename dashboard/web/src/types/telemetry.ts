@@ -1,3 +1,17 @@
+export type BtcRegimeState = "SEVERE_BEAR" | "NEUTRAL" | "SEVERE_BULL";
+
+export interface BtcRegimeStatus {
+  state: BtcRegimeState;
+  btc_6h_chg_pct: number | null;
+  btc_24h_chg_pct: number | null;
+}
+
+export interface CircuitBreakerStatus {
+  active: boolean;
+  reason: string | null;
+  resume_at_utc: string | null;
+}
+
 export interface SummaryMetrics {
   equity_usd: number;
   starting_equity_usd: number;
@@ -21,6 +35,11 @@ export interface SummaryMetrics {
   circuit_breaker_active: boolean;
   circuit_breaker_reason: string;
   circuit_breaker_until_utc: string | null;
+  btc_regime?: BtcRegimeStatus;
+  circuit_breaker?: CircuitBreakerStatus;
+  portfolio_open_risk_usd?: number;
+  portfolio_max_risk_usd?: number;
+  polymarket_enabled?: boolean;
   execution_mode: string;
   engine_alive: boolean;
   heartbeat_age_sec: number | null;

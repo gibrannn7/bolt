@@ -15,6 +15,35 @@ class HealthResponse(BaseModel):
     auth_required: bool = False
 
 
+class BtcRegimeStatus(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    state: str = "NEUTRAL"
+    btc_6h_chg_pct: Optional[float] = None
+    btc_24h_chg_pct: Optional[float] = None
+
+
+class CircuitBreakerStatus(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    active: bool = False
+    reason: Optional[str] = None
+    resume_at_utc: Optional[str] = None
+
+
+class OverviewResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    schema_version: str = "1.0"
+    generated_at_utc: str
+    db_connected: bool
+    btc_regime: BtcRegimeStatus = Field(default_factory=BtcRegimeStatus)
+    circuit_breaker: CircuitBreakerStatus = Field(default_factory=CircuitBreakerStatus)
+    portfolio_open_risk_usd: float = 0.0
+    portfolio_max_risk_usd: float = 0.0
+    polymarket_enabled: bool = False
+
+
 class SummaryMetrics(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -40,6 +69,11 @@ class SummaryMetrics(BaseModel):
     circuit_breaker_active: bool
     circuit_breaker_reason: str = ""
     circuit_breaker_until_utc: Optional[str] = None
+    btc_regime: BtcRegimeStatus = Field(default_factory=BtcRegimeStatus)
+    circuit_breaker: CircuitBreakerStatus = Field(default_factory=CircuitBreakerStatus)
+    portfolio_open_risk_usd: float = 0.0
+    portfolio_max_risk_usd: float = 0.0
+    polymarket_enabled: bool = False
     execution_mode: str = "PAPER"
     engine_alive: bool = False
     heartbeat_age_sec: Optional[int] = None

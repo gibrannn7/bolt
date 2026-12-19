@@ -1207,7 +1207,8 @@ class AnomalyRepository:
                     """
                     SELECT
                         COALESCE(v.evaluated_at_utc, a.timestamp_utc) AS eval_ts,
-                        a.trigger_candle_close_ts_ms
+                        a.trigger_candle_close_ts_ms,
+                        v.raw_json_response
                     FROM anomalies a
                     INNER JOIN ai_verifications v ON a.anomaly_id = v.anomaly_id
                     WHERE a.venue = ?
@@ -1222,7 +1223,8 @@ class AnomalyRepository:
                     """
                     SELECT
                         COALESCE(v.evaluated_at_utc, a.timestamp_utc) AS eval_ts,
-                        a.trigger_candle_close_ts_ms
+                        a.trigger_candle_close_ts_ms,
+                        v.raw_json_response
                     FROM anomalies a
                     INNER JOIN ai_verifications v ON a.anomaly_id = v.anomaly_id
                     WHERE a.symbol_or_market_id = ?
@@ -1235,6 +1237,18 @@ class AnomalyRepository:
             await cursor.close()
             if row is None or not row["eval_ts"]:
                 return None
+            raw_resp = str(row["raw_json_response"] or "")
+            is_short_circuit = False
+            if raw_resp:
+                try:
+                    parsed_resp = json.loads(raw_resp)
+                    if isinstance(parsed_resp, dict):
+                        is_short_circuit = (
+                            str(parsed_resp.get("step2b_provider") or "").strip().lower()
+                            == "step2a-short-circuit"
+                        )
+                except (ValueError, TypeError):
+                    is_short_circuit = "step2a-short-circuit" in raw_resp
             return {
                 "evaluated_at_utc": parse_utc_iso(str(row["eval_ts"])),
                 "trigger_candle_close_ts_ms": (
@@ -1242,6 +1256,7 @@ class AnomalyRepository:
                     if row["trigger_candle_close_ts_ms"] is not None
                     else None
                 ),
+                "is_step2a_short_circuit": is_short_circuit,
             }
 
     @staticmethod
@@ -2082,6 +2097,33 @@ class TradeRepository:
                 total += safe_decimal(row["realized_pnl_usd"])
             return total
 
+    async def get_last_stop_loss_closed_at(self, symbol: str) -> Optional[datetime]:
+        """
+        Returns the most recent UTC close timestamp for `symbol` where the trade
+        closed as a genuine stop-loss (`status = 'CLOSED_SL'` and `close_reason = 'STOP_LOSS_HIT'`).
+        Excludes CLOSED_BE, CLOSED_TP, and CLOSED_TP_TRAIL so winning/breakeven exits
+        never trigger the post-SL whipsaw cooldown.
+        """
+        async with self._client.session() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT closed_at_utc
+                FROM trades
+                WHERE symbol_or_market_id = ?
+                  AND status = ?
+                  AND close_reason = 'STOP_LOSS_HIT'
+                  AND closed_at_utc IS NOT NULL
+                ORDER BY closed_at_utc DESC, rowid DESC
+                LIMIT 1
+                """,
+                (symbol, OrderStatus.CLOSED_SL.value),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is None or not row["closed_at_utc"]:
+                return None
+            return parse_utc_iso(str(row["closed_at_utc"]))
+
     async def cancel_all_open_trades(
         self,
         closed_at_utc_iso: str,
@@ -2414,6 +2456,33 @@ class BrierRepository:
 
     async def get_mean_brier_score(self) -> Optional[float]:
         return await self.get_mean_brier_score_in_window()
+
+    async def get_brier_calibration_stats(self) -> tuple[int, Optional[float]]:
+        """
+        Returns `(resolved_sample_count, mean_brier_score)` across all resolved Brier
+        rows (`brier_score_component IS NOT NULL`) for Self-Calibrating TIER_3_HIGH unlock.
+        """
+        async with self._client.session() as conn:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    COUNT(brier_score_component) AS sample_count,
+                    AVG(brier_score_component) AS mean_brier
+                FROM brier_tracking
+                WHERE brier_score_component IS NOT NULL
+                """
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is None:
+                return 0, None
+            cnt = int(row["sample_count"] or 0)
+            mean_val = (
+                float(row["mean_brier"])
+                if row["mean_brier"] is not None
+                else None
+            )
+            return cnt, mean_val
 
     async def get_mean_brier_score_in_window(
         self,

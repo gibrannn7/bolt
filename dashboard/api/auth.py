@@ -106,6 +106,8 @@ class DashboardConfig:
     default_execution_mode: str = "PAPER"
     hl_ws_url: str = DEFAULT_HL_WS_URL
     watchlist_symbols: Tuple[str, ...] = DEFAULT_WATCHLIST_SYMBOLS
+    enable_polymarket: bool = False
+    max_portfolio_open_risk_pct: float = 0.060
 
     @classmethod
     def from_env(
@@ -163,6 +165,12 @@ class DashboardConfig:
             except ValueError:
                 return fallback
 
+        def _safe_bool(key: str, fallback: bool) -> bool:
+            raw_b = os.environ.get(key)
+            if raw_b is None:
+                return fallback
+            return raw_b.strip().lower() in ("1", "true", "yes", "on")
+
         return cls(
             sqlite_db_path=db_path,
             telemetry_events_path=events_path,
@@ -174,6 +182,8 @@ class DashboardConfig:
             default_execution_mode=os.environ.get("EXECUTION_MODE", "PAPER").strip().upper() or "PAPER",
             hl_ws_url=ws_url,
             watchlist_symbols=wl,
+            enable_polymarket=_safe_bool("ENABLE_POLYMARKET", False),
+            max_portfolio_open_risk_pct=_safe_float("MAX_PORTFOLIO_OPEN_RISK_PCT", 0.060),
         )
 
 

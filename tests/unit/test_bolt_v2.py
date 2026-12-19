@@ -122,6 +122,7 @@ def test_v20_short_clv_convention_and_prompt_clarity() -> None:
         last_low=Decimal("98.0"),
         last_close=Decimal("98.1"),
         last_volume=Decimal("2600"),
+        oscillation=Decimal("1.5"),
         bar_range=Decimal("1.0"),
     )
     asset = HyperliquidAssetContextDTO(
@@ -370,7 +371,7 @@ def test_v20_ev_conviction_tiers_and_gate3_dynamic_risk_sizing() -> None:
         current_price=Decimal("100.00"),
         rvol_ratio=2.6,
         oi_delta_1h_pct=0.04,
-        atr_14=Decimal("2.50"),  # Delta SL = 2.4 * 2.50 = 6.00 -> unconstrained Tier 3 ($25 risk = $416 notional <= $500 25% margin cap)
+        atr_14=Decimal("1.40"),  # Delta SL = 2.4 * 1.40 = 3.36% (within [0.5%, 3.5%] SL bounds)
         bid_ask_spread=Decimal("0.01"),
         proposed_direction=SignalDirection.LONG,
     )
@@ -383,10 +384,10 @@ def test_v20_ev_conviction_tiers_and_gate3_dynamic_risk_sizing() -> None:
         is_recycled_or_old_news=False,
         is_hazard_or_trap=False,
     )
-    risk_engine = Gate3RiskEngine()
+    risk_engine = Gate3RiskEngine(max_margin_allocation_per_trade_pct=Decimal("0.40"))
     equity = Decimal("1000.00")
 
-    # Tier 3 (1.25x = $25 risk): win_prob=0.61 -> ev_r=+0.76, trap=0.08 (<0.15), score=70 (>=68)
+    # Tier 3 unlocked when calibrated (N>=20 & Brier<0.22 -> 1.875% = $18.75 risk)
     v3 = Gate2AIVerifier.score_gemini_decision(
         anom,
         clean_cat,
@@ -399,11 +400,13 @@ def test_v20_ev_conviction_tiers_and_gate3_dynamic_risk_sizing() -> None:
     )
     assert v3.conviction_tier == "TIER_3_HIGH"
     assert v3.risk_multiplier == Decimal("1.25")
-    ord3 = risk_engine.size_hyperliquid_order(anom, v3, equity)
+    ord3 = risk_engine.size_hyperliquid_order(
+        anom, v3, equity, brier_sample_count=25, rolling_mean_brier_score=0.18
+    )
     assert ord3 is not None
-    assert ord3.risk_amount_usd == pytest.approx(Decimal("25.00"), abs=Decimal("0.50"))
+    assert ord3.risk_amount_usd == pytest.approx(Decimal("18.75"), abs=Decimal("0.50"))
 
-    # Tier 2 (1.00x = $20 risk): win_prob=0.55 -> ev_r=+0.58, trap=0.18 (<0.25), score=64 (>=62)
+    # Tier 2 (1.50% = $15.00 risk): win_prob=0.55 -> ev_r=+0.58, trap=0.18 (<0.25), score=64 (>=62)
     v2 = Gate2AIVerifier.score_gemini_decision(
         anom,
         clean_cat,
@@ -418,9 +421,9 @@ def test_v20_ev_conviction_tiers_and_gate3_dynamic_risk_sizing() -> None:
     assert v2.risk_multiplier == Decimal("1.00")
     ord2 = risk_engine.size_hyperliquid_order(anom, v2, equity)
     assert ord2 is not None
-    assert ord2.risk_amount_usd == pytest.approx(Decimal("20.00"), abs=Decimal("0.50"))
+    assert ord2.risk_amount_usd == pytest.approx(Decimal("15.00"), abs=Decimal("0.50"))
 
-    # Tier 1 (0.50x = $10 risk): win_prob=0.49 -> ev_r=+0.40, trap=0.28 (<0.35), score=58 (>=55)
+    # Tier 1 (1.00% = $10.00 risk): win_prob=0.49 -> ev_r=+0.40, trap=0.28 (<0.35), score=58 (>=55)
     v1 = Gate2AIVerifier.score_gemini_decision(
         anom,
         clean_cat,
@@ -536,7 +539,11 @@ async def test_v20_polymarket_vanity_filter_6pct_edge_and_structural_arb_zero_ai
     assert pm_anom is not None
     assert pm_anom.strategy_type == StrategyType.POLY_EVENT_SNIPER
 
-    risk_engine = Gate3RiskEngine(polymarket_min_edge=Decimal("0.06"))
+    risk_engine = Gate3RiskEngine(
+        enable_polymarket=True,
+        polymarket_min_edge=Decimal("0.06"),
+        pm_min_rr_ratio=Decimal("0.10"),
+    )
     pm_verif_7c = AIVerificationResultDTO(
         anomaly_id=pm_anom.anomaly_id,
         primary_catalyst_summary="BLS consensus shift",
@@ -628,6 +635,7 @@ async def test_v20_polymarket_vanity_filter_6pct_edge_and_structural_arb_zero_ai
         # Even if daily AI cap (1/24h) is exhausted, POLY_STRUCTURAL_ARB passes Pre-Gate-2 shield!
         settings_cap = Settings(
             _env_file=None,  # type: ignore[call-arg]
+            ENABLE_POLYMARKET=True,
             MAX_DAILY_AI_CALLS=1,
             DAILY_AI_BREAKOUT_RESERVE=0,
         )
@@ -1138,10 +1146,18 @@ def test_v20_htf_ema_trend_alignment_and_rsi14_mean_reversion() -> None:
         is None
     )
 
-    # 2. HTF-aligned uptrend (70 -> 114 over 220 bars): close > EMA-50 > EMA-200 & rising EMA-50 -> PASSES!
+    # 2. HTF-aligned uptrend (70 -> 107 over 220 bars, healthy consolidation before breakout so |vwap_z| <= 1.5):
+    #    close > EMA-50 > EMA-200 & rising EMA-50 -> PASSES!
     bull_htf: List[CandleDTO] = []
     for i in range(219):
-        px = Decimal("70.0") + Decimal(str(i)) * Decimal("0.20")
+        if i < 170:
+            px = Decimal("70.0") + Decimal(str(i)) * Decimal("0.20")
+        else:
+            px = (
+                Decimal("104.0")
+                + Decimal(str(i - 170)) * Decimal("0.04")
+                + (Decimal("1.60") if i % 2 == 0 else Decimal("-1.60"))
+            )
         bull_htf.append(
             CandleDTO(
                 timestamp_open_ms=start_ms + i * 900_000,
@@ -1156,17 +1172,16 @@ def test_v20_htf_ema_trend_alignment_and_rsi14_mean_reversion() -> None:
                 num_trades=100,
             )
         )
-    bull_base = bull_htf[-1].close
     bull_htf.append(
         CandleDTO(
             timestamp_open_ms=start_ms + 219 * 900_000,
             timestamp_close_ms=start_ms + 220 * 900_000,
             symbol="SOL",
             interval="15m",
-            open=bull_base,
-            high=bull_base + Decimal("2.20"),
-            low=bull_base - Decimal("0.10"),
-            close=bull_base + Decimal("2.00"),
+            open=Decimal("105.80"),
+            high=Decimal("107.30"),
+            low=Decimal("105.70"),
+            close=Decimal("107.20"),
             volume=Decimal("3200"),
             num_trades=300,
         )

@@ -44,7 +44,7 @@ def _make_hl_anomaly(
         funding_rate_hourly=0.000012,
         vwap_distance_pct=0.021,
         btc_1h_return_pct=0.008,
-        atr_14=Decimal("2.0"),
+        atr_14=Decimal("1.0"),
         bid_ask_spread=Decimal("0.01"),
         proposed_direction=SignalDirection.LONG,
         spot_perp_basis_pct=0.14,
@@ -69,7 +69,7 @@ def _make_pm_anomaly(
         no_token_id=f"no-{market_id}",
         tick_size=Decimal("0.01"),
         sz_decimals_or_tick=Decimal("0.01"),
-        current_price=Decimal("0.42"),
+        current_price=Decimal("0.32"),
         rvol_ratio=2.7,
         hours_to_resolution=18.5,
         market_volume_usd=Decimal("125000"),
@@ -410,6 +410,7 @@ async def test_telegram_per_trade_notifications_send_document_and_digest_idempot
     settings = Settings(
         _env_file=None,  # type: ignore[call-arg]
         EXECUTION_MODE=ExecutionMode.PAPER,
+        ENABLE_POLYMARKET=True,
         PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
         SQLITE_DB_PATH=str(db_path),
         REPORTS_DIR=str(reports_dir),
@@ -463,7 +464,7 @@ async def test_telegram_per_trade_notifications_send_document_and_digest_idempot
 
     def pm_quote_handler(request: httpx.Request) -> httpx.Response:
         if str(request.url).endswith("/midpoints"):
-            return httpx.Response(200, json={"yes-mkt-obs-1": "0.42"})
+            return httpx.Response(200, json={"yes-mkt-obs-1": "0.32"})
         return httpx.Response(404)
 
     orch = BoltEngineOrchestrator(settings=settings)

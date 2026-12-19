@@ -19,11 +19,18 @@ from src.domain.dtos import (
     AIVerificationResultDTO,
     AccountLedgerDTO,
     ApprovedOrderDTO,
+    BtcRegimeSnapshotDTO,
     MarketAnomalyDTO,
     RiskStateDTO,
     TradeRecordDTO,
 )
-from src.domain.enums import ExecutionMode, SignalDirection, StrategyType, VenueType
+from src.domain.enums import (
+    BtcRegimeState,
+    ExecutionMode,
+    SignalDirection,
+    StrategyType,
+    VenueType,
+)
 from src.domain.precision import round_hyperliquid_price, round_polymarket_price
 from src.infrastructure.db.audit_exporter import export_audit_report_csv
 from src.infrastructure.db.repositories import (
@@ -44,7 +51,7 @@ from src.infrastructure.notifications.telegram_bot import TelegramBotC2
 from src.infrastructure.telemetry.event_bus import TelemetryEventBus
 from src.infrastructure.venues.hyperliquid_client import HyperliquidClient
 from src.infrastructure.venues.polymarket_client import PolymarketClient
-from src.use_cases.gate1_quant_filter import Gate1QuantFilter
+from src.use_cases.gate1_quant_filter import Gate1QuantFilter, compute_btc_4h_regime
 from src.use_cases.gate2_ai_verifier import Gate2AIVerifier
 from src.use_cases.gate3_risk_engine import Gate3RiskEngine
 from src.use_cases.portfolio_manager import PortfolioManager
@@ -134,6 +141,10 @@ class BoltEngineOrchestrator:
         self._latest_live_prices: Dict[str, Decimal] = {}
         self._latest_pm_token_prices: Dict[str, Decimal] = {}
         self._empty_reconcile_ticks: int = 0
+        self._btc_regime: BtcRegimeSnapshotDTO = BtcRegimeSnapshotDTO(
+            state=BtcRegimeState.NEUTRAL,
+            computed_at_utc=datetime.now(timezone.utc),
+        )
 
         self.ledger_repo = AccountLedgerRepository(self.db_client)
         self.risk_state_repo = RiskStateRepository(self.db_client)
@@ -174,6 +185,8 @@ class BoltEngineOrchestrator:
             pm_snapshot_repo=self.pm_snapshot_repo,
             hl_min_rvol=self.settings.hl_min_rvol,
             hl_min_oi_delta_1h=self.settings.hl_min_oi_delta_1h,
+            hl_max_breakout_vwap_zscore=self.settings.hl_max_breakout_vwap_zscore,
+            enable_polymarket=self.settings.enable_polymarket,
             telemetry_bus=self.telemetry_bus,
         )
         self.gate2 = Gate2AIVerifier(
@@ -194,6 +207,7 @@ class BoltEngineOrchestrator:
             trade_repo=self.trade_repo,
             ledger_repo=self.ledger_repo,
             risk_state_repo=self.risk_state_repo,
+            brier_repo=self.brier_repo,
             starting_daily_equity_usd=self.settings.paper_initial_equity_usd,
             hl_min_order_usd=self.settings.hl_min_order_usd,
             polymarket_min_shares=self.settings.polymarket_min_shares,
@@ -202,7 +216,20 @@ class BoltEngineOrchestrator:
             max_concurrent_open_positions=self.settings.max_concurrent_open_positions,
             hyperliquid_allocation_pct=Decimal(str(self.settings.hyperliquid_allocation_pct)),
             polymarket_allocation_pct=Decimal(str(self.settings.polymarket_allocation_pct)),
+            enable_polymarket=self.settings.enable_polymarket,
             hl_sl_atr_multiplier=self.settings.hl_sl_atr_multiplier,
+            hl_min_sl_distance_pct=self.settings.hl_min_sl_distance_pct,
+            hl_max_sl_distance_pct=self.settings.hl_max_sl_distance_pct,
+            symbol_sl_cooldown_hours=self.settings.symbol_sl_cooldown_hours,
+            counter_trend_risk_scale=self.settings.counter_trend_risk_scale,
+            tier1_risk_pct=self.settings.tier1_risk_pct,
+            tier2_risk_pct=self.settings.tier2_risk_pct,
+            tier3_locked_risk_pct=self.settings.tier3_locked_risk_pct,
+            tier3_unlocked_risk_pct=self.settings.tier3_unlocked_risk_pct,
+            tier3_min_trades_unlock=self.settings.tier3_min_trades_unlock,
+            tier3_brier_unlock_threshold=self.settings.tier3_brier_unlock_threshold,
+            max_portfolio_open_risk_pct=self.settings.max_portfolio_open_risk_pct,
+            circuit_breaker_hours=self.settings.circuit_breaker_hours,
             tp_sl_ratio=self.settings.tp_sl_ratio,
             tp_sl_ratio_mean_rev=self.settings.tp_sl_ratio_mean_rev,
             runner_max_tp_r=self.settings.runner_max_tp_r,
@@ -231,6 +258,7 @@ class BoltEngineOrchestrator:
                 reason=reason,
                 live_prices=self._latest_live_prices or None,
                 live_token_prices=self._latest_pm_token_prices or None,
+                preserve_protected_winners=True,
             )
 
         self.gate3.set_emergency_halt_handler(_rule2_halt_handler)
@@ -446,8 +474,73 @@ class BoltEngineOrchestrator:
         )
         total = ledger.equity_usd
         if venue == VenueType.HYPERLIQUID:
-            return total * Decimal(str(self.settings.hyperliquid_allocation_pct))
-        return total * Decimal(str(self.settings.polymarket_allocation_pct))
+            return total * Decimal(str(self.settings.effective_hyperliquid_allocation_pct))
+        return total * Decimal(str(self.settings.effective_polymarket_allocation_pct))
+
+    async def refresh_btc_4h_regime(
+        self,
+        now_utc: Optional[datetime] = None,
+    ) -> BtcRegimeSnapshotDTO:
+        """
+        BOLT v2.1.3 Adaptive BTC 4H Macro Regime Updater (1 lightweight cached REST call
+        per 5m HL scan cycle, $0 AI cost). Fails open to NEUTRAL if the BTC candle fetch
+        fails or times out so scanning never stalls.
+        """
+        ref_now = now_utc or datetime.now(timezone.utc)
+        now_ms = int(ref_now.timestamp() * 1000)
+        start_ms = now_ms - (104 * 3_600_000)
+        try:
+            candles_1h = await self.hl_client.fetch_candles(
+                coin="BTC",
+                interval="1h",
+                start_time_ms=start_ms,
+                end_time_ms=now_ms,
+            )
+            snapshot = compute_btc_4h_regime(
+                candles_1h=candles_1h,
+                now_utc=ref_now,
+                now_ms=now_ms,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[WARN] BTC 4H regime fetch failed (failing open to NEUTRAL): %s",
+                exc,
+            )
+            snapshot = BtcRegimeSnapshotDTO(
+                state=BtcRegimeState.NEUTRAL,
+                computed_at_utc=ref_now,
+            )
+
+        self._btc_regime = snapshot
+        self.gate3.set_btc_regime(snapshot)
+        chg6_str = (
+            f"{snapshot.btc_6h_chg_pct:+.2f}%"
+            if snapshot.btc_6h_chg_pct is not None
+            else "N/A"
+        )
+        chg24_str = (
+            f"{snapshot.btc_24h_chg_pct:+.2f}%"
+            if snapshot.btc_24h_chg_pct is not None
+            else "N/A"
+        )
+        self.telemetry_bus.emit(
+            venue=VenueType.HYPERLIQUID.value,
+            symbol="BTC",
+            strategy="MACRO_REGIME",
+            stage="REGIME_STATUS",
+            outcome="PASS",
+            direction="NONE",
+            reason=f"BTC 4H regime={snapshot.state.value} 6h={chg6_str} 24h={chg24_str}",
+            metrics={
+                "state": snapshot.state.value,
+                "btc_price": snapshot.btc_price,
+                "ema20_4h": snapshot.ema20_4h,
+                "btc_6h_chg_pct": snapshot.btc_6h_chg_pct,
+                "btc_24h_chg_pct": snapshot.btc_24h_chg_pct,
+            },
+            ts_utc=ref_now,
+        )
+        return snapshot
 
     async def fetch_live_price_for_order(
         self,
@@ -602,6 +695,32 @@ class BoltEngineOrchestrator:
                 if (not is_long) and not (Decimal("0") < new_tp < fill_px < new_sl):
                     return None
 
+                # BOLT v2.1.3 post-rebase SL bounds re-validation
+                sl_ok_post, sl_code_post, sl_reason_post = Gate3RiskEngine.check_hyperliquid_sl_distance_bounds(
+                    entry_price=fill_px,
+                    sl_distance=abs(fill_px - new_sl),
+                    min_sl_distance_pct=self.settings.hl_min_sl_distance_pct,
+                    max_sl_distance_pct=self.settings.hl_max_sl_distance_pct,
+                )
+                if not sl_ok_post:
+                    logger.warning(
+                        "[VETO] Post-rebase %s on HYPERLIQUID %s: %s",
+                        sl_code_post,
+                        order.symbol_or_market_id,
+                        sl_reason_post,
+                    )
+                    self.telemetry_bus.emit(
+                        venue=order.venue.value,
+                        symbol=order.symbol_or_market_id,
+                        strategy=order.strategy_type.value,
+                        stage="EXECUTION",
+                        outcome="DROP",
+                        direction=order.direction.value,
+                        reason=sl_reason_post,
+                        metrics={"drop_code": sl_code_post, "fill_px": fill_px, "sl": new_sl},
+                    )
+                    return None
+
                 new_notional = (order.position_size_units * fill_px).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_UP
                 )
@@ -684,6 +803,45 @@ class BoltEngineOrchestrator:
                         tick_size=tick,
                         rounding=ROUND_DOWN,
                     )
+                # BOLT v2.1.3 Post-Rebase Implied R:R Enforcement (strictly AFTER live re-quote + rebase)
+                ok_pm_post, pm_post_reason = Gate3RiskEngine.check_polymarket_entry_and_rr_sanity(
+                    entry_price=fill_px,
+                    tick_size=tick,
+                    max_entry_price=self.settings.pm_max_entry_price,
+                    min_rr_ratio=self.settings.pm_min_rr_ratio,
+                    tp_price=new_tp,
+                    sl_price=new_sl,
+                )
+                if not ok_pm_post:
+                    logger.warning(
+                        "[VETO] PM_RR_POST_REQUOTE_REJECT on POLYMARKET %s: %s "
+                        "(entry=%s sl=%s tp=%s, delay_ms=%d)",
+                        order.symbol_or_market_id,
+                        pm_post_reason,
+                        fill_px,
+                        new_sl,
+                        new_tp,
+                        total_delay_ms,
+                    )
+                    self.telemetry_bus.emit(
+                        venue=order.venue.value,
+                        symbol=order.symbol_or_market_id,
+                        strategy=order.strategy_type.value,
+                        stage="EXECUTION",
+                        outcome="DROP",
+                        direction=order.direction.value,
+                        reason=f"PM_RR_POST_REQUOTE_REJECT: {pm_post_reason}",
+                        metrics={
+                            "drop_code": "PM_RR_POST_REQUOTE_REJECT",
+                            "entry_price": fill_px,
+                            "stop_loss": new_sl,
+                            "take_profit": new_tp,
+                            "quote_drift_pct": quote_drift_pct,
+                            "total_exec_delay_ms": total_delay_ms,
+                        },
+                    )
+                    return None
+
                 new_notional = (order.position_size_units * fill_px).quantize(
                     Decimal("0.01"), rounding=ROUND_DOWN
                 )
@@ -701,6 +859,33 @@ class BoltEngineOrchestrator:
                         "total_exec_delay_ms": total_delay_ms,
                     }
                 )
+
+            # LIVE / SEMI_AUTO post-requote Polymarket implied R:R enforcement
+            ok_pm_live, pm_live_reason = Gate3RiskEngine.check_polymarket_entry_and_rr_sanity(
+                entry_price=live_quote,
+                tick_size=order.tick_size,
+                max_entry_price=self.settings.pm_max_entry_price,
+                min_rr_ratio=self.settings.pm_min_rr_ratio,
+                tp_price=order.take_profit_price,
+                sl_price=order.stop_loss_price,
+            )
+            if not ok_pm_live:
+                logger.warning(
+                    "[VETO] PM_RR_POST_REQUOTE_REJECT on LIVE POLYMARKET %s: %s",
+                    order.symbol_or_market_id,
+                    pm_live_reason,
+                )
+                self.telemetry_bus.emit(
+                    venue=order.venue.value,
+                    symbol=order.symbol_or_market_id,
+                    strategy=order.strategy_type.value,
+                    stage="EXECUTION",
+                    outcome="DROP",
+                    direction=order.direction.value,
+                    reason=f"PM_RR_POST_REQUOTE_REJECT: {pm_live_reason}",
+                    metrics={"drop_code": "PM_RR_POST_REQUOTE_REJECT"},
+                )
+                return None
 
             return order.model_copy(
                 update={
@@ -893,21 +1078,94 @@ class BoltEngineOrchestrator:
         return approved_orders
 
     async def run_single_scan_cycle(self) -> int:
+        await self.refresh_btc_4h_regime()
         hl_anomalies = await self.gate1.scan_hyperliquid()
         await self._record_funnel_metrics(
             hl_scanned=self.gate1.last_hl_scanned_count,
             hl_passed_gate1=len(hl_anomalies),
         )
-        pm_anomalies = await self.gate1.scan_polymarket()
-        await self._record_funnel_metrics(
-            pm_scanned=self.gate1.last_pm_scanned_count,
-            pm_passed_gate1=len(pm_anomalies),
-        )
+        pm_anomalies: list[MarketAnomalyDTO] = []
+        if self.settings.enable_polymarket:
+            pm_anomalies = await self.gate1.scan_polymarket()
+            await self._record_funnel_metrics(
+                pm_scanned=self.gate1.last_pm_scanned_count,
+                pm_passed_gate1=len(pm_anomalies),
+            )
         all_anomalies = hl_anomalies + pm_anomalies
 
         await self.process_anomalies_batch(all_anomalies)
         await self.reconcile_positions_once()
         return len(all_anomalies)
+
+    async def monitor_open_positions_fast_once(self) -> int:
+        """
+        BOLT v2.1.3 Fast 15-Second Open-Position Monitor (`POSITION_MONITOR_INTERVAL_SECONDS=15`):
+        - Zero Idle API Waste: skips `allMids` and Polymarket midpoint polling completely
+          when 0 positions are open in SQLite.
+        - When >= 1 position is open, polls lightweight `allMids` (and PM midpoints if any
+          PM trade is open) to evaluate ratchets, MFE/MAE, SL/TP hits, and Rule 2 CB 4x faster.
+        """
+        open_trades = await self.trade_repo.list_open_trades()
+        if not open_trades:
+            return 0
+
+        live_prices: Dict[str, Decimal] = {}
+        pm_token_prices: Dict[str, Decimal] = {}
+
+        hl_open = [t for t in open_trades if t.venue == VenueType.HYPERLIQUID]
+        if hl_open:
+            try:
+                live_prices = await self.hl_client.fetch_all_mids()
+            except Exception as exc:
+                logger.warning("[WARN] Fast 15s HL allMids fetch failed: %s", exc)
+
+        pm_open = [t for t in open_trades if t.venue == VenueType.POLYMARKET]
+        if pm_open:
+            token_ids = [t.target_token_id for t in pm_open if t.target_token_id]
+            if token_ids:
+                try:
+                    pm_token_prices = await self.pm_client.fetch_midpoints_batch(token_ids)
+                except Exception as exc:
+                    logger.warning("[WARN] Fast 15s PM midpoints fetch failed: %s", exc)
+
+        if not live_prices and not pm_token_prices:
+            return 0
+
+        cb_alert_text: Optional[str] = None
+        async with self._funnel_lock:
+            if live_prices:
+                self._latest_live_prices.update(live_prices)
+            if pm_token_prices:
+                self._latest_pm_token_prices.update(pm_token_prices)
+
+            updated = await self.portfolio.reconcile_open_positions(
+                live_prices=live_prices,
+                live_token_prices=pm_token_prices,
+            )
+
+            remaining_open = await self.trade_repo.list_open_trades()
+            if remaining_open:
+                unrealized_pnl = await self.portfolio.calculate_unrealized_pnl(
+                    live_prices=self._latest_live_prices,
+                    live_token_prices=self._latest_pm_token_prices,
+                )
+                ledger = await self.ledger_repo.get_ledger(
+                    default_initial_equity_usd=self.settings.paper_initial_equity_usd
+                )
+                cb_state = await self.gate3.check_circuit_breaker(
+                    current_equity_usd=ledger.equity_usd,
+                    unrealized_pnl_usd=unrealized_pnl,
+                )
+                if cb_state.is_active:
+                    cb_alert_text = (
+                        f"[VETO] CIRCUIT BREAKER TRIGGERED DURING FAST MONITOR\n"
+                        f"Reason: {cb_state.reason}\n"
+                        f"Rolling 24h PnL (incl. unrealized): ${cb_state.rolling_24h_pnl_usd:.2f}"
+                    )
+
+        if cb_alert_text is not None:
+            await self.telegram_c2.send_message(cb_alert_text)
+        return len(updated)
 
     async def _check_empty_book_hl_orphans(self) -> None:
         if not _is_valid_non_zero_evm_address(
@@ -1301,6 +1559,7 @@ class BoltEngineOrchestrator:
         async def _hl_loop() -> None:
             while not event.is_set():
                 try:
+                    await self.refresh_btc_4h_regime()
                     anomalies = await self.gate1.scan_hyperliquid()
                     await self._record_funnel_metrics(
                         hl_scanned=self.gate1.last_hl_scanned_count,
@@ -1315,18 +1574,30 @@ class BoltEngineOrchestrator:
 
         async def _pm_loop() -> None:
             while not event.is_set():
+                if self.settings.enable_polymarket:
+                    try:
+                        anomalies = await self.gate1.scan_polymarket()
+                        await self._record_funnel_metrics(
+                            pm_scanned=self.gate1.last_pm_scanned_count,
+                            pm_passed_gate1=len(anomalies),
+                        )
+                        await self.process_anomalies_batch(anomalies)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.error("[ERROR] Polymarket scan loop error: %s", exc)
+                await _wait_or_stop(event, self.POLYMARKET_SCAN_INTERVAL_SEC)
+
+        async def _position_monitor_loop() -> None:
+            monitor_interval = max(1, int(self.settings.position_monitor_interval_seconds))
+            while not event.is_set():
                 try:
-                    anomalies = await self.gate1.scan_polymarket()
-                    await self._record_funnel_metrics(
-                        pm_scanned=self.gate1.last_pm_scanned_count,
-                        pm_passed_gate1=len(anomalies),
-                    )
-                    await self.process_anomalies_batch(anomalies)
+                    await self.monitor_open_positions_fast_once()
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.error("[ERROR] Polymarket scan loop error: %s", exc)
-                await _wait_or_stop(event, self.POLYMARKET_SCAN_INTERVAL_SEC)
+                    logger.error("[ERROR] Fast position monitor loop error: %s", exc)
+                await _wait_or_stop(event, monitor_interval)
 
         async def _reconcile_loop() -> None:
             while not event.is_set():
@@ -1358,11 +1629,13 @@ class BoltEngineOrchestrator:
 
         tasks = [
             asyncio.create_task(_hl_loop(), name="bolt-hl-loop"),
-            asyncio.create_task(_pm_loop(), name="bolt-pm-loop"),
+            asyncio.create_task(_position_monitor_loop(), name="bolt-position-monitor-loop"),
             asyncio.create_task(_reconcile_loop(), name="bolt-reconcile-loop"),
             asyncio.create_task(_digest_loop(), name="bolt-digest-loop"),
             asyncio.create_task(_telegram_loop(), name="bolt-telegram-loop"),
         ]
+        if self.settings.enable_polymarket:
+            tasks.append(asyncio.create_task(_pm_loop(), name="bolt-pm-loop"))
         try:
             await asyncio.gather(*tasks)
         except asyncio.CancelledError:

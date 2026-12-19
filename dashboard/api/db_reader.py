@@ -11,12 +11,15 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from dashboard.api.auth import DashboardConfig
 from dashboard.api.schemas import (
+    BtcRegimeStatus,
+    CircuitBreakerStatus,
     DecisionItem,
     EquityPoint,
     Funnel24hMetrics,
     HealthResponse,
     LeaderboardEntry,
     OpenPositionItem,
+    OverviewResponse,
     SnapshotResponse,
     StrategyBreakdownEntry,
     SummaryMetrics,
@@ -355,6 +358,72 @@ class ReadOnlyTelemetryReader:
         finally:
             conn.close()
 
+    def read_latest_btc_regime(self) -> BtcRegimeStatus:
+        """
+        Parses the latest REGIME_STATUS telemetry event from telemetry_events.jsonl,
+        falling back cleanly to NEUTRAL if absent or unreadable.
+        """
+        events = self.read_recent_events(limit=200)
+        for ev in reversed(events):
+            if ev.stage != "REGIME_STATUS":
+                continue
+            m = ev.metrics if isinstance(ev.metrics, dict) else {}
+            raw_state = str(m.get("state") or "NEUTRAL").strip().upper()
+            if raw_state not in ("SEVERE_BEAR", "NEUTRAL", "SEVERE_BULL"):
+                raw_state = "NEUTRAL"
+            return BtcRegimeStatus(
+                state=raw_state,
+                btc_6h_chg_pct=_safe_opt_float(m.get("btc_6h_chg_pct")),
+                btc_24h_chg_pct=_safe_opt_float(m.get("btc_24h_chg_pct")),
+            )
+        return BtcRegimeStatus(state="NEUTRAL", btc_6h_chg_pct=None, btc_24h_chg_pct=None)
+
+    @staticmethod
+    def _compute_portfolio_open_risk_usd(open_positions: Sequence[OpenPositionItem]) -> float:
+        total = 0.0
+        for pos in open_positions:
+            if pos.strategy == "POLY_STRUCTURAL_ARB" or pos.entry_price <= 0.0:
+                continue
+            is_long_like = pos.direction in ("LONG", "BUY_YES", "BUY_NO")
+            if pos.ratchet_stage >= 1:
+                protected = (
+                    pos.stop_loss_price >= pos.entry_price
+                    if is_long_like
+                    else pos.stop_loss_price <= pos.entry_price
+                )
+                if protected:
+                    continue
+            downside = (
+                (pos.entry_price - pos.stop_loss_price)
+                if is_long_like
+                else (pos.stop_loss_price - pos.entry_price)
+            )
+            if downside <= 0.0:
+                continue
+            if pos.venue == "POLYMARKET":
+                stake = pos.position_size_usd if pos.position_size_usd > 0.0 else (pos.position_size_units * pos.entry_price)
+                total += stake * (downside / pos.entry_price)
+            else:
+                total += downside * pos.position_size_units
+        return round(max(0.0, total), 2)
+
+    def build_overview(self, now_utc: Optional[datetime] = None) -> OverviewResponse:
+        """
+        Builds the compact read-only `/api/v1/overview` payload exposing BTC 4H regime,
+        Circuit Breaker status/resume timestamp, portfolio open risk, and Polymarket flag.
+        """
+        snap = self.build_snapshot(now_utc=now_utc)
+        return OverviewResponse(
+            schema_version=snap.schema_version,
+            generated_at_utc=snap.generated_at_utc,
+            db_connected=snap.db_connected,
+            btc_regime=snap.summary.btc_regime,
+            circuit_breaker=snap.summary.circuit_breaker,
+            portfolio_open_risk_usd=snap.summary.portfolio_open_risk_usd,
+            portfolio_max_risk_usd=snap.summary.portfolio_max_risk_usd,
+            polymarket_enabled=snap.summary.polymarket_enabled,
+        )
+
     def compute_state_fingerprint(self) -> str:
         _, hb_age, _ = self.read_heartbeat()
         hb_bucket = (hb_age // 15) if hb_age is not None else -1
@@ -364,6 +433,7 @@ class ReadOnlyTelemetryReader:
             conn = self.open_readonly_connection()
             try:
                 ledger_cols = self._get_table_columns(conn, "account_ledger")
+                risk_cols = self._get_table_columns(conn, "risk_state")
                 trade_cols = self._get_table_columns(conn, "trades")
                 verif_cols = self._get_table_columns(conn, "ai_verifications")
                 eq = ""
@@ -371,6 +441,13 @@ class ReadOnlyTelemetryReader:
                     row = conn.execute("SELECT equity_usd, updated_at_utc FROM account_ledger WHERE id = 1").fetchone()
                     if row:
                         eq = f"{row['equity_usd']}:{row['updated_at_utc']}"
+                cb_sig = ""
+                if "circuit_breaker_until_utc" in risk_cols:
+                    r_row = conn.execute(
+                        "SELECT circuit_breaker_until_utc FROM risk_state WHERE id = 1"
+                    ).fetchone()
+                    if r_row and r_row["circuit_breaker_until_utc"]:
+                        cb_sig = str(r_row["circuit_breaker_until_utc"])
                 t_cnt = 0
                 open_sig = ""
                 if "order_id" in trade_cols:
@@ -394,7 +471,7 @@ class ReadOnlyTelemetryReader:
                 if "anomaly_id" in verif_cols:
                     row = conn.execute("SELECT COUNT(*) AS c FROM ai_verifications").fetchone()
                     v_cnt = int(row["c"]) if row else 0
-                return f"{eq}|{t_cnt}|{open_sig}|{v_cnt}|{last_evt}|{hb_bucket}"
+                return f"{eq}|{cb_sig}|{t_cnt}|{open_sig}|{v_cnt}|{last_evt}|{hb_bucket}"
             finally:
                 conn.close()
         except Exception:
@@ -409,6 +486,7 @@ class ReadOnlyTelemetryReader:
 
         engine_alive, hb_age, _ = self.read_heartbeat(now_epoch=ref_now.timestamp())
         recent_events = self.read_recent_events(limit=60)
+        btc_regime = self.read_latest_btc_regime()
 
         try:
             conn = self.open_readonly_connection()
@@ -439,6 +517,11 @@ class ReadOnlyTelemetryReader:
                     ai_calls_24h_used=0,
                     ai_calls_24h_cap=self._config.max_daily_ai_calls,
                     circuit_breaker_active=False,
+                    btc_regime=btc_regime,
+                    circuit_breaker=CircuitBreakerStatus(active=False, reason=None, resume_at_utc=None),
+                    portfolio_open_risk_usd=0.0,
+                    portfolio_max_risk_usd=round(start_eq * self._config.max_portfolio_open_risk_pct, 2),
+                    polymarket_enabled=self._config.enable_polymarket,
                     execution_mode=self._config.default_execution_mode,
                     engine_alive=engine_alive,
                     heartbeat_age_sec=hb_age,
@@ -1033,6 +1116,16 @@ class ReadOnlyTelemetryReader:
                         )
                     )
 
+            portfolio_open_risk_usd = self._compute_portfolio_open_risk_usd(open_positions)
+            portfolio_max_risk_usd = round(
+                max(0.0, equity_usd) * self._config.max_portfolio_open_risk_pct, 2
+            )
+            cb_status = CircuitBreakerStatus(
+                active=cb_active,
+                reason=(cb_reason or None) if cb_active else None,
+                resume_at_utc=cb_until if cb_active else None,
+            )
+
             summary = SummaryMetrics(
                 equity_usd=round(equity_usd, 2),
                 starting_equity_usd=round(starting_equity, 2),
@@ -1056,6 +1149,11 @@ class ReadOnlyTelemetryReader:
                 circuit_breaker_active=cb_active,
                 circuit_breaker_reason=cb_reason,
                 circuit_breaker_until_utc=cb_until,
+                btc_regime=btc_regime,
+                circuit_breaker=cb_status,
+                portfolio_open_risk_usd=portfolio_open_risk_usd,
+                portfolio_max_risk_usd=portfolio_max_risk_usd,
+                polymarket_enabled=self._config.enable_polymarket,
                 execution_mode=execution_mode,
                 engine_alive=engine_alive,
                 heartbeat_age_sec=hb_age,

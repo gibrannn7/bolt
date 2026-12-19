@@ -8,6 +8,8 @@ import {
   setStoredToken,
 } from "./lib/api";
 import type {
+  BtcRegimeState,
+  BtcRegimeStatus,
   SnapshotResponse,
   StreamConnectionState,
   TelemetryEventItem,
@@ -22,6 +24,17 @@ import { DecisionFeedPanel } from "./components/DecisionFeedPanel";
 import { TokenGate } from "./components/TokenGate";
 import { useLiveMarketPrices } from "./hooks/useLiveMarketPrices";
 
+function formatCountdownHms(targetIso: string | null, nowMs: number): string | null {
+  if (!targetIso) return null;
+  const targetMs = Date.parse(targetIso);
+  if (!Number.isFinite(targetMs)) return null;
+  const remSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
+  const hrs = Math.floor(remSec / 3600);
+  const mins = Math.floor((remSec % 3600) / 60);
+  const secs = remSec % 60;
+  return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
 export const App: React.FC = () => {
   const [token, setToken] = useState<string>(() => getStoredToken());
   const [authRequired, setAuthRequired] = useState<boolean>(false);
@@ -32,6 +45,9 @@ export const App: React.FC = () => {
   const [events, setEvents] = useState<TelemetryEventItem[]>([]);
   const [latestLiveEvent, setLatestLiveEvent] =
     useState<TelemetryEventItem | null>(null);
+  const [btcRegimeOverride, setBtcRegimeOverride] =
+    useState<BtcRegimeStatus | null>(null);
+  const [cbNowMs, setCbNowMs] = useState<number>(() => Date.now());
   const [streamState, setStreamState] =
     useState<StreamConnectionState>("OFFLINE");
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -111,6 +127,26 @@ export const App: React.FC = () => {
             return [...prev.slice(-119), ev];
           });
           setLatestLiveEvent(ev);
+          if (ev.stage === "REGIME_STATUS" && ev.metrics) {
+            const rawState = String(ev.metrics.state || "NEUTRAL").toUpperCase();
+            const validState: BtcRegimeState =
+              rawState === "SEVERE_BEAR" || rawState === "SEVERE_BULL"
+                ? rawState
+                : "NEUTRAL";
+            const chg6 =
+              typeof ev.metrics.btc_6h_chg_pct === "number"
+                ? ev.metrics.btc_6h_chg_pct
+                : null;
+            const chg24 =
+              typeof ev.metrics.btc_24h_chg_pct === "number"
+                ? ev.metrics.btc_24h_chg_pct
+                : null;
+            setBtcRegimeOverride({
+              state: validState,
+              btc_6h_chg_pct: chg6,
+              btc_24h_chg_pct: chg24,
+            });
+          }
         },
         onPulse: () => {
           if (!cancelled) {
@@ -191,6 +227,30 @@ export const App: React.FC = () => {
     onUnauthorized: handleLock,
   });
 
+  const cbActive = Boolean(
+    snapshot?.summary.circuit_breaker?.active ??
+      snapshot?.summary.circuit_breaker_active
+  );
+  const cbReason =
+    snapshot?.summary.circuit_breaker?.reason ??
+    snapshot?.summary.circuit_breaker_reason ??
+    "CIRCUIT_BREAKER_ACTIVE";
+  const cbResumeAt =
+    snapshot?.summary.circuit_breaker?.resume_at_utc ??
+    snapshot?.summary.circuit_breaker_until_utc ??
+    null;
+
+  useEffect(() => {
+    if (!cbActive || !cbResumeAt) return;
+    setCbNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setCbNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(id);
+    };
+  }, [cbActive, cbResumeAt]);
+
   if (authRequired) {
     return (
       <TokenGate
@@ -206,7 +266,7 @@ export const App: React.FC = () => {
       <div className="min-h-screen bg-[#0A0C0F] text-[#E6EDF3] flex items-center justify-center p-4">
         <div className="w-full max-w-md bg-[#111419] border border-[#222832] rounded-[3px] p-5 space-y-2 font-mono text-xs">
           <div className="text-[#10B981] font-semibold tracking-wider">
-            BOLT // v2.1.2 TELEMETRY
+            BOLT // v2.1.3 TELEMETRY
           </div>
           {loadError ? (
             <div className="text-[#EF4444]">
@@ -222,10 +282,13 @@ export const App: React.FC = () => {
     );
   }
 
+  const cbCountdown = cbActive ? formatCountdownHms(cbResumeAt, cbNowMs) : null;
+
   return (
     <div className="min-h-screen bg-[#0A0C0F] text-[#E6EDF3] flex flex-col">
       <HeaderBar
         summary={snapshot.summary}
+        btcRegimeOverride={btcRegimeOverride}
         openPositions={snapshot.open_positions}
         livePrices={livePrices}
         streamState={streamState}
@@ -242,6 +305,30 @@ export const App: React.FC = () => {
         openPositions={snapshot.open_positions}
         feedStatus={wsFeedStatus}
       />
+
+      {cbActive && (
+        <div className="border-b border-[#EF4444]/60 bg-[#EF4444]/10 px-3 sm:px-5 py-1.5">
+          <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-[#EF4444]">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#EF4444] shrink-0" />
+              <span className="font-semibold uppercase tracking-wider shrink-0">
+                CIRCUIT BREAKER ACTIVE
+              </span>
+              <span className="text-[#E6EDF3]/80 truncate">{cbReason}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 text-[10px] uppercase tracking-wider">
+              {cbCountdown !== null && (
+                <span className="px-1.5 py-0.5 border border-[#EF4444]/50 bg-[#0A0C0F] text-[#EF4444] rounded-[2px]">
+                  RESUME IN {cbCountdown}
+                </span>
+              )}
+              {cbResumeAt && (
+                <span className="text-[#848D97]">UNTIL {cbResumeAt}</span>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       <main className="flex-1 max-w-[1600px] w-full mx-auto px-3 sm:px-5 py-3.5 space-y-3.5">
         {!snapshot.db_connected && (
@@ -298,7 +385,7 @@ export const App: React.FC = () => {
       <footer className="border-t border-[#222832] bg-[#111419] px-3 sm:px-5 py-2">
         <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[#484F58] tabular-nums">
           <span>
-            BOLT v2.1.2 // READ-ONLY TELEMETRY SIDECAR // SCHEMA v{snapshot.schema_version}
+            BOLT v2.1.3 // READ-ONLY TELEMETRY SIDECAR // SCHEMA v{snapshot.schema_version}
           </span>
           <span>SNAPSHOT UTC: {snapshot.generated_at_utc}</span>
         </div>

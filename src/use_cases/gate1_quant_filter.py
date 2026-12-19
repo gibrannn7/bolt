@@ -10,13 +10,14 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
 from src.domain.dtos import (
+    BtcRegimeSnapshotDTO,
     CandleDTO,
     HyperliquidAssetContextDTO,
     MarketAnomalyDTO,
     PolymarketCandidateDTO,
     PolymarketSnapshotDTO,
 )
-from src.domain.enums import SignalDirection, StrategyType, VenueType
+from src.domain.enums import BtcRegimeState, SignalDirection, StrategyType, VenueType
 from src.domain.interfaces import (
     HyperliquidVenueAdapter,
     PolymarketSnapshotRepositoryProtocol,
@@ -35,10 +36,22 @@ _HTF_LOOKBACK_MS: int = 60 * 3_600_000  # 60h = 240 closed 15m bars for EMA-200 
 _PM_SPORTS_NOISE_RE = re.compile(
     r"(?i)(?:"
     r"\bvs\."
+    r"|\bavengers?\b"
+    r"|\bloki\b"
+    r"|\bmarvel\b"
+    r"|\bdisney\b"
+    r"|\bmovies?\b"
+    r"|\bbox\s+office\b"
+    r"|\bpgl\s+major\b"
+    r"|\bnatus\s+vincere\b"
+    r"|\bnavi\b"
+    r"|\bcounter[\s-]?strike\b"
     r"|\bcs2\b"
     r"|\bdota\b"
     r"|\bleague\s+of\s+legends\b"
     r"|\bvalorant\b"
+    r"|\bbo3\b"
+    r"|\bbo5\b"
     r"|\bnba\b"
     r"|\bnfl\b"
     r"|\bnhl\b"
@@ -49,6 +62,7 @@ _PM_SPORTS_NOISE_RE = re.compile(
     r"|\bufc\b"
     r"|\btennis\b"
     r"|\btweets?\b"
+    r"|\bmentions?\b"
     r"|\belon\s+musk\b"
     r"|\bpost\s+\d+\b"
     r"|\bfollowers\b"
@@ -56,7 +70,6 @@ _PM_SPORTS_NOISE_RE = re.compile(
     r"|\btiktok\b"
     r"|\bviews\b"
     r"|\bsubscribers\b"
-    r"|\bbox\s+office\b"
     r"|\brotten\s+tomatoes\b"
     r"|\boscars?\b"
     r"|\bgrammys?\b"
@@ -64,6 +77,7 @@ _PM_SPORTS_NOISE_RE = re.compile(
     r"|\bmrbeast\b"
     r")"
 )
+_FOUR_HOUR_MS: int = 4 * 3_600_000
 
 
 def _to_finite_float_array(values: Sequence[float | Decimal] | np.ndarray) -> np.ndarray:
@@ -548,6 +562,93 @@ def evaluate_btc_macro_regime(
     return True
 
 
+def compute_btc_4h_regime(
+    candles_1h: Sequence[CandleDTO],
+    now_utc: Optional[datetime] = None,
+    now_ms: Optional[int] = None,
+) -> BtcRegimeSnapshotDTO:
+    """
+    BOLT v2.1.3 Adaptive BTC 4H Macro Regime Classifier ($0 AI cost):
+    Aggregates closed 1h BTC candles into UTC-aligned 4h bars to compute EMA20_4H,
+    btc_6h_chg_pct, and btc_24h_chg_pct:
+    - SEVERE_BEAR: btc_price < ema20_4h AND (btc_6h_chg_pct <= -2.5 OR btc_24h_chg_pct <= -3.0)
+    - SEVERE_BULL: btc_price > ema20_4h AND (btc_6h_chg_pct >= +2.5 OR btc_24h_chg_pct >= +3.0)
+    - NEUTRAL: all other conditions (and fails-open to NEUTRAL on insufficient bars).
+    """
+    ref_now = now_utc or datetime.now(timezone.utc)
+    ref_now_ms = now_ms if now_ms is not None else int(ref_now.timestamp() * 1000)
+
+    closed_1h = sorted(
+        [
+            c
+            for c in candles_1h
+            if c.close.is_finite()
+            and c.close > Decimal("0")
+            and (c.timestamp_close_ms <= 0 or c.timestamp_close_ms <= ref_now_ms)
+        ],
+        key=lambda c: c.timestamp_open_ms,
+    )
+    if not closed_1h:
+        return BtcRegimeSnapshotDTO(
+            state=BtcRegimeState.NEUTRAL,
+            computed_at_utc=ref_now,
+        )
+
+    btc_price = closed_1h[-1].close
+    btc_6h_chg_pct: Optional[float] = None
+    if len(closed_1h) >= 7 and closed_1h[-7].close > Decimal("0"):
+        chg6 = float((btc_price - closed_1h[-7].close) / closed_1h[-7].close) * 100.0
+        if math.isfinite(chg6):
+            btc_6h_chg_pct = round(chg6, 4)
+
+    btc_24h_chg_pct: Optional[float] = None
+    if len(closed_1h) >= 25 and closed_1h[-25].close > Decimal("0"):
+        chg24 = float((btc_price - closed_1h[-25].close) / closed_1h[-25].close) * 100.0
+        if math.isfinite(chg24):
+            btc_24h_chg_pct = round(chg24, 4)
+
+    # Aggregate 1h bars into UTC-aligned 4h buckets
+    buckets: Dict[int, List[CandleDTO]] = {}
+    for candle in closed_1h:
+        b_id = candle.timestamp_open_ms // _FOUR_HOUR_MS
+        buckets.setdefault(b_id, []).append(candle)
+
+    ordered_ids = sorted(buckets.keys())
+    complete_4h_closes = [
+        buckets[b][-1].close for b in ordered_ids if len(buckets[b]) >= 4
+    ]
+    all_4h_closes = [buckets[b][-1].close for b in ordered_ids]
+    closes_4h = complete_4h_closes if len(complete_4h_closes) >= 20 else all_4h_closes
+
+    ema20_4h: Optional[Decimal] = None
+    if len(closes_4h) >= 20:
+        ema_arr = calculate_ema_series(closes_4h, period=20)
+        if ema_arr.size > 0 and math.isfinite(float(ema_arr[-1])):
+            ema20_4h = Decimal(f"{float(ema_arr[-1]):.4f}")
+
+    state = BtcRegimeState.NEUTRAL
+    if ema20_4h is not None:
+        if btc_price < ema20_4h and (
+            (btc_6h_chg_pct is not None and btc_6h_chg_pct <= -2.5)
+            or (btc_24h_chg_pct is not None and btc_24h_chg_pct <= -3.0)
+        ):
+            state = BtcRegimeState.SEVERE_BEAR
+        elif btc_price > ema20_4h and (
+            (btc_6h_chg_pct is not None and btc_6h_chg_pct >= 2.5)
+            or (btc_24h_chg_pct is not None and btc_24h_chg_pct >= 3.0)
+        ):
+            state = BtcRegimeState.SEVERE_BULL
+
+    return BtcRegimeSnapshotDTO(
+        state=state,
+        btc_price=btc_price,
+        ema20_4h=ema20_4h,
+        btc_6h_chg_pct=btc_6h_chg_pct,
+        btc_24h_chg_pct=btc_24h_chg_pct,
+        computed_at_utc=ref_now,
+    )
+
+
 class Gate1QuantFilter:
     """
     Gate 1 Deterministic Multi-Regime Quant & Microstructure Filter (BOLT v2.0):
@@ -575,6 +676,7 @@ class Gate1QuantFilter:
     MIN_CLV_RATIO: float = 0.65
     MAX_ABS_SPOT_PERP_BASIS_PCT: float = 0.45
     MAX_VWAP_ZSCORE: float = 2.4
+    MAX_BREAKOUT_VWAP_ZSCORE: float = 1.5
     MAX_VWAP_HARD_CEILING_PCT: float = 0.10
     MIN_VWAP_STD_REL_EPS: float = 1e-4
     MIN_MOMENTUM_COMPOSITE_SCORE: Decimal = Decimal("76")
@@ -717,6 +819,7 @@ class Gate1QuantFilter:
         max_concurrent_candles: int = 3,
         hl_min_rvol: Optional[float | Decimal] = None,
         hl_min_oi_delta_1h: Optional[float | Decimal] = None,
+        hl_max_breakout_vwap_zscore: Optional[float | Decimal] = None,
         hl_min_clv: Optional[float] = None,
         hl_min_momentum_score: Optional[Decimal | float] = None,
         hl_require_htf_trend: bool = True,
@@ -727,12 +830,22 @@ class Gate1QuantFilter:
         hl_mean_rev_min_clv: Optional[float] = None,
         hl_mean_rev_long_max_rsi: Optional[float] = None,
         hl_mean_rev_short_min_rsi: Optional[float] = None,
+        enable_polymarket: bool = True,
+        pm_extra_denylist_keywords: Optional[Sequence[str]] = None,
         telemetry_bus: Optional[TelemetryEventBusProtocol] = None,
     ) -> None:
         self._hl_client = hyperliquid_client
         self._pm_client = polymarket_client
         self._pm_snapshot_repo = pm_snapshot_repo
         self._telemetry_bus = telemetry_bus
+        self._enable_polymarket = bool(enable_polymarket)
+        self._extra_pm_noise_re: Optional[re.Pattern[str]] = None
+        if pm_extra_denylist_keywords:
+            cleaned_kw = [re.escape(k.strip()) for k in pm_extra_denylist_keywords if k and k.strip()]
+            if cleaned_kw:
+                self._extra_pm_noise_re = re.compile(
+                    r"(?i)(?:" + "|".join(rf"\b{kw}\b" for kw in cleaned_kw) + r")"
+                )
         self._candle_semaphore = asyncio.Semaphore(max_concurrent_candles)
         self._min_rvol_ratio = (
             float(hl_min_rvol) if hl_min_rvol is not None else self.MIN_RVOL_RATIO
@@ -741,6 +854,11 @@ class Gate1QuantFilter:
             float(hl_min_oi_delta_1h)
             if hl_min_oi_delta_1h is not None
             else self.MIN_OI_DELTA_1H_PCT
+        )
+        self._max_breakout_vwap_zscore = (
+            float(hl_max_breakout_vwap_zscore)
+            if hl_max_breakout_vwap_zscore is not None
+            else self.MAX_BREAKOUT_VWAP_ZSCORE
         )
         self._min_clv_ratio = (
             float(hl_min_clv) if hl_min_clv is not None else self.MIN_CLV_RATIO
@@ -1003,7 +1121,7 @@ class Gate1QuantFilter:
             if math.isfinite(z_raw):
                 vwap_zscore = z_raw
 
-        max_band_dec = Decimal(str(self.MAX_VWAP_ZSCORE)) * vwap_std
+        max_band_dec = Decimal(str(self._max_breakout_vwap_zscore)) * vwap_std
         hard_ceiling_dec = Decimal(str(self.MAX_VWAP_HARD_CEILING_PCT)) * daily_vwap
 
         direction: Optional[SignalDirection] = None
@@ -1269,7 +1387,9 @@ class Gate1QuantFilter:
         `best_ask_yes + best_ask_no < 0.985` with top-of-book depth >= $50 on both legs.
         Bypasses Gate 2 AI completely for zero AI spend.
         """
-        if self.is_polymarket_noise(candidate.question):
+        if self.is_polymarket_noise(candidate.question) or (
+            self._extra_pm_noise_re is not None and bool(self._extra_pm_noise_re.search(candidate.question or ""))
+        ):
             return None
         if not candidate.yes_token_id or not candidate.no_token_id:
             return None
@@ -1362,7 +1482,9 @@ class Gate1QuantFilter:
         """
         if is_warmup is True:
             return None
-        if self.is_polymarket_sports_noise(candidate.question):
+        if self.is_polymarket_sports_noise(candidate.question) or (
+            self._extra_pm_noise_re is not None and bool(self._extra_pm_noise_re.search(candidate.question or ""))
+        ):
             return None
         if not math.isfinite(candidate.hours_to_resolution):
             return None
@@ -1726,6 +1848,8 @@ class Gate1QuantFilter:
         now_ms: Optional[int] = None,
     ) -> List[MarketAnomalyDTO]:
         self.last_pm_scanned_count = 0
+        if not self._enable_polymarket:
+            return []
         if self._pm_client is None:
             return []
         candidates = await self._pm_client.discover_short_horizon_markets()

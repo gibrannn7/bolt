@@ -1,7 +1,7 @@
 import logging
 import math
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Sequence
 
 from src.config.settings import Settings
@@ -31,7 +31,12 @@ from src.domain.interfaces import (
     TelemetryEventBusProtocol,
     TradeRepositoryProtocol,
 )
-from src.domain.precision import round_hyperliquid_price, safe_decimal
+from src.domain.precision import (
+    round_hyperliquid_price,
+    round_polymarket_price,
+    safe_decimal,
+)
+from src.use_cases.gate1_quant_filter import Gate1QuantFilter
 from src.use_cases.gate3_risk_engine import Gate3RiskEngine
 
 logger = logging.getLogger(__name__)
@@ -334,6 +339,14 @@ class PortfolioManager:
 
         margin_eligible: List[MarketAnomalyDTO] = []
         for anom in anomalies:
+            if (
+                anom.venue == VenueType.POLYMARKET
+                and not self._settings.enable_polymarket
+            ):
+                self._emit_shield_event(
+                    anom, "DROP", "Polymarket disabled via ENABLE_POLYMARKET=false", ref_now
+                )
+                continue
             if (anom.venue, anom.symbol_or_market_id) in open_keys:
                 logger.info(
                     "[INFO] Pre-Gate-2 Shield: Skipping %s (position/approval already active on %s).",
@@ -342,7 +355,62 @@ class PortfolioManager:
                 )
                 self._emit_shield_event(anom, "DROP", "Position or pending approval already open", ref_now)
                 continue
+            if (
+                self._settings.symbol_sl_cooldown_hours > 0
+                and hasattr(self._trade_repo, "get_last_stop_loss_closed_at")
+            ):
+                last_sl_dt = await self._trade_repo.get_last_stop_loss_closed_at(
+                    anom.symbol_or_market_id
+                )
+                if last_sl_dt is not None:
+                    elapsed_sl = ref_now - last_sl_dt
+                    if elapsed_sl < timedelta(hours=self._settings.symbol_sl_cooldown_hours):
+                        logger.info(
+                            "[INFO] Pre-Gate-2 Shield: Skipping %s (SL_WHIPSAW_COOLDOWN: last CLOSED_SL %.1fh ago < %dh).",
+                            anom.symbol_or_market_id,
+                            elapsed_sl.total_seconds() / 3600.0,
+                            self._settings.symbol_sl_cooldown_hours,
+                        )
+                        self._emit_shield_event(
+                            anom,
+                            "DROP",
+                            f"SL_WHIPSAW_COOLDOWN ({elapsed_sl.total_seconds() / 3600.0:.1f}h < {self._settings.symbol_sl_cooldown_hours}h)",
+                            ref_now,
+                        )
+                        continue
+            if anom.venue == VenueType.HYPERLIQUID:
+                if (
+                    anom.atr_14 is not None
+                    and anom.atr_14.is_finite()
+                    and anom.atr_14 > Decimal("0")
+                    and anom.current_price.is_finite()
+                    and anom.current_price > Decimal("0")
+                ):
+                    est_sl_dist = self._settings.hl_sl_atr_multiplier * anom.atr_14
+                    sl_ok, _sl_code, sl_reason = Gate3RiskEngine.check_hyperliquid_sl_distance_bounds(
+                        entry_price=anom.current_price,
+                        sl_distance=est_sl_dist,
+                        min_sl_distance_pct=self._settings.hl_min_sl_distance_pct,
+                        max_sl_distance_pct=self._settings.hl_max_sl_distance_pct,
+                    )
+                    if not sl_ok:
+                        logger.info(
+                            "[INFO] Pre-Gate-2 Shield: Skipping Hyperliquid %s (%s).",
+                            anom.symbol_or_market_id,
+                            sl_reason,
+                        )
+                        self._emit_shield_event(anom, "DROP", sl_reason, ref_now)
+                        continue
             if anom.venue == VenueType.POLYMARKET:
+                if Gate1QuantFilter.is_polymarket_noise(anom.asset_name_or_question):
+                    logger.info(
+                        "[INFO] Pre-Gate-2 Shield: Skipping Polymarket %s (entertainment/sports/vanity blacklist).",
+                        anom.symbol_or_market_id,
+                    )
+                    self._emit_shield_event(
+                        anom, "DROP", "Polymarket entertainment/sports/vanity blacklist", ref_now
+                    )
+                    continue
                 if anom.strategy_type != StrategyType.POLY_STRUCTURAL_ARB:
                     pm_entry_px = (
                         (Decimal("1") - anom.current_price)
@@ -397,9 +465,9 @@ class PortfolioManager:
                     if risk_engine is not None
                     else Decimal(
                         str(
-                            self._settings.hyperliquid_allocation_pct
+                            self._settings.effective_hyperliquid_allocation_pct
                             if anom.venue == VenueType.HYPERLIQUID
-                            else self._settings.polymarket_allocation_pct
+                            else self._settings.effective_polymarket_allocation_pct
                         )
                     )
                 )
@@ -475,7 +543,16 @@ class PortfolioManager:
                                 ref_now,
                             )
                             continue
-                        if age_min < routine_cooldown_min:
+                        effective_routine_cd_min = routine_cooldown_min
+                        if (
+                            anom.venue == VenueType.POLYMARKET
+                            and bool(last_meta.get("is_step2a_short_circuit"))
+                        ):
+                            effective_routine_cd_min = max(
+                                routine_cooldown_min,
+                                float(self._settings.pm_stale_cooldown_minutes),
+                            )
+                        if age_min < effective_routine_cd_min:
                             if self.is_extreme_hyperliquid_breakout(anom):
                                 logger.info(
                                     "[INFO] Pre-Gate-2 Shield: Extreme HL breakout %s (RVOL=%.2fx, |OI_1h|=%.2f%%, age=%.1fm >= %dm) bypassing %dm cooldown window.",
@@ -484,19 +561,28 @@ class PortfolioManager:
                                     abs(anom.oi_delta_1h_pct or 0.0) * 100.0,
                                     age_min,
                                     int(extreme_min_cooldown_min),
-                                    int(routine_cooldown_min),
+                                    int(effective_routine_cd_min),
                                 )
                             else:
+                                cd_label = (
+                                    "stale-news"
+                                    if (
+                                        anom.venue == VenueType.POLYMARKET
+                                        and bool(last_meta.get("is_step2a_short_circuit"))
+                                    )
+                                    else "routine"
+                                )
                                 logger.info(
-                                    "[INFO] Pre-Gate-2 Shield: Skipping %s (within %dm cooldown window: age=%.1fm).",
+                                    "[INFO] Pre-Gate-2 Shield: Skipping %s (within %dm %s cooldown window: age=%.1fm).",
                                     anom.symbol_or_market_id,
-                                    int(routine_cooldown_min),
+                                    int(effective_routine_cd_min),
+                                    cd_label,
                                     age_min,
                                 )
                                 self._emit_shield_event(
                                     anom,
                                     "DROP",
-                                    f"Per-symbol {int(routine_cooldown_min)}m cooldown (age={age_min:.0f}m)",
+                                    f"Per-symbol {int(effective_routine_cd_min)}m {cd_label} cooldown (age={age_min:.0f}m)",
                                     ref_now,
                                 )
                                 continue
@@ -1025,6 +1111,8 @@ class PortfolioManager:
         override_net_pnl_usd: Optional[Decimal] = None,
         override_exit_fee_usd: Optional[Decimal] = None,
         zero_slippage: bool = False,
+        recorded_slippage_usd: Optional[Decimal] = None,
+        deduct_slippage_from_pnl: bool = True,
     ) -> Optional[TradeRecordDTO]:
         units = trade.filled_units if trade.filled_units and trade.filled_units > Decimal("0") else trade.position_size_units
         if override_exit_fee_usd is not None:
@@ -1035,11 +1123,16 @@ class PortfolioManager:
         total_fees_usd = (trade.fees_paid_usd + exit_fee_usd).quantize(
             _USD_PRECISION, rounding=ROUND_HALF_UP
         )
-        slippage_usd = (
-            Decimal("0.000000")
-            if zero_slippage or trade.execution_mode != ExecutionMode.PAPER
-            else trade.slippage_est_usd.quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
-        )
+        if recorded_slippage_usd is not None:
+            slippage_usd = recorded_slippage_usd.quantize(
+                _USD_PRECISION, rounding=ROUND_HALF_UP
+            )
+        else:
+            slippage_usd = (
+                Decimal("0.000000")
+                if zero_slippage or trade.execution_mode != ExecutionMode.PAPER
+                else trade.slippage_est_usd.quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
+            )
 
         if override_net_pnl_usd is not None:
             net_realized_pnl = override_net_pnl_usd.quantize(
@@ -1047,9 +1140,16 @@ class PortfolioManager:
             )
         else:
             gross_pnl = self.compute_position_pnl_usd(trade, exit_px)
-            net_realized_pnl = (gross_pnl - total_fees_usd - slippage_usd).quantize(
-                _USD_PRECISION, rounding=ROUND_HALF_UP
+            # Anti-double-count guard (BOLT v2.1.3): when exit_px ALREADY embeds
+            # stop-trigger slippage (deduct_slippage_from_pnl=False), compute net PnL
+            # directly from (exit_price - entry_price) * units - total_fees_usd while
+            # recording slippage_usd for reporting telemetry only.
+            pnl_slip_deduction = (
+                slippage_usd if deduct_slippage_from_pnl else Decimal("0.000000")
             )
+            net_realized_pnl = (
+                gross_pnl - total_fees_usd - pnl_slip_deduction
+            ).quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
 
         margin_unlocked = (
             trade.margin_locked_usd
@@ -1232,44 +1332,150 @@ class PortfolioManager:
         reason: str = "EMERGENCY_HALT",
         live_prices: Optional[Dict[str, Decimal]] = None,
         live_token_prices: Optional[Dict[str, Decimal]] = None,
+        preserve_protected_winners: bool = False,
     ) -> int:
         """
-        Cancels pending SEMI_AUTO approvals, cancels all resting live venue orders,
-        flattens open live exposure on Hyperliquid & Polymarket (keeping any unflattened
-        live position OPEN in SQLite rather than hiding exposure), and settles/unlocks
+        Cancels pending SEMI_AUTO approvals, cancels resting live venue orders,
+        flattens open exposure on Hyperliquid & Polymarket, and settles/unlocks
         paper trades cleanly.
+        When `preserve_protected_winners=True` (BOLT v2.1.3 Smart Rule 2 Circuit Breaker):
+        - Force-closes ONLY unprotected or losing open positions (`ratchet_stage == 0` OR `uPnL < 0`).
+        - Preserves risk-free protected winners (`ratchet_stage >= 1` AND `uPnL >= 0`) and NEVER
+          cancels their exchange protective SL/TP trigger orders.
         """
         ref_now = now_utc or datetime.now(timezone.utc)
         if self._pending_approval_repo is not None:
             await self._pending_approval_repo.cancel_all_pending(reason=reason)
 
         open_trades = await self._trade_repo.list_open_trades()
+        lp = live_prices or {}
+
+        protected_winners: List[tuple[TradeRecordDTO, Decimal]] = []
+        trades_to_close: List[TradeRecordDTO] = []
+        if preserve_protected_winners:
+            for trade in open_trades:
+                px = self._resolve_trade_mark_price(trade, lp, live_token_prices)
+                mark_px = px if px is not None else trade.entry_price
+                upnl = self.compute_position_pnl_usd(trade, mark_px)
+                if int(trade.ratchet_stage or 0) >= 1 and upnl >= Decimal("0"):
+                    protected_winners.append((trade, upnl))
+                else:
+                    trades_to_close.append(trade)
+        else:
+            trades_to_close = list(open_trades)
+
+        protected_hl_coins: set[str] = {
+            t.symbol_or_market_id
+            for t, _ in protected_winners
+            if t.venue == VenueType.HYPERLIQUID
+        }
+        protected_hl_oids: set[str] = {
+            oid
+            for t, _ in protected_winners
+            if t.venue == VenueType.HYPERLIQUID
+            for oid in (t.sl_order_id, t.tp_order_id)
+            if oid
+        }
+        protected_pm_oids: set[str] = {
+            t.exchange_order_id
+            for t, _ in protected_winners
+            if t.venue == VenueType.POLYMARKET and t.exchange_order_id
+        }
+
         has_live_trades = any(t.execution_mode != ExecutionMode.PAPER for t in open_trades)
         is_live_system = self._settings.execution_mode != ExecutionMode.PAPER or has_live_trades
 
-        if is_live_system:
-            # 1. Cancel all resting exchange orders on both venues first
-            if self._hl_client is not None:
-                try:
-                    await self._hl_client.cancel_all_open_orders(
-                        execution_mode=self._settings.execution_mode
-                    )
-                except Exception as exc:
-                    logger.error("[ERROR] Live HL cancel_all_open_orders failed during halt: %s", exc)
-            if self._pm_client is not None:
-                try:
-                    await self._pm_client.cancel_all_orders(
-                        execution_mode=self._settings.execution_mode
-                    )
-                except Exception as exc:
-                    logger.error("[ERROR] Live PM cancel_all_orders failed during halt: %s", exc)
+        closed_symbols_summary: List[str] = []
+        preserved_symbols_summary: List[str] = [
+            f"{t.symbol_or_market_id}(stage={t.ratchet_stage}, uPnL=${upnl:+.2f})"
+            for t, upnl in protected_winners
+        ]
 
-            lp = live_prices or {}
+        if is_live_system:
+            # 1. Cancel resting exchange orders WITHOUT touching protected winners' SL/TP triggers
+            if self._hl_client is not None:
+                if not protected_winners:
+                    try:
+                        await self._hl_client.cancel_all_open_orders(
+                            execution_mode=self._settings.execution_mode
+                        )
+                    except Exception as exc:
+                        logger.error("[ERROR] Live HL cancel_all_open_orders failed during halt: %s", exc)
+                else:
+                    try:
+                        hl_orders = await self._hl_client.fetch_open_orders()
+                        for o in hl_orders or []:
+                            if not isinstance(o, dict):
+                                continue
+                            oid_str = str(o.get("oid") or "")
+                            coin = str(o.get("coin") or "")
+                            if not oid_str or not coin:
+                                continue
+                            if oid_str in protected_hl_oids:
+                                continue
+                            # Never cancel protective reduce-only trigger orders on preserved winners
+                            if coin in protected_hl_coins and bool(
+                                o.get("reduceOnly") or o.get("isTrigger")
+                            ):
+                                continue
+                            try:
+                                await self._hl_client.cancel_order(
+                                    coin,
+                                    oid_str,
+                                    execution_mode=self._settings.execution_mode,
+                                )
+                            except Exception as c_exc:
+                                logger.warning(
+                                    "[WARN] Smart CB selective HL cancel failed for %s oid=%s: %s",
+                                    coin,
+                                    oid_str,
+                                    c_exc,
+                                )
+                    except Exception as exc:
+                        logger.error("[ERROR] Smart CB HL openOrders fetch failed: %s", exc)
+                    # Also ensure SL/TP trigger orders of trades being closed are cancelled
+                    for ct in trades_to_close:
+                        if ct.venue != VenueType.HYPERLIQUID:
+                            continue
+                        for trig_oid in (ct.sl_order_id, ct.tp_order_id):
+                            if trig_oid and trig_oid not in protected_hl_oids:
+                                try:
+                                    await self._hl_client.cancel_order(
+                                        ct.symbol_or_market_id,
+                                        trig_oid,
+                                        execution_mode=ct.execution_mode,
+                                    )
+                                except Exception:
+                                    pass
+
+            if self._pm_client is not None:
+                if not any(t.venue == VenueType.POLYMARKET for t, _ in protected_winners):
+                    try:
+                        await self._pm_client.cancel_all_orders(
+                            execution_mode=self._settings.execution_mode
+                        )
+                    except Exception as exc:
+                        logger.error("[ERROR] Live PM cancel_all_orders failed during halt: %s", exc)
+                else:
+                    for ct in trades_to_close:
+                        if (
+                            ct.venue == VenueType.POLYMARKET
+                            and ct.exchange_order_id
+                            and ct.exchange_order_id not in protected_pm_oids
+                        ):
+                            try:
+                                await self._pm_client.cancel_order(
+                                    ct.exchange_order_id,
+                                    execution_mode=ct.execution_mode,
+                                )
+                            except Exception:
+                                pass
+
             closed_count = 0
             unflattened_count = 0
             flattened_hl_coins: set[str] = set()
 
-            for trade in open_trades:
+            for trade in trades_to_close:
                 px = self._resolve_trade_mark_price(trade, lp, live_token_prices)
                 ref_px = px if px is not None else trade.entry_price
                 units = (
@@ -1286,6 +1492,7 @@ class PortfolioManager:
                         close_reason=reason,
                         ref_now=ref_now,
                     )
+                    closed_symbols_summary.append(trade.symbol_or_market_id)
                     closed_count += 1
                     continue
 
@@ -1309,6 +1516,7 @@ class PortfolioManager:
                             zero_slippage=True,
                         )
                         flattened_hl_coins.add(trade.symbol_or_market_id)
+                        closed_symbols_summary.append(trade.symbol_or_market_id)
                         closed_count += 1
                     except Exception as exc:
                         unflattened_count += 1
@@ -1354,6 +1562,7 @@ class PortfolioManager:
                             ref_now=ref_now,
                             zero_slippage=True,
                         )
+                        closed_symbols_summary.append(trade.symbol_or_market_id)
                         closed_count += 1
                     except Exception as exc:
                         unflattened_count += 1
@@ -1368,7 +1577,7 @@ class PortfolioManager:
 
                 unflattened_count += 1
 
-            # Sweep any orphaned Hyperliquid positions not tracked in SQLite (with live sz_decimals lookup)
+            # Sweep any orphaned Hyperliquid positions not tracked in SQLite (excluding preserved winners!)
             if self._hl_client is not None:
                 try:
                     sz_decimals_by_coin: Dict[str, int] = {}
@@ -1385,7 +1594,12 @@ class PortfolioManager:
                         pos = entry.get("position", {}) if isinstance(entry, dict) else {}
                         coin = str(pos.get("coin") or "").strip()
                         szi = safe_decimal(pos.get("szi"), Decimal("0"))
-                        if not coin or szi == Decimal("0") or coin in flattened_hl_coins:
+                        if (
+                            not coin
+                            or szi == Decimal("0")
+                            or coin in flattened_hl_coins
+                            or coin in protected_hl_coins
+                        ):
                             continue
                         orphan_px = (
                             (live_prices or {}).get(coin)
@@ -1410,14 +1624,46 @@ class PortfolioManager:
                 except Exception as exc:
                     logger.warning("[WARN] Orphan HL position sweep skipped during halt: %s", exc)
 
-            if unflattened_count == 0 and self._ledger_repo is not None:
+            if unflattened_count == 0 and not protected_winners and self._ledger_repo is not None:
                 await self._ledger_repo.release_all_locked_margin(now_utc=ref_now)
+            if preserve_protected_winners:
+                summary_msg = (
+                    f"[VETO] SMART CIRCUIT BREAKER PROTECTION ({reason}) | "
+                    f"Closed: {', '.join(closed_symbols_summary) or 'NONE'} | "
+                    f"Preserved risk-free winners: {', '.join(preserved_symbols_summary) or 'NONE'}"
+                )
+                logger.warning(summary_msg)
+                await self._emit_alert(summary_msg)
             return closed_count
 
         # PAPER mode halt path
         shared_client = self._get_shared_sqlite_client()
+        if preserve_protected_winners and open_trades:
+            closed_count = 0
+            for trade in trades_to_close:
+                px = self._resolve_trade_mark_price(trade, lp, live_token_prices)
+                exit_px = px if px is not None else trade.entry_price
+                await self._close_trade_atomically(
+                    trade=trade,
+                    status=OrderStatus.CLOSED_MANUAL,
+                    exit_px=exit_px,
+                    close_reason=reason,
+                    ref_now=ref_now,
+                )
+                closed_symbols_summary.append(trade.symbol_or_market_id)
+                closed_count += 1
+            if not protected_winners and self._ledger_repo is not None:
+                await self._ledger_repo.release_all_locked_margin(now_utc=ref_now)
+            summary_msg = (
+                f"[VETO] SMART CIRCUIT BREAKER PROTECTION ({reason}) | "
+                f"Closed: {', '.join(closed_symbols_summary) or 'NONE'} | "
+                f"Preserved risk-free winners: {', '.join(preserved_symbols_summary) or 'NONE'}"
+            )
+            logger.warning(summary_msg)
+            await self._emit_alert(summary_msg)
+            return closed_count
+
         if (live_prices or live_token_prices) and open_trades:
-            lp = live_prices or {}
             closed_count = 0
             for trade in open_trades:
                 px = self._resolve_trade_mark_price(trade, lp, live_token_prices)
@@ -1565,11 +1811,13 @@ class PortfolioManager:
         self,
         trade: TradeRecordDTO,
         exit_px: Decimal,
+        *,
+        exit_embeds_slippage: bool = False,
     ) -> tuple[OrderStatus, str]:
         """
-        BOLT v2.1.2 clean exit classification when a trade stops out:
+        BOLT v2.1.3 deterministic exit classification when a trade stops out:
         - ratchet_stage >= 2 with net realized_pnl_usd > 0 -> CLOSED_TP_TRAIL (TRAILING_PROFIT_LOCK_HIT)
-        - ratchet_stage == 1 with exit at/better than entry OR |net_pnl| <= max(0.15, 0.20 * init_risk_usd)
+        - ratchet_stage == 1 (or ratchet_stage >= 2 with tiny scratch at/better than entry)
           -> CLOSED_BE (TRAILING_BE_HIT)
         - Otherwise -> CLOSED_SL (STOP_LOSS_HIT)
         """
@@ -1587,7 +1835,7 @@ class PortfolioManager:
         )
         est_slippage = (
             Decimal("0.000000")
-            if trade.execution_mode != ExecutionMode.PAPER
+            if exit_embeds_slippage or trade.execution_mode != ExecutionMode.PAPER
             else trade.slippage_est_usd.quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
         )
         est_net_pnl = (
@@ -1596,25 +1844,84 @@ class PortfolioManager:
             - est_slippage
         ).quantize(_USD_PRECISION, rounding=ROUND_HALF_UP)
 
+        is_long_like = trade.direction in (
+            SignalDirection.LONG,
+            SignalDirection.BUY_YES,
+            SignalDirection.BUY_NO,
+        )
+        exit_at_or_better = (
+            (exit_px >= trade.entry_price)
+            if is_long_like
+            else (exit_px <= trade.entry_price)
+        )
+        be_band = max(Decimal("0.15"), Decimal("0.20") * init_risk_usd)
+
         if trade.ratchet_stage >= 2 and est_net_pnl > Decimal("0"):
             return OrderStatus.CLOSED_TP_TRAIL, "TRAILING_PROFIT_LOCK_HIT"
 
-        if trade.ratchet_stage == 1:
-            is_long_like = trade.direction in (
-                SignalDirection.LONG,
-                SignalDirection.BUY_YES,
-                SignalDirection.BUY_NO,
-            )
-            exit_at_or_better = (
-                (exit_px >= trade.entry_price)
-                if is_long_like
-                else (exit_px <= trade.entry_price)
-            )
-            be_band = max(Decimal("0.15"), Decimal("0.20") * init_risk_usd)
-            if exit_at_or_better or abs(est_net_pnl) <= be_band:
-                return OrderStatus.CLOSED_BE, "TRAILING_BE_HIT"
+        if trade.ratchet_stage == 1 and (
+            exit_at_or_better or abs(est_net_pnl) <= be_band
+        ):
+            return OrderStatus.CLOSED_BE, "TRAILING_BE_HIT"
+
+        if (
+            trade.ratchet_stage >= 2
+            and exit_at_or_better
+            and abs(est_net_pnl) <= be_band
+        ):
+            return OrderStatus.CLOSED_BE, "TRAILING_BE_HIT"
 
         return OrderStatus.CLOSED_SL, "STOP_LOSS_HIT"
+
+    def _compute_paper_sl_trigger_exit(
+        self,
+        trade: TradeRecordDTO,
+    ) -> tuple[Decimal, Decimal]:
+        """
+        BOLT v2.1.3 Realistic Exchange-Trigger Paper Fill (fixes LTC 60s gap-fill bug):
+        Anchors paper stop-loss fills to `trade.stop_loss_price` +/- `PAPER_SL_TRIGGER_SLIPPAGE_BPS`
+        (default 8.0 bps) rather than the stale polling price, and returns
+        `(exit_px, exit_slippage_telemetry_usd)`.
+        """
+        units = (
+            trade.filled_units
+            if trade.filled_units is not None and trade.filled_units > Decimal("0")
+            else trade.position_size_units
+        )
+        slip_frac = Decimal(str(self._settings.paper_sl_trigger_slippage_bps)) / Decimal("10000")
+        is_long_like = trade.direction in (
+            SignalDirection.LONG,
+            SignalDirection.BUY_YES,
+            SignalDirection.BUY_NO,
+        )
+        if is_long_like:
+            raw_exit = trade.stop_loss_price * (Decimal("1") - slip_frac)
+        else:
+            raw_exit = trade.stop_loss_price * (Decimal("1") + slip_frac)
+
+        if trade.venue == VenueType.POLYMARKET:
+            tick = (
+                trade.tick_size
+                if (trade.tick_size.is_finite() and Decimal("0") < trade.tick_size < Decimal("1"))
+                else Decimal("0.01")
+            )
+            exit_px = round_polymarket_price(
+                max(tick, raw_exit), tick_size=tick, rounding=ROUND_DOWN
+            )
+        elif trade.sz_decimals is not None:
+            exit_px = round_hyperliquid_price(
+                max(Decimal("0.000001"), raw_exit),
+                sz_decimals=trade.sz_decimals,
+            )
+        else:
+            exit_px = max(Decimal("0.000001"), raw_exit).quantize(
+                _USD_PRECISION, rounding=ROUND_HALF_UP
+            )
+
+        slip_telemetry = (abs(trade.stop_loss_price - exit_px) * units).quantize(
+            _USD_PRECISION, rounding=ROUND_HALF_UP
+        )
+        return exit_px, slip_telemetry
 
     def compute_stepped_ratchet_update(
         self,
@@ -1623,24 +1930,69 @@ class PortfolioManager:
         atr_fallback: Optional[Decimal] = None,
     ) -> Optional[tuple[Decimal, int, Optional[Decimal], bool]]:
         """
-        BOLT v2.1.2 Dynamic Monotonic Stepped Ratchet + Runner:
-        - Engine A (MOMENTUM_BREAKOUT):
-          * Stage 1 (>= +1.00R): lock SL at entry +/- 0.10R
+        BOLT v2.1.3 Dynamic Monotonic Stepped Ratchet + Runner:
+        - Hyperliquid Engine A (MOMENTUM_BREAKOUT):
+          * Stage 1 (>= +1.00R): lock SL at entry +/- max(0.15R, 20 bps fee+slippage floor)
           * Stage 2 (>= +1.45R): lock SL at entry +/- 0.70R
           * Stage 3 (>= +1.85R): floor at entry +/- 1.35R and trail peak by 0.50R
-            (LONG: max(current_sl, entry + 1.35R, peak - 0.50R);
-             SHORT: min(current_sl, entry - 1.35R, peak + 0.50R))
-        - Engine B (MEAN_REVERSION_SQUEEZE):
-          * Stage 1 (>= +0.85R): lock SL at entry +/- 0.10R
+        - Hyperliquid Engine B (MEAN_REVERSION_SQUEEZE):
+          * Stage 1 (>= +0.85R): lock SL at entry +/- max(0.15R, 20 bps fee+slippage floor)
           * Stage 2 (>= +1.25R): lock SL at entry +/- 0.65R
+        - Polymarket (POLY_EVENT_SNIPER):
+          * Stage 1 (unrealized gain >= +35%): lock SL at entry * 1.05
+          * Stage 2 (unrealized gain >= +60%): lock SL at entry * 1.25
         Returns `(new_sl, target_stage, new_peak, sl_improved)` if any state advances, else None.
         Enforces strict monotonicity: SL only moves in the favorable direction.
         """
+        if not current_px.is_finite() or current_px <= Decimal("0"):
+            return None
+        if not trade.entry_price.is_finite() or trade.entry_price <= Decimal("0"):
+            return None
+
+        current_stage = int(trade.ratchet_stage or 0)
+        current_sl = trade.stop_loss_price
+        prev_peak = trade.runner_peak_price
+
+        # Polymarket Stepped Profit-Lock Ratchet (BOLT v2.1.3)
+        if trade.venue == VenueType.POLYMARKET:
+            if (
+                trade.strategy_type == StrategyType.POLY_STRUCTURAL_ARB
+                or trade.direction not in (SignalDirection.BUY_YES, SignalDirection.BUY_NO)
+            ):
+                return None
+            gain_pct = (current_px - trade.entry_price) / trade.entry_price
+            target_stage = current_stage
+            if gain_pct >= self._settings.pm_ratchet_s2_pct:
+                target_stage = max(target_stage, 2)
+            elif gain_pct >= self._settings.pm_ratchet_s1_pct:
+                target_stage = max(target_stage, 1)
+            if target_stage <= 0:
+                return None
+
+            tick = (
+                trade.tick_size
+                if (trade.tick_size.is_finite() and Decimal("0") < trade.tick_size < Decimal("1"))
+                else Decimal("0.01")
+            )
+            if target_stage >= 2:
+                raw_pm_sl = min(Decimal("0.98"), trade.entry_price * Decimal("1.25"))
+            else:
+                raw_pm_sl = min(
+                    Decimal("0.98"),
+                    max(trade.entry_price + tick, trade.entry_price * Decimal("1.05")),
+                )
+            rounded_pm_sl = round_polymarket_price(
+                raw_pm_sl, tick_size=tick, rounding=ROUND_HALF_UP
+            )
+            sl_improved = rounded_pm_sl > current_sl
+            new_sl = rounded_pm_sl if sl_improved else current_sl
+            if not sl_improved and target_stage <= current_stage:
+                return None
+            return new_sl, target_stage, prev_peak, sl_improved
+
         if trade.venue != VenueType.HYPERLIQUID:
             return None
         if trade.direction not in (SignalDirection.LONG, SignalDirection.SHORT):
-            return None
-        if not current_px.is_finite() or current_px <= Decimal("0"):
             return None
 
         r_dist = self._compute_initial_r_distance(trade, atr_fallback=atr_fallback)
@@ -1655,10 +2007,8 @@ class PortfolioManager:
         )
         pnl_r = signed_move / r_dist
 
-        current_stage = int(trade.ratchet_stage or 0)
-        current_sl = trade.stop_loss_price
-        prev_peak = trade.runner_peak_price
         is_mean_rev = trade.strategy_type == StrategyType.MEAN_REVERSION_SQUEEZE
+        min_be_fee_floor = trade.entry_price * Decimal("0.0020")
 
         if is_mean_rev:
             target_stage = current_stage
@@ -1669,15 +2019,17 @@ class PortfolioManager:
             if target_stage <= 0:
                 return None
 
-            lock_r = (
-                self._settings.mr_ratchet_s2_lock_r
-                if target_stage >= 2
-                else self._settings.mr_ratchet_s1_lock_r
-            )
+            if target_stage >= 2:
+                lock_offset = self._settings.mr_ratchet_s2_lock_r * r_dist
+            else:
+                lock_offset = max(
+                    self._settings.mr_ratchet_s1_lock_r * r_dist,
+                    min_be_fee_floor,
+                )
             raw_candidate = (
-                (trade.entry_price + lock_r * r_dist)
+                (trade.entry_price + lock_offset)
                 if is_long
-                else (trade.entry_price - lock_r * r_dist)
+                else (trade.entry_price - lock_offset)
             )
             new_peak = prev_peak
         else:
@@ -1692,10 +2044,14 @@ class PortfolioManager:
                 return None
 
             if target_stage == 1:
+                lock_offset = max(
+                    self._settings.ratchet_s1_lock_r * r_dist,
+                    min_be_fee_floor,
+                )
                 raw_candidate = (
-                    (trade.entry_price + self._settings.ratchet_s1_lock_r * r_dist)
+                    (trade.entry_price + lock_offset)
                     if is_long
-                    else (trade.entry_price - self._settings.ratchet_s1_lock_r * r_dist)
+                    else (trade.entry_price - lock_offset)
                 )
                 new_peak = prev_peak
             elif target_stage == 2:
@@ -2038,7 +2394,9 @@ class PortfolioManager:
                 ):
                     await self._trade_repo.update_excursions(trade.order_id, new_mfe, new_mae)
 
-            # 4. Check TP / SL thresholds (gap-through SL fills at current_px)
+            # 4. Check TP / SL thresholds (BOLT v2.1.3 realistic exchange-trigger SL fill in PAPER mode)
+            paper_sl_slip_telemetry: Optional[Decimal] = None
+            paper_sl_embeds_slippage: bool = False
             if hit_status is None and current_px is not None:
                 if trade.direction in (
                     SignalDirection.LONG,
@@ -2046,18 +2404,34 @@ class PortfolioManager:
                     SignalDirection.BUY_NO,
                 ):
                     if current_px <= trade.stop_loss_price:
-                        exit_px = min(current_px, trade.stop_loss_price)
+                        if not is_live_trade:
+                            exit_px, paper_sl_slip_telemetry = self._compute_paper_sl_trigger_exit(
+                                trade
+                            )
+                            paper_sl_embeds_slippage = True
+                        else:
+                            exit_px = min(current_px, trade.stop_loss_price)
                         hit_status, close_reason_override = self._classify_stop_loss_exit(
-                            trade, exit_px
+                            trade,
+                            exit_px,
+                            exit_embeds_slippage=paper_sl_embeds_slippage,
                         )
                     elif current_px >= trade.take_profit_price:
                         hit_status = OrderStatus.CLOSED_TP
                         exit_px = trade.take_profit_price
                 elif trade.direction == SignalDirection.SHORT:
                     if current_px >= trade.stop_loss_price:
-                        exit_px = max(current_px, trade.stop_loss_price)
+                        if not is_live_trade:
+                            exit_px, paper_sl_slip_telemetry = self._compute_paper_sl_trigger_exit(
+                                trade
+                            )
+                            paper_sl_embeds_slippage = True
+                        else:
+                            exit_px = max(current_px, trade.stop_loss_price)
                         hit_status, close_reason_override = self._classify_stop_loss_exit(
-                            trade, exit_px
+                            trade,
+                            exit_px,
+                            exit_embeds_slippage=paper_sl_embeds_slippage,
                         )
                     elif current_px <= trade.take_profit_price:
                         hit_status = OrderStatus.CLOSED_TP
@@ -2186,6 +2560,8 @@ class PortfolioManager:
                     close_reason=close_reason,
                     ref_now=ref_now,
                     zero_slippage=(close_reason_override not in local_exit_reasons),
+                    recorded_slippage_usd=paper_sl_slip_telemetry,
+                    deduct_slippage_from_pnl=(not paper_sl_embeds_slippage),
                 )
                 if updated_trade is not None:
                     closed_or_updated.append(updated_trade)
@@ -2202,8 +2578,8 @@ class PortfolioManager:
                     )
                 continue
 
-            # 5. Dynamic 3-Stage (Engine A) / 2-Stage (Engine B) Monotonic Stepped Ratchet
-            if trade.venue == VenueType.HYPERLIQUID and current_px is not None:
+            # 5. Dynamic Monotonic Stepped Ratchet (HL 3-Stage Engine A / 2-Stage Engine B + PM +35%/+60% Lock)
+            if trade.venue in (VenueType.HYPERLIQUID, VenueType.POLYMARKET) and current_px is not None:
                 atr_fb = (
                     atr_by_symbol[trade.symbol_or_market_id]
                     if (atr_by_symbol and trade.symbol_or_market_id in atr_by_symbol)
@@ -2228,7 +2604,12 @@ class PortfolioManager:
                             >= Decimal("0.01") * r_dist_live
                         )
                     )
-                    if is_live_trade and self._hl_client is not None and material_live_move:
+                    if (
+                        is_live_trade
+                        and trade.venue == VenueType.HYPERLIQUID
+                        and self._hl_client is not None
+                        and material_live_move
+                    ):
                         try:
                             units = (
                                 trade.filled_units

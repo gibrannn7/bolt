@@ -3,6 +3,7 @@ from decimal import Decimal
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 from src.domain.enums import (
+    BtcRegimeState,
     ExecutionMode,
     OrderStatus,
     SignalDirection,
@@ -466,3 +467,14 @@ class CircuitBreakerStateDTO(BaseModel):
     rolling_24h_pnl_usd: Decimal
     daily_drawdown_pct: float
     triggered_at_utc: Optional[datetime] = None
+
+
+class BtcRegimeSnapshotDTO(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    state: BtcRegimeState = BtcRegimeState.NEUTRAL
+    btc_price: Optional[Decimal] = None
+    ema20_4h: Optional[Decimal] = None
+    btc_6h_chg_pct: Optional[float] = None
+    btc_24h_chg_pct: Optional[float] = None
+    computed_at_utc: datetime

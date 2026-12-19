@@ -312,6 +312,8 @@ class TradeRepositoryProtocol(Protocol):
 
     async def get_rolling_24h_realized_pnl(self, since_utc_iso: str) -> Decimal: ...
 
+    async def get_last_stop_loss_closed_at(self, symbol: str) -> Optional[datetime]: ...
+
     async def cancel_all_open_trades(
         self,
         closed_at_utc_iso: str,
@@ -335,6 +337,8 @@ class BrierRepositoryProtocol(Protocol):
     ) -> Optional[BrierTrackingDTO]: ...
 
     async def get_mean_brier_score(self) -> Optional[float]: ...
+
+    async def get_brier_calibration_stats(self) -> tuple[int, Optional[float]]: ...
 
     async def get_mean_brier_score_in_window(
         self,
@@ -398,6 +402,14 @@ class HyperliquidVenueAdapter(ABC):
     @abstractmethod
     async def fetch_meta_and_asset_ctxs(self) -> List[HyperliquidAssetContextDTO]:
         raise NotImplementedError
+
+    async def fetch_all_mids(self) -> Dict[str, Decimal]:
+        ctxs = await self.fetch_meta_and_asset_ctxs()
+        return {
+            ctx.coin: (ctx.mid_px if ctx.mid_px > Decimal("0") else ctx.mark_px)
+            for ctx in ctxs
+            if (ctx.mid_px > Decimal("0") or ctx.mark_px > Decimal("0"))
+        }
 
     @abstractmethod
     async def fetch_candles(

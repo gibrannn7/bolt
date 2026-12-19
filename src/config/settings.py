@@ -71,6 +71,10 @@ class Settings(BaseSettings):
         default=ExecutionMode.PAPER,
         alias="EXECUTION_MODE",
     )
+    enable_polymarket: bool = Field(
+        default=False,
+        alias="ENABLE_POLYMARKET",
+    )
     paper_initial_equity_usd: Decimal = Field(
         default=Decimal("100.00"),
         alias="PAPER_INITIAL_EQUITY_USD",
@@ -139,6 +143,68 @@ class Settings(BaseSettings):
         ge=Decimal("0"),
         alias="HL_MIN_OI_DELTA_1H",
     )
+    hl_max_breakout_vwap_zscore: float = Field(
+        default=1.5,
+        gt=0.0,
+        alias="HL_MAX_BREAKOUT_VWAP_ZSCORE",
+    )
+    hl_min_sl_distance_pct: Decimal = Field(
+        default=Decimal("0.005"),
+        gt=Decimal("0"),
+        alias="HL_MIN_SL_DISTANCE_PCT",
+    )
+    hl_max_sl_distance_pct: Decimal = Field(
+        default=Decimal("0.035"),
+        gt=Decimal("0"),
+        alias="HL_MAX_SL_DISTANCE_PCT",
+    )
+    symbol_sl_cooldown_hours: int = Field(
+        default=4,
+        ge=0,
+        alias="SYMBOL_SL_COOLDOWN_HOURS",
+    )
+    counter_trend_risk_scale: Decimal = Field(
+        default=Decimal("0.50"),
+        gt=Decimal("0"),
+        le=Decimal("1.0"),
+        alias="COUNTER_TREND_RISK_SCALE",
+    )
+    tier1_risk_pct: Decimal = Field(
+        default=Decimal("0.010"),
+        gt=Decimal("0"),
+        alias="TIER1_RISK_PCT",
+    )
+    tier2_risk_pct: Decimal = Field(
+        default=Decimal("0.015"),
+        gt=Decimal("0"),
+        alias="TIER2_RISK_PCT",
+    )
+    tier3_locked_risk_pct: Decimal = Field(
+        default=Decimal("0.015"),
+        gt=Decimal("0"),
+        alias="TIER3_LOCKED_RISK_PCT",
+    )
+    tier3_unlocked_risk_pct: Decimal = Field(
+        default=Decimal("0.01875"),
+        gt=Decimal("0"),
+        alias="TIER3_UNLOCKED_RISK_PCT",
+    )
+    tier3_min_trades_unlock: int = Field(
+        default=20,
+        ge=1,
+        alias="TIER3_MIN_TRADES_UNLOCK",
+    )
+    tier3_brier_unlock_threshold: float = Field(
+        default=0.22,
+        gt=0.0,
+        le=1.0,
+        alias="TIER3_BRIER_UNLOCK_THRESHOLD",
+    )
+    max_portfolio_open_risk_pct: Decimal = Field(
+        default=Decimal("0.060"),
+        gt=Decimal("0"),
+        alias="MAX_PORTFOLIO_OPEN_RISK_PCT",
+    )
     hl_sl_atr_multiplier: Decimal = Field(
         default=Decimal("2.4"),
         gt=Decimal("0"),
@@ -175,7 +241,7 @@ class Settings(BaseSettings):
         alias="RATCHET_S1_TRIGGER_R",
     )
     ratchet_s1_lock_r: Decimal = Field(
-        default=Decimal("0.10"),
+        default=Decimal("0.15"),
         ge=Decimal("0"),
         alias="RATCHET_S1_LOCK_R",
     )
@@ -210,7 +276,7 @@ class Settings(BaseSettings):
         alias="MR_RATCHET_S1_TRIGGER_R",
     )
     mr_ratchet_s1_lock_r: Decimal = Field(
-        default=Decimal("0.10"),
+        default=Decimal("0.15"),
         ge=Decimal("0"),
         alias="MR_RATCHET_S1_LOCK_R",
     )
@@ -229,6 +295,21 @@ class Settings(BaseSettings):
         ge=1,
         alias="HL_MAX_HOLD_HOURS_STAGNANT",
     )
+    paper_sl_trigger_slippage_bps: float = Field(
+        default=8.0,
+        ge=0.0,
+        alias="PAPER_SL_TRIGGER_SLIPPAGE_BPS",
+    )
+    position_monitor_interval_seconds: int = Field(
+        default=15,
+        ge=1,
+        alias="POSITION_MONITOR_INTERVAL_SECONDS",
+    )
+    circuit_breaker_hours: int = Field(
+        default=8,
+        ge=1,
+        alias="CIRCUIT_BREAKER_HOURS",
+    )
     max_chase_drift_r: Decimal = Field(
         default=Decimal("0.75"),
         gt=Decimal("0"),
@@ -240,13 +321,13 @@ class Settings(BaseSettings):
         alias="MAX_CHASE_DRIFT_PCT",
     )
     pm_max_entry_price: Decimal = Field(
-        default=Decimal("0.65"),
+        default=Decimal("0.58"),
         gt=Decimal("0"),
         lt=Decimal("1"),
         alias="PM_MAX_ENTRY_PRICE",
     )
     pm_min_rr_ratio: Decimal = Field(
-        default=Decimal("0.40"),
+        default=Decimal("0.45"),
         ge=Decimal("0"),
         alias="PM_MIN_RR_RATIO",
     )
@@ -254,6 +335,21 @@ class Settings(BaseSettings):
         default=Decimal("0.05"),
         gt=Decimal("0"),
         alias="PM_MAX_CHASE_DRIFT",
+    )
+    pm_stale_cooldown_minutes: int = Field(
+        default=240,
+        ge=5,
+        alias="PM_STALE_COOLDOWN_MINUTES",
+    )
+    pm_ratchet_s1_pct: Decimal = Field(
+        default=Decimal("0.35"),
+        gt=Decimal("0"),
+        alias="PM_RATCHET_S1_PCT",
+    )
+    pm_ratchet_s2_pct: Decimal = Field(
+        default=Decimal("0.60"),
+        gt=Decimal("0"),
+        alias="PM_RATCHET_S2_PCT",
     )
     polymarket_private_key: SecretStr = Field(
         default=SecretStr(""),
@@ -399,6 +495,19 @@ class Settings(BaseSettings):
     @property
     def db_path(self) -> str:
         return self.sqlite_db_path
+
+    @property
+    def effective_hyperliquid_allocation_pct(self) -> float:
+        """Grants Hyperliquid 100% allocation when Polymarket is disabled via feature flag."""
+        if not self.enable_polymarket:
+            return 1.0
+        return self.hyperliquid_allocation_pct
+
+    @property
+    def effective_polymarket_allocation_pct(self) -> float:
+        if not self.enable_polymarket:
+            return 0.0
+        return self.polymarket_allocation_pct
 
     def get_deepseek_api_key(self) -> str:
         return self.deepseek_api_key.get_secret_value().strip()

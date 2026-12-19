@@ -1,13 +1,13 @@
 # BOLT: Quantitative Microstructure & Adversarial AI Trading Engine
 
-# Architectural & Execution Blueprint (v2.1.2)
+# Architectural & Execution Blueprint (v2.1.3)
 
 ## 1. SYSTEM OVERVIEW & CORE PHILOSOPHY
 
 BOLT is an automated, capital-efficient quantitative trading and prediction engine designed to operate on lean infrastructure (Single Linux VPS, SQLite WAL, Python 3.12+). It targets two high-velocity liquidity venues:
 
-1. Primary Venue (70% Allocation): Hyperliquid DEX (Crypto Spot & Perpetuals Anomaly/Narrative Sniper).
-2. Secondary Venue (30% Allocation): Polymarket CLOB (Short-Horizon Event Mispricing Sniper, resolution under 72 hours).
+1. Primary Venue (`100%` Allocation when `ENABLE_POLYMARKET=false`; `70%` when enabled): Hyperliquid DEX (Crypto Spot & Perpetuals Anomaly/Narrative Sniper).
+2. Optional Secondary Venue (`ENABLE_POLYMARKET=false` by default; `30%` Allocation when enabled): Polymarket CLOB (Short-Horizon Event Mispricing Sniper, resolution under 72 hours).
 
 ### Core Engineering Rules
 
@@ -26,20 +26,22 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
                                   |
                                   v
 +-------------------------------------------------------------------+
-| GATE 1: MULTI-REGIME QUANT & MICROSTRUCTURE FILTER (Pure Python)  |
+| GATE 1: MULTI-REGIME QUANT FILTER + BTC 4H REGIME (Pure Python)   |
+| - BTC 4H Regime: EMA20_4H + 6h/24h -> SEVERE_BEAR/NEUTRAL/BULL    |
 | - HL Engine A (MOMENTUM_BREAKOUT): HTF EMA-50/200, Score >= 76/100|
-|   Vol>=$2M, RVOL>=2.2x, OI_1h>=+1.8%, CLV>=0.65, |VWAP_z|<=2.4    |
+|   Vol>=$2M, RVOL>=2.2x, OI_1h>=+1.8%, CLV>=0.65, |VWAP_z|<=1.5    |
 | - HL Engine B (MEAN_REVERSION_SQUEEZE): Vol>=$3M, RVOL>=1.4x,     |
 |   |VWAP_z|>=2.0, RSI-14<=24/>=76, CLV>=0.58, funding or OI<=+2.0% |
-| - PM Mode 1 (POLY_STRUCTURAL_ARB): ask_yes+ask_no < 0.985, >=$50  |
-| - PM Mode 2 (POLY_EVENT_SNIPER): Non-sports/vanity, 6h-72h, >=$50k|
+| - PM (Gated by ENABLE_POLYMARKET=false): Expanded denylist,       |
+|   Mode 1 Arb ($0 AI) & Mode 2 Event Sniper (6h-72h, >=$50k)       |
 +-------------------------------------------------------------------+
                                   | (Only top 2% multi-regime setups)
                                   v
 +-------------------------------------------------------------------+
 | 4-LAYER PRE-GATE-2 COST, PACING & ANTI-SPAM SHIELD ($0 Cost)      |
-| 1. Margin, Open-Symbol & Circuit Breaker Guard (Avail>=$10, < 5)  |
-| 1b. PM Entry<=0.65 / R:R>=0.40 Floor + Same-Theme Polymarket Lock |
+| 1. Smart CB (8h), Open-Symbol & Margin Reserve (Avail>=$10, < 5)  |
+| 1b. HL SL Bounds [0.5%, 3.5%] + 4h Post-SL Whipsaw Cooldown       |
+| 1c. PM (if enabled): Entry<=0.58, R:R>=0.45, ThemeLock, 240m CD   |
 | 2. 90m Routine + Hard 30m/Same-Candle Anti-Spam Lock on Breakouts |
 | 3. Top-K Ranking per Scan (Normalized HL & PM Priority Score, K=3)|
 | 4. Adaptive Quota: 4/hr, 40/24h (6 reserve); PM Arb bypasses ($0) |
@@ -61,13 +63,14 @@ BOLT is an automated, capital-efficient quantitative trading and prediction engi
                                   | (Passes Tier 1/2/3 & Veto==False)
                                   v
 +-------------------------------------------------------------------+
-| GATE 3: RISK ENGINE, 3-STAGE STEPPED RATCHET & HONEST RE-QUOTE    |
-| - Hyperliquid: 2% base risk * multiplier, 2.4ATR SL, 25% margin   |
-| - Engine A: 4.0R TP ceiling; 3-stage ratchet (+1.0/+1.45/+1.85R)  |
-| - Engine B: fixed TP min(1.6R,VWAP); 2-stage ratchet (+0.85/1.25R)|
-| - 18h Stagnation Time-Stop (Stage 2+ runners exempt); CLOSED_BE   |
-| - Polymarket: Risk-based sizing (<=2% risk, <=3% stake), ThemeLock|
-| - Post-Gate-2 Live Re-Quote + Loose Spike Guard & Honest Fill     |
+| GATE 3: SELF-CALIBRATING TIERS, 15s RATCHET & SMART CB            |
+| - Tiers: T1=1.00%, T2=1.50%, T3=1.50% (1.875% if N>=20,Brier<0.22)|
+| - Open-Risk Cap: 6.0% equity (BE+=$0, scale>=0.75%, drop<0.75%)   |
+| - BTC 4H Regime: 0.50x counter-trend Engine A scaling (no blocks) |
+| - Engine A: 4.0R TP, 3-stage ratchet (S1 max(0.15R,20bps)); 15s   |
+| - Engine B: min(1.6R,VWAP) TP, 2-stage ratchet (S1 max(0.15R,20b))|
+| - Paper SL: Trigger fill SL+/-8bps (no double slippage deduction) |
+| - Smart CB (8h): Rule 2 preserves protected BE+ winners           |
 +-------------------------------------------------------------------+
                                   |
                                   v
@@ -682,3 +685,34 @@ BOLT v2.1.2 applies a minimal surgical patch over v2.1.1 without altering Gate 1
 5. **Read-Only Dashboard Compatibility (`dashboard/api/`, `dashboard/web/`):**
    - `CLOSED_TP_TRAIL` counts as a Win; `CLOSED_BE` is excluded from the Win Rate denominator (`W / L / BE` accounting).
    - Open position cards display `ratchet_stage` badges (`S1 BE LOCK`, `S2 LOCK`, `S3 RUNNER` + peak), anchor range-bar and live R-multiple geometry to invariant `initial_stop_loss_price`, and render active ratcheted SL hairlines without disturbing the 500ms WS relay or 192m RAM envelope.
+
+---
+
+## 12. BOLT v2.1.3 -- FORENSIC RESILIENCE, SELF-CALIBRATING TIERS, ADAPTIVE BTC REGIME SCALING, PRECISION PAPER EXECUTION & SMART CIRCUIT BREAKER
+
+BOLT v2.1.3 applies a forensic-driven surgical patch over v2.1.2 (`fe6416a`) while strictly preserving Dual-Track Gate 2 (`src/use_cases/gate2_ai_verifier.py`, `src/infrastructure/llm/prompts.py`), parallel `asyncio.Semaphore(3)`, Engine A/B core quant filters and stepped ratchets, `MAX_CONCURRENT_OPEN_POSITIONS=5`, `MAX_MARGIN_ALLOCATION_PER_TRADE_PCT=0.25`, and the read-only WebSocket market relay (`dashboard/api/market_relay.py`):
+
+1. **Polymarket Feature Flag (`ENABLE_POLYMARKET=false`) & Latent Hardening:**
+   - When `ENABLE_POLYMARKET=false` (default): skips Polymarket Gate 1 scanning, snapshot persistence, and Gate 2 evaluations (`0` PM AI calls, `0` Gamma/CLOB overhead) and dynamically resolves effective Hyperliquid capital allocation to **`1.00` (`100%` of equity)**. Pre-existing open Polymarket positions continue reconciling normally. Setting `ENABLE_POLYMARKET=true` automatically restores `HYPERLIQUID_ALLOCATION_PCT=0.70` / `POLYMARKET_ALLOCATION_PCT=0.30`.
+   - When `ENABLE_POLYMARKET=true`, enforces four latent audit fixes:
+     - Expanded pre-Gate-2 entertainment/cinema/gaming/eSports denylist (`avengers`, `loki`, `marvel`, `disney`, `movie`, `box office`, `pgl major`, `natus vincere`, `navi`, `counter-strike`, `cs2`, `dota`, `valorant`, `league of legends`, `bo3`, `bo5`, `nba`, `nfl`, `mlb`, `nhl`, `ufc`, `premier league`, `champions league`, `oscars`, `grammy`, `emmy`, `tweet`, `mention`).
+     - Adaptive `PM_STALE_COOLDOWN_MINUTES=240` (`4h`) cooldown after a `step2a-short-circuit` rejection (normal evaluations keep `90m`).
+     - Strict `PM_MIN_RR_RATIO=0.45` and `PM_MAX_ENTRY_PRICE=0.58` validation both pre-Gate-2 AND after live re-quote + TP/SL rebasing (aborting with `PM_RR_POST_REQUOTE_REJECT` on violation).
+     - Polymarket monotonic stepped profit-lock ratchet: at `>= +35%` (`PM_RATCHET_S1_PCT`) moves SL to `entry * 1.05` (`ratchet_stage=1`); at `>= +60%` (`PM_RATCHET_S2_PCT`) moves SL to `entry * 1.25` (`ratchet_stage=2`).
+2. **Self-Calibrating Conviction Tiers & Portfolio Open-Risk Cap (`src/use_cases/gate3_risk_engine.py`):**
+   - Explicit deterministic risk caps: `TIER1_RISK_PCT=0.010` (`1.00%`), `TIER2_RISK_PCT=0.015` (`1.50%`), and `TIER_3_HIGH` locked at `TIER3_LOCKED_RISK_PCT=0.015` until `brier_sample_count >= TIER3_MIN_TRADES_UNLOCK (20)` AND `rolling_mean_brier < TIER3_BRIER_UNLOCK_THRESHOLD (0.22)`, at which point `TIER3_UNLOCKED_RISK_PCT=0.01875` (`1.875%`) automatically unlocks. `$10.00` minimum-notional floor scale-up is bounded at `<= 2.5%` equity risk.
+   - Enforces `MAX_PORTFOLIO_OPEN_RISK_PCT=0.060` (`6.0%` of equity) across open positions. Open trades with `ratchet_stage >= 1` whose SL is already at/beyond entry in profit count as **`$0.00`** open risk. If `remaining_risk_budget >= 0.75%` of equity, trade risk scales down cleanly to the remaining budget; if `< 0.75%`, Gate 3 drops cleanly with `PORTFOLIO_RISK_CAP_REACHED` (`drop_code="RISK_CAP"`).
+3. **Surgical Hyperliquid Entry Hygiene & Adaptive BTC 4H Macro Regime:**
+   - Replaces hardcoded Engine A VWAP extension ceiling with configurable `HL_MAX_BREAKOUT_VWAP_ZSCORE=1.5` (Engine B remains untouched at `>= 2.0`).
+   - Enforces SL distance bounds `[HL_MIN_SL_DISTANCE_PCT=0.005, HL_MAX_SL_DISTANCE_PCT=0.035]` pre-Gate-2 (`$0` AI, `WIDE_SL_VOLATILITY_REJECT` / `TIGHT_SL_NOISE_REJECT`) and re-validates in Gate 3 and post-rebase.
+   - Adds `SYMBOL_SL_COOLDOWN_HOURS=4` whipsaw cooldown querying strictly `status='CLOSED_SL' AND close_reason='STOP_LOSS_HIT'` (never triggered by `CLOSED_BE`, `CLOSED_TP`, or `CLOSED_TP_TRAIL`).
+   - Adds `BtcRegimeState` (`SEVERE_BEAR`, `NEUTRAL`, `SEVERE_BULL`) and frozen `BtcRegimeSnapshotDTO`, computed once per Hyperliquid scan cycle from `100` closed BTC `1h` candles aggregated into UTC-aligned `4h` bars (`EMA20_4H`, `btc_6h_chg_pct`, `btc_24h_chg_pct`; fail-open to `NEUTRAL` on API failure). Applies soft `COUNTER_TREND_RISK_SCALE=0.50` to counter-trend Engine A trades (`SEVERE_BEAR` LONG / `SEVERE_BULL` SHORT) while keeping with-trend and Engine B trades at `1.00x`, and emits a `REGIME_STATUS` telemetry event every cycle.
+4. **Realistic Paper Stop-Trigger Fills, Fee-Covering BE Floor & 15s Open-Position Monitor:**
+   - In `PAPER` mode, SL triggers fill at `stop_loss_price +/- PAPER_SL_TRIGGER_SLIPPAGE_BPS (8.0 bps)` (rounded via `precision.py`), preventing artificial polling gap-fill misclassifications. `realized_pnl_usd` is computed directly from `(exit_price - entry_price) * units - total_fees_usd` with ZERO double-deduction of exit slippage (`slippage_est_usd` records `abs(stop_loss_price - exit_price) * units` for telemetry only). TP limit fills settle cleanly at `take_profit_price`.
+   - Raises Stage 1 BE lock defaults (`RATCHET_S1_LOCK_R=0.15`, `MR_RATCHET_S1_LOCK_R=0.15`) with a minimum `20 bps` fee+slippage floor (`max(init_r * s1_lock_r, entry_price * 0.0020)`).
+   - Separates fast `POSITION_MONITOR_INTERVAL_SECONDS=15` `allMids` monitoring from 60s housekeeping; when 0 positions are open, skips `allMids` polling completely (zero idle API calls).
+5. **Smart Circuit Breaker (`CIRCUIT_BREAKER_HOURS=8` & Protected Winner Preservation):**
+   - Lowers lockout duration from `24h` to `8h`. On Rule 2 daily drawdown (`<= -5.0%`), blocks new entries, cancels resting entry orders, and closes only unprotected or losing positions (`ratchet_stage == 0` OR `uPnL < 0`), while preserving risk-free protected winners (`ratchet_stage >= 1` AND `uPnL >= 0`) and leaving their live exchange SL/TP triggers untouched.
+6. **Audit Exporter & Read-Only Dashboard Parity (`audit_exporter.py`, `dashboard/`):**
+   - `export_audit_report_csv` dynamically inspects `PRAGMA table_info(trades)` and backward-compatibly exports `initial_stop_loss_price`, `ratchet_stage`, `runner_peak_price`, `macro_theme`, `quote_drift_pct`, and `total_exec_delay_ms`.
+   - Read-only sidecar exposes `GET /api/v1/overview` returning `btc_regime`, `circuit_breaker` (`active`, `reason`, `resume_at_utc`), `portfolio_open_risk_usd`, `portfolio_max_risk_usd`, and `polymarket_enabled`. `HeaderBar.tsx` renders Swiss-Quant matte `REGIME` and `RISK` badges, and `App.tsx` displays a conditional slim crimson hairline Circuit Breaker banner with live 1-second resume countdown directly below `MarketTickerStrip`.

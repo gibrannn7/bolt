@@ -138,6 +138,25 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
         "PM_MAX_ENTRY_PRICE",
         "PM_MIN_RR_RATIO",
         "PM_MAX_CHASE_DRIFT",
+        "PM_STALE_COOLDOWN_MINUTES",
+        "PM_RATCHET_S1_PCT",
+        "PM_RATCHET_S2_PCT",
+        "ENABLE_POLYMARKET",
+        "TIER1_RISK_PCT",
+        "TIER2_RISK_PCT",
+        "TIER3_LOCKED_RISK_PCT",
+        "TIER3_UNLOCKED_RISK_PCT",
+        "TIER3_MIN_TRADES_UNLOCK",
+        "TIER3_BRIER_UNLOCK_THRESHOLD",
+        "MAX_PORTFOLIO_OPEN_RISK_PCT",
+        "HL_MAX_BREAKOUT_VWAP_ZSCORE",
+        "HL_MIN_SL_DISTANCE_PCT",
+        "HL_MAX_SL_DISTANCE_PCT",
+        "SYMBOL_SL_COOLDOWN_HOURS",
+        "COUNTER_TREND_RISK_SCALE",
+        "PAPER_SL_TRIGGER_SLIPPAGE_BPS",
+        "POSITION_MONITOR_INTERVAL_SECONDS",
+        "CIRCUIT_BREAKER_HOURS",
         "MAX_CHASE_DRIFT_R",
         "MAX_CHASE_DRIFT_PCT",
         "DEEPSEEK_API_KEY",
@@ -170,20 +189,41 @@ def test_settings_defaults_isolated_from_dotenv_and_secret_masking(
     assert settings.max_hourly_ai_calls == 4
     assert settings.max_daily_ai_calls == 40
     assert settings.daily_ai_breakout_reserve == 6
+    assert settings.enable_polymarket is False
+    assert settings.effective_hyperliquid_allocation_pct == pytest.approx(1.0)
+    assert settings.effective_polymarket_allocation_pct == pytest.approx(0.0)
     assert settings.runner_max_tp_r == Decimal("4.0")
     assert settings.ratchet_s1_trigger_r == Decimal("1.00")
-    assert settings.ratchet_s1_lock_r == Decimal("0.10")
+    assert settings.ratchet_s1_lock_r == Decimal("0.15")
     assert settings.ratchet_s2_trigger_r == Decimal("1.45")
     assert settings.ratchet_s2_lock_r == Decimal("0.70")
     assert settings.ratchet_s3_trigger_r == Decimal("1.85")
     assert settings.ratchet_s3_floor_r == Decimal("1.35")
     assert settings.ratchet_s3_trail_offset_r == Decimal("0.50")
     assert settings.mr_ratchet_s1_trigger_r == Decimal("0.85")
-    assert settings.mr_ratchet_s1_lock_r == Decimal("0.10")
+    assert settings.mr_ratchet_s1_lock_r == Decimal("0.15")
     assert settings.mr_ratchet_s2_trigger_r == Decimal("1.25")
     assert settings.mr_ratchet_s2_lock_r == Decimal("0.65")
-    assert settings.pm_max_entry_price == Decimal("0.65")
-    assert settings.pm_min_rr_ratio == Decimal("0.40")
+    assert settings.pm_max_entry_price == Decimal("0.58")
+    assert settings.pm_min_rr_ratio == Decimal("0.45")
+    assert settings.pm_stale_cooldown_minutes == 240
+    assert settings.pm_ratchet_s1_pct == Decimal("0.35")
+    assert settings.pm_ratchet_s2_pct == Decimal("0.60")
+    assert settings.tier1_risk_pct == Decimal("0.010")
+    assert settings.tier2_risk_pct == Decimal("0.015")
+    assert settings.tier3_locked_risk_pct == Decimal("0.015")
+    assert settings.tier3_unlocked_risk_pct == Decimal("0.01875")
+    assert settings.tier3_min_trades_unlock == 20
+    assert settings.tier3_brier_unlock_threshold == pytest.approx(0.22)
+    assert settings.max_portfolio_open_risk_pct == Decimal("0.060")
+    assert settings.hl_max_breakout_vwap_zscore == pytest.approx(1.5)
+    assert settings.hl_min_sl_distance_pct == Decimal("0.005")
+    assert settings.hl_max_sl_distance_pct == Decimal("0.035")
+    assert settings.symbol_sl_cooldown_hours == 4
+    assert settings.counter_trend_risk_scale == Decimal("0.50")
+    assert settings.paper_sl_trigger_slippage_bps == Decimal("8.0")
+    assert settings.position_monitor_interval_seconds == 15
+    assert settings.circuit_breaker_hours == 8
     assert settings.pm_max_chase_drift == Decimal("0.05")
     assert settings.max_chase_drift_r == Decimal("0.75")
     assert settings.max_chase_drift_pct == Decimal("0.015")

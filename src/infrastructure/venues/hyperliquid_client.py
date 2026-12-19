@@ -262,6 +262,38 @@ class HyperliquidClient(HyperliquidVenueAdapter):
             )
         return results
 
+    async def fetch_all_mids(self, dex: str = "") -> Dict[str, Decimal]:
+        """
+        Lightweight call to POST https://api.hyperliquid.xyz/info with {"type": "allMids"}
+        for fast 15-second open-position monitoring and ratchet evaluation.
+        Falls back cleanly to parsing metaAndAssetCtxs if a mock returns that shape.
+        """
+        payload: Dict[str, Any] = {"type": "allMids"}
+        if dex:
+            payload["dex"] = dex
+        data = await self._post_info(payload)
+        mids: Dict[str, Decimal] = {}
+        if isinstance(data, dict):
+            for coin, raw_px in data.items():
+                px = safe_decimal(raw_px, Decimal("0"))
+                if px > Decimal("0"):
+                    mids[str(coin)] = px
+            return mids
+        if isinstance(data, list) and len(data) >= 2:
+            meta_block, ctxs_block = data[0], data[1]
+            universe = meta_block.get("universe", []) if isinstance(meta_block, dict) else []
+            if isinstance(ctxs_block, list):
+                for u_item, ctx_item in zip(universe, ctxs_block):
+                    if not isinstance(u_item, dict) or not isinstance(ctx_item, dict):
+                        continue
+                    coin = str(u_item.get("name", "")).strip()
+                    px = safe_decimal(ctx_item.get("midPx"), Decimal("0"))
+                    if px <= Decimal("0"):
+                        px = safe_decimal(ctx_item.get("markPx"), Decimal("0"))
+                    if coin and px > Decimal("0"):
+                        mids[coin] = px
+        return mids
+
     async def fetch_candles(
         self,
         coin: str,

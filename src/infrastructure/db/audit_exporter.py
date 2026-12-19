@@ -60,7 +60,13 @@ AUDIT_CSV_COLUMNS: List[str] = [
     "entry_price",
     "exit_price",
     "stop_loss_price",
+    "initial_stop_loss_price",
     "take_profit_price",
+    "ratchet_stage",
+    "runner_peak_price",
+    "macro_theme",
+    "quote_drift_pct",
+    "total_exec_delay_ms",
     "position_size_usd",
     "position_size_units",
     "fees_paid_usd",
@@ -187,6 +193,9 @@ async def export_audit_report_csv(
             v_col_cur = await conn.execute("PRAGMA table_info(ai_verifications)")
             verif_cols = {str(r["name"]) for r in await v_col_cur.fetchall()}
             await v_col_cur.close()
+            t_col_cur = await conn.execute("PRAGMA table_info(trades)")
+            trade_cols = {str(r["name"]) for r in await t_col_cur.fetchall()}
+            await t_col_cur.close()
             v11_selects = ",\n                ".join(
                 f"a.{col}" if col in anom_cols else f"NULL AS {col}"
                 for col in (
@@ -207,6 +216,17 @@ async def export_audit_report_csv(
                     "ev_r",
                     "conviction_tier",
                     "risk_multiplier",
+                )
+            )
+            v212_trade_selects = ",\n                ".join(
+                f"t.{col}" if col in trade_cols else f"NULL AS {col}"
+                for col in (
+                    "initial_stop_loss_price",
+                    "ratchet_stage",
+                    "runner_peak_price",
+                    "macro_theme",
+                    "quote_drift_pct",
+                    "total_exec_delay_ms",
                 )
             )
             ts_expr = (
@@ -256,6 +276,7 @@ async def export_audit_report_csv(
                 t.exit_price,
                 t.stop_loss_price,
                 t.take_profit_price,
+                {v212_trade_selects},
                 t.position_size_usd,
                 t.position_size_units,
                 t.realized_pnl_usd,
@@ -377,7 +398,13 @@ async def export_audit_report_csv(
                         "entry_price": r.get("entry_price") or "",
                         "exit_price": r.get("exit_price") or "",
                         "stop_loss_price": r.get("stop_loss_price") or "",
+                        "initial_stop_loss_price": r.get("initial_stop_loss_price") or "",
                         "take_profit_price": r.get("take_profit_price") or "",
+                        "ratchet_stage": r.get("ratchet_stage") if r.get("ratchet_stage") is not None else "",
+                        "runner_peak_price": r.get("runner_peak_price") or "",
+                        "macro_theme": sanitize_csv_text(r.get("macro_theme") or ""),
+                        "quote_drift_pct": r.get("quote_drift_pct") if r.get("quote_drift_pct") is not None else "",
+                        "total_exec_delay_ms": r.get("total_exec_delay_ms") if r.get("total_exec_delay_ms") is not None else "",
                         "position_size_usd": r.get("position_size_usd") or "",
                         "position_size_units": r.get("position_size_units") or "",
                         "fees_paid_usd": r.get("fees_paid_usd") or "",

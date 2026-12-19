@@ -47,7 +47,7 @@ def _make_hl_anomaly(
     anomaly_id: str = "anom-v212-hl",
     symbol: str = "SOL",
     price: Decimal = Decimal("100.0"),
-    atr_14: Decimal = Decimal("2.0"),
+    atr_14: Decimal = Decimal("1.0"),
     direction: SignalDirection = SignalDirection.LONG,
     strategy: StrategyType = StrategyType.MOMENTUM_BREAKOUT,
     daily_vwap_price: Decimal | None = None,
@@ -176,71 +176,71 @@ async def test_v212_engine_a_3stage_monotonic_ratchet_and_runner_long_short(
         )
         t0 = datetime(2026, 12, 10, 8, 0, 0, tzinfo=timezone.utc)
 
-        # 1. LONG Engine A trade: entry=100, SL=95.2 (1R=4.8), TP ceiling=119.2 (4.0R)
-        anom_long = _make_hl_anomaly("a-long", symbol="SOL", price=Decimal("100.0"), atr_14=Decimal("2.0"), now_utc=t0)
+        # 1. LONG Engine A trade: entry=100, SL=97.6 (1R=2.4), TP ceiling=109.6 (4.0R)
+        anom_long = _make_hl_anomaly("a-long", symbol="SOL", price=Decimal("100.0"), atr_14=Decimal("1.0"), now_utc=t0)
         await anom_repo.save_anomaly(anom_long, passed_gate2=True)
         verif_long = _make_verif("a-long", prob=0.65)
         ord_long = await engine.evaluate_and_size(anom_long, verif_long, now_utc=t0)
         assert ord_long is not None
-        assert ord_long.stop_loss_price == Decimal("95.2")
-        assert ord_long.take_profit_price == Decimal("119.2")
+        assert ord_long.stop_loss_price == Decimal("97.6")
+        assert ord_long.take_profit_price == Decimal("109.6")
 
         opened = await pmgr.execute_approved_order(ord_long, verification=verif_long, now_utc=t0)
-        assert opened.initial_stop_loss_price == Decimal("95.2")
+        assert opened.initial_stop_loss_price == Decimal("97.6")
         assert opened.ratchet_stage == 0
 
-        # Below +1.00R (+0.95R = 104.56) -> stays stage 0
-        res0 = await pmgr.reconcile_open_positions({"SOL": Decimal("104.56")}, now_utc=t0 + timedelta(minutes=5))
+        # Below +1.00R (+0.95R = 102.28) -> stays stage 0
+        res0 = await pmgr.reconcile_open_positions({"SOL": Decimal("102.28")}, now_utc=t0 + timedelta(minutes=5))
         assert res0 == []
         t_chk0 = await trade_repo.get_trade(opened.order_id)
-        assert t_chk0 is not None and t_chk0.ratchet_stage == 0 and t_chk0.stop_loss_price == Decimal("95.2")
+        assert t_chk0 is not None and t_chk0.ratchet_stage == 0 and t_chk0.stop_loss_price == Decimal("97.6")
 
-        # Stage 1 (+1.00R = 104.80) -> SL locks to 100.0 + 0.10*4.8 = 100.48
-        await pmgr.reconcile_open_positions({"SOL": Decimal("104.80")}, now_utc=t0 + timedelta(minutes=10))
+        # Stage 1 (+1.00R = 102.40) -> SL locks to 100.0 + max(0.15*2.4, 20 bps) = 100.36
+        await pmgr.reconcile_open_positions({"SOL": Decimal("102.40")}, now_utc=t0 + timedelta(minutes=10))
         t_s1 = await trade_repo.get_trade(opened.order_id)
         assert t_s1 is not None
         assert t_s1.ratchet_stage == 1
         assert t_s1.trailing_be_activated is True
-        assert t_s1.stop_loss_price == Decimal("100.48")
-        assert t_s1.initial_stop_loss_price == Decimal("95.2")
+        assert t_s1.stop_loss_price == Decimal("100.36")
+        assert t_s1.initial_stop_loss_price == Decimal("97.6")
 
-        # Stage 2 (+1.45R = 106.96) -> SL locks to 100.0 + 0.70*4.8 = 103.36
-        await pmgr.reconcile_open_positions({"SOL": Decimal("106.96")}, now_utc=t0 + timedelta(minutes=15))
+        # Stage 2 (+1.45R = 103.48) -> SL locks to 100.0 + 0.70*2.4 = 101.68
+        await pmgr.reconcile_open_positions({"SOL": Decimal("103.48")}, now_utc=t0 + timedelta(minutes=15))
         t_s2 = await trade_repo.get_trade(opened.order_id)
         assert t_s2 is not None
         assert t_s2.ratchet_stage == 2
-        assert t_s2.stop_loss_price == Decimal("103.36")
+        assert t_s2.stop_loss_price == Decimal("101.68")
 
         # Stagnation Time-Stop exemption at 20h while in Stage 2!
-        await pmgr.reconcile_open_positions({"SOL": Decimal("103.80")}, now_utc=t0 + timedelta(hours=20))
+        await pmgr.reconcile_open_positions({"SOL": Decimal("101.90")}, now_utc=t0 + timedelta(hours=20))
         t_still_s2 = await trade_repo.get_trade(opened.order_id)
         assert t_still_s2 is not None and t_still_s2.status == OrderStatus.OPEN
 
-        # Stage 3 (+1.85R = 108.88) -> Floor 100 + 1.35*4.8 = 106.48, peak = 108.88
-        await pmgr.reconcile_open_positions({"SOL": Decimal("108.88")}, now_utc=t0 + timedelta(hours=21))
+        # Stage 3 (+1.85R = 104.44) -> Floor 100 + 1.35*2.4 = 103.24, peak = 104.44
+        await pmgr.reconcile_open_positions({"SOL": Decimal("104.44")}, now_utc=t0 + timedelta(hours=21))
         t_s3 = await trade_repo.get_trade(opened.order_id)
         assert t_s3 is not None
         assert t_s3.ratchet_stage == 3
-        assert t_s3.runner_peak_price == Decimal("108.88")
-        assert t_s3.stop_loss_price == Decimal("106.48")
+        assert t_s3.runner_peak_price == Decimal("104.44")
+        assert t_s3.stop_loss_price == Decimal("103.24")
 
-        # Runner continues to +2.50R (112.00) -> peak=112.00, trail=112.00 - 0.50*4.8 = 109.60
-        await pmgr.reconcile_open_positions({"SOL": Decimal("112.00")}, now_utc=t0 + timedelta(hours=22))
+        # Runner continues to +2.50R (106.00) -> peak=106.00, trail=106.00 - 0.50*2.4 = 104.80
+        await pmgr.reconcile_open_positions({"SOL": Decimal("106.00")}, now_utc=t0 + timedelta(hours=22))
         t_run = await trade_repo.get_trade(opened.order_id)
         assert t_run is not None
-        assert t_run.runner_peak_price == Decimal("112.00")
-        assert t_run.stop_loss_price == Decimal("109.6")
+        assert t_run.runner_peak_price == Decimal("106.00")
+        assert t_run.stop_loss_price == Decimal("104.8")
 
-        # Pullback to 110.50 -> STRICT MONOTONICITY: SL stays 109.6, peak stays 112.00, stage stays 3!
-        await pmgr.reconcile_open_positions({"SOL": Decimal("110.50")}, now_utc=t0 + timedelta(hours=23))
+        # Pullback to 105.20 -> STRICT MONOTONICITY: SL stays 104.8, peak stays 106.00, stage stays 3!
+        await pmgr.reconcile_open_positions({"SOL": Decimal("105.20")}, now_utc=t0 + timedelta(hours=23))
         t_pb = await trade_repo.get_trade(opened.order_id)
         assert t_pb is not None
-        assert t_pb.stop_loss_price == Decimal("109.6")
-        assert t_pb.runner_peak_price == Decimal("112.00")
+        assert t_pb.stop_loss_price == Decimal("104.8")
+        assert t_pb.runner_peak_price == Decimal("106.00")
         assert t_pb.ratchet_stage == 3
 
-        # Stops out at 109.50 (<= 109.6) -> CLOSED_TP_TRAIL ("TRAILING_PROFIT_LOCK_HIT"), Brier outcome = 1!
-        closed = await pmgr.reconcile_open_positions({"SOL": Decimal("109.50")}, now_utc=t0 + timedelta(hours=24))
+        # Stops out at 104.70 (<= 104.8) -> CLOSED_TP_TRAIL ("TRAILING_PROFIT_LOCK_HIT"), Brier outcome = 1!
+        closed = await pmgr.reconcile_open_positions({"SOL": Decimal("104.70")}, now_utc=t0 + timedelta(hours=24))
         assert len(closed) == 1
         assert closed[0].status == OrderStatus.CLOSED_TP_TRAIL
         assert closed[0].close_reason == "TRAILING_PROFIT_LOCK_HIT"
@@ -249,29 +249,29 @@ async def test_v212_engine_a_3stage_monotonic_ratchet_and_runner_long_short(
         mean_brier = await brier_repo.get_mean_brier_score()
         assert mean_brier == pytest.approx(0.1225, abs=1e-4)
 
-        # 2. Symmetric SHORT Engine A trade: entry=100, SL=104.8, TP=80.8
+        # 2. Symmetric SHORT Engine A trade: entry=100, SL=102.4, TP=90.4
         anom_short = _make_hl_anomaly(
             "a-short",
             symbol="ETH",
             price=Decimal("100.0"),
-            atr_14=Decimal("2.0"),
+            atr_14=Decimal("1.0"),
             direction=SignalDirection.SHORT,
             now_utc=t0 + timedelta(hours=25),
         )
         await anom_repo.save_anomaly(anom_short, passed_gate2=True)
         ord_short = await engine.evaluate_and_size(anom_short, _make_verif("a-short"), now_utc=t0 + timedelta(hours=25))
         assert ord_short is not None
-        assert ord_short.stop_loss_price == Decimal("104.8")
-        assert ord_short.take_profit_price == Decimal("80.8")
+        assert ord_short.stop_loss_price == Decimal("102.4")
+        assert ord_short.take_profit_price == Decimal("90.4")
         opened_s = await pmgr.execute_approved_order(ord_short, verification=_make_verif("a-short"), now_utc=t0 + timedelta(hours=25))
 
-        # Jump straight to +2.50R short (88.00) -> Stage 3, peak=88.00, trail=88.00 + 2.40 = 90.40
-        await pmgr.reconcile_open_positions({"ETH": Decimal("88.00")}, now_utc=t0 + timedelta(hours=26))
+        # Jump straight to +2.50R short (94.00) -> Stage 3, peak=94.00, trail=94.00 + 1.20 = 95.20
+        await pmgr.reconcile_open_positions({"ETH": Decimal("94.00")}, now_utc=t0 + timedelta(hours=26))
         t_s_run = await trade_repo.get_trade(opened_s.order_id)
         assert t_s_run is not None
         assert t_s_run.ratchet_stage == 3
-        assert t_s_run.runner_peak_price == Decimal("88.00")
-        assert t_s_run.stop_loss_price == Decimal("90.4")
+        assert t_s_run.runner_peak_price == Decimal("94.00")
+        assert t_s_run.stop_loss_price == Decimal("95.2")
     finally:
         await client.close()
 
@@ -308,35 +308,35 @@ async def test_v212_engine_b_2stage_ratchet_and_fixed_vwap_tp(tmp_path: Path) ->
         )
         t0 = datetime(2026, 12, 10, 9, 0, 0, tzinfo=timezone.utc)
 
-        # Engine B LONG: entry=100, atr=2.0 -> 1R=4.8, 1.6R=107.68, VWAP=107.00 (closer -> TP=107.00)
+        # Engine B LONG: entry=100, atr=1.0 -> 1R=2.4, 1.6R=103.84, VWAP=103.50 (closer -> TP=103.50)
         anom_mr = _make_hl_anomaly(
             "mr-long",
             symbol="AVAX",
             price=Decimal("100.0"),
-            atr_14=Decimal("2.0"),
+            atr_14=Decimal("1.0"),
             direction=SignalDirection.LONG,
             strategy=StrategyType.MEAN_REVERSION_SQUEEZE,
-            daily_vwap_price=Decimal("107.0"),
+            daily_vwap_price=Decimal("103.5"),
             now_utc=t0,
         )
         await anom_repo.save_anomaly(anom_mr, passed_gate2=True)
         ord_mr = await engine.evaluate_and_size(anom_mr, _make_verif("mr-long", prob=0.65), now_utc=t0)
         assert ord_mr is not None
-        assert ord_mr.take_profit_price == Decimal("107")
+        assert ord_mr.take_profit_price == Decimal("103.5")
         opened = await pmgr.execute_approved_order(ord_mr, verification=_make_verif("mr-long"), now_utc=t0)
 
-        # Stage 1 (+0.85R = 104.08) -> SL moves to 100 + 0.10*4.8 = 100.48
-        await pmgr.reconcile_open_positions({"AVAX": Decimal("104.08")}, now_utc=t0 + timedelta(minutes=10))
+        # Stage 1 (+0.85R = 102.04) -> SL moves to 100 + max(0.15*2.4, 20 bps) = 100.36
+        await pmgr.reconcile_open_positions({"AVAX": Decimal("102.04")}, now_utc=t0 + timedelta(minutes=10))
         t1 = await trade_repo.get_trade(opened.order_id)
-        assert t1 is not None and t1.ratchet_stage == 1 and t1.stop_loss_price == Decimal("100.48")
+        assert t1 is not None and t1.ratchet_stage == 1 and t1.stop_loss_price == Decimal("100.36")
 
-        # Stage 2 (+1.25R = 106.00) -> SL moves to 100 + 0.65*4.8 = 103.12
-        await pmgr.reconcile_open_positions({"AVAX": Decimal("106.00")}, now_utc=t0 + timedelta(minutes=20))
+        # Stage 2 (+1.25R = 103.00) -> SL moves to 100 + 0.65*2.4 = 101.56
+        await pmgr.reconcile_open_positions({"AVAX": Decimal("103.00")}, now_utc=t0 + timedelta(minutes=20))
         t2 = await trade_repo.get_trade(opened.order_id)
-        assert t2 is not None and t2.ratchet_stage == 2 and t2.stop_loss_price == Decimal("103.12")
+        assert t2 is not None and t2.ratchet_stage == 2 and t2.stop_loss_price == Decimal("101.56")
 
-        # Pullback to 103.10 -> CLOSED_TP_TRAIL
-        closed = await pmgr.reconcile_open_positions({"AVAX": Decimal("103.10")}, now_utc=t0 + timedelta(minutes=30))
+        # Pullback to 101.50 -> CLOSED_TP_TRAIL
+        closed = await pmgr.reconcile_open_positions({"AVAX": Decimal("101.50")}, now_utc=t0 + timedelta(minutes=30))
         assert len(closed) == 1
         assert closed[0].status == OrderStatus.CLOSED_TP_TRAIL
         assert closed[0].close_reason == "TRAILING_PROFIT_LOCK_HIT"
@@ -389,15 +389,15 @@ async def test_v212_closed_be_brier_cb_exclusion_and_dashboard_accounting(
         )
         t0 = datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc)
 
-        # Open SOL, advance to Stage 1 (+1.00R = 104.80 -> SL 100.48), then stop out at 100.48 -> CLOSED_BE
-        anom1 = _make_hl_anomaly("be-1", symbol="SOL", price=Decimal("100.0"), atr_14=Decimal("2.0"), now_utc=t0)
+        # Open SOL, advance to Stage 1 (+1.00R = 102.40 -> SL 100.36), then stop out at 100.36 -> CLOSED_BE
+        anom1 = _make_hl_anomaly("be-1", symbol="SOL", price=Decimal("100.0"), atr_14=Decimal("1.0"), now_utc=t0)
         await anom_repo.save_anomaly(anom1, passed_gate2=True)
         ord1 = await engine.evaluate_and_size(anom1, _make_verif("be-1", prob=0.70), now_utc=t0)
         assert ord1 is not None
         tr1 = await pmgr.execute_approved_order(ord1, verification=_make_verif("be-1", prob=0.70), now_utc=t0)
 
-        await pmgr.reconcile_open_positions({"SOL": Decimal("104.80")}, now_utc=t0 + timedelta(minutes=5))
-        closed_be = await pmgr.reconcile_open_positions({"SOL": Decimal("100.48")}, now_utc=t0 + timedelta(minutes=10))
+        await pmgr.reconcile_open_positions({"SOL": Decimal("102.40")}, now_utc=t0 + timedelta(minutes=5))
+        closed_be = await pmgr.reconcile_open_positions({"SOL": Decimal("100.36")}, now_utc=t0 + timedelta(minutes=10))
         assert len(closed_be) == 1
         assert closed_be[0].status == OrderStatus.CLOSED_BE
         assert closed_be[0].close_reason == "TRAILING_BE_HIT"
@@ -554,7 +554,7 @@ def test_v212_gate2_and_gate3_ev_strictly_anchored_to_2r() -> None:
     Verifies Gate 2 AND Gate 3 EV math stays strictly anchored to TP_SL_RATIO=2.0
     even though Engine A orders set protective TP ceiling at RUNNER_MAX_TP_R=4.0.
     """
-    anom = _make_hl_anomaly("ev-anchor-1", symbol="SOL", price=Decimal("100.0"), atr_14=Decimal("2.0"))
+    anom = _make_hl_anomaly("ev-anchor-1", symbol="SOL", price=Decimal("100.0"), atr_14=Decimal("1.0"))
     cat = CatalystExtractionDTO(
         catalyst_found=False,
         primary_catalyst_summary="Clean breakout",
@@ -579,10 +579,10 @@ def test_v212_gate2_and_gate3_ev_strictly_anchored_to_2r() -> None:
     low_p_verif = _make_verif("ev-anchor-1", prob=0.30)
     assert engine.size_hyperliquid_order(anom, low_p_verif, Decimal("1000.0")) is None
 
-    # Passing p_win=0.55 -> TP ceiling at 4.0R (119.2), EV ratio anchored at 2.0R (0.55*2.0 - 0.45 = 0.65)
+    # Passing p_win=0.55 -> TP ceiling at 4.0R (109.6), EV ratio anchored at 2.0R (0.55*2.0 - 0.45 = 0.65)
     order = engine.size_hyperliquid_order(anom, verdict, Decimal("1000.0"))
     assert order is not None
-    assert order.take_profit_price == Decimal("119.2")
+    assert order.take_profit_price == Decimal("109.6")
     assert order.expected_value_ratio == pytest.approx(0.65, abs=1e-4)
 
 
@@ -602,6 +602,7 @@ async def test_v212_five_slot_beast_capacity_without_margin_starvation(
         settings = Settings(
             _env_file=None,  # type: ignore[call-arg]
             EXECUTION_MODE=ExecutionMode.PAPER,
+            ENABLE_POLYMARKET=True,
             SQLITE_DB_PATH=str(db_file),
             PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
         )
@@ -622,8 +623,10 @@ async def test_v212_five_slot_beast_capacity_without_margin_starvation(
             ledger_repo=ledger_repo,
             risk_state_repo=risk_repo,
             starting_daily_equity_usd=Decimal("100.00"),
+            enable_polymarket=True,
             max_margin_allocation_per_trade_pct=settings.max_margin_allocation_per_trade_pct,
             max_concurrent_open_positions=settings.max_concurrent_open_positions,
+            max_portfolio_open_risk_pct=Decimal("0.15"),
         )
         pmgr = PortfolioManager(
             settings=settings,
@@ -659,7 +662,7 @@ async def test_v212_five_slot_beast_capacity_without_margin_starvation(
             await anom_repo.save_anomaly(pma, passed_gate2=True)
             allowed = await pmgr.filter_anomalies_pre_gate2([pma], risk_engine=engine, now_utc=t0 + timedelta(minutes=1, seconds=idx))
             assert len(allowed) == 1
-            order = await engine.evaluate_and_size(pma, _make_verif(aid, prob=0.70), now_utc=t0 + timedelta(minutes=1, seconds=idx))
+            order = await engine.evaluate_and_size(pma, _make_verif(aid, prob=0.75), now_utc=t0 + timedelta(minutes=1, seconds=idx))
             assert order is not None
             await pmgr.execute_approved_order(order, now_utc=t0 + timedelta(minutes=1, seconds=idx))
 
@@ -693,6 +696,7 @@ async def test_v212_polymarket_risk_sizing_sanity_floor_and_same_theme_lock(
         settings = Settings(
             _env_file=None,  # type: ignore[call-arg]
             EXECUTION_MODE=ExecutionMode.PAPER,
+            ENABLE_POLYMARKET=True,
             SQLITE_DB_PATH=str(db_file),
             PAPER_INITIAL_EQUITY_USD=Decimal("1000.00"),
         )
@@ -705,6 +709,7 @@ async def test_v212_polymarket_risk_sizing_sanity_floor_and_same_theme_lock(
             trade_repo=trade_repo,
             ledger_repo=ledger_repo,
             starting_daily_equity_usd=Decimal("1000.00"),
+            enable_polymarket=True,
         )
         pmgr = PortfolioManager(
             settings=settings,
@@ -755,7 +760,7 @@ async def test_v212_polymarket_risk_sizing_sanity_floor_and_same_theme_lock(
 
         # 5. Distinct PM theme (ETH) IS allowed AND Hyperliquid BTC perp is NOT restricted by PM BTC lock!
         eth_pm = _make_pm_anomaly("pm-eth-1", market_id="mkt-eth-up", question="Will Ethereum reach $4500?", price=Decimal("0.45"), now_utc=t0 + timedelta(minutes=2))
-        assert await engine.evaluate_and_size(eth_pm, _make_verif("pm-eth-1", prob=0.70), now_utc=t0 + timedelta(minutes=2)) is not None
+        assert await engine.evaluate_and_size(eth_pm, _make_verif("pm-eth-1", prob=0.75), now_utc=t0 + timedelta(minutes=2)) is not None
 
         hl_btc = _make_hl_anomaly("hl-btc-1", symbol="BTC", price=Decimal("95000.0"), atr_14=Decimal("1000.0"), sz_decimals=5, now_utc=t0 + timedelta(minutes=2))
         assert len(await pmgr.filter_anomalies_pre_gate2([hl_btc], risk_engine=engine, now_utc=t0 + timedelta(minutes=2))) == 1
@@ -783,6 +788,7 @@ async def test_v212_parallel_gate2_semaphore3_live_requote_honest_fill_and_spike
     settings = Settings(
         _env_file=None,  # type: ignore[call-arg]
         EXECUTION_MODE=ExecutionMode.PAPER,
+        ENABLE_POLYMARKET=True,
         PAPER_INITIAL_EQUITY_USD=Decimal("100.00"),
         SQLITE_DB_PATH=str(db_file),
         LOGS_DIR=str(tmp_path / "logs"),
@@ -848,7 +854,7 @@ async def test_v212_parallel_gate2_semaphore3_live_requote_honest_fill_and_spike
                 peak_in_flight = max(peak_in_flight, in_flight)
                 try:
                     await asyncio.sleep(0.06)
-                    verif = _make_verif(anom.anomaly_id, prob=0.70, score=84)
+                    verif = _make_verif(anom.anomaly_id, prob=0.78, score=84)
                     await orch.verification_repo.save_verification(
                         verification=verif,
                         raw_json_response=json.dumps({"step2b_provider": "gemini-decision-1"}),
@@ -865,10 +871,10 @@ async def test_v212_parallel_gate2_semaphore3_live_requote_honest_fill_and_spike
 
             t0 = datetime(2026, 12, 10, 14, 0, 0, tzinfo=timezone.utc)
             batch = [
-                _make_hl_anomaly("par-sol", symbol="SOL", price=Decimal("100.0"), atr_14=Decimal("2.0"), now_utc=t0, rvol=4.0, oi_1h=0.09),
-                _make_hl_anomaly("par-eth", symbol="ETH", price=Decimal("100.0"), atr_14=Decimal("2.0"), now_utc=t0, rvol=3.8, oi_1h=0.08),
-                _make_hl_anomaly("par-avax", symbol="AVAX", price=Decimal("100.0"), atr_14=Decimal("2.0"), now_utc=t0, rvol=3.5, oi_1h=0.07),
-                _make_hl_anomaly("par-doge", symbol="DOGE", price=Decimal("100.0"), atr_14=Decimal("2.0"), now_utc=t0, rvol=2.5, oi_1h=0.02),
+                _make_hl_anomaly("par-sol", symbol="SOL", price=Decimal("100.0"), atr_14=Decimal("1.0"), now_utc=t0, rvol=4.0, oi_1h=0.09),
+                _make_hl_anomaly("par-eth", symbol="ETH", price=Decimal("100.0"), atr_14=Decimal("1.0"), now_utc=t0, rvol=3.8, oi_1h=0.08),
+                _make_hl_anomaly("par-avax", symbol="AVAX", price=Decimal("100.0"), atr_14=Decimal("1.0"), now_utc=t0, rvol=3.5, oi_1h=0.07),
+                _make_hl_anomaly("par-doge", symbol="DOGE", price=Decimal("100.0"), atr_14=Decimal("1.0"), now_utc=t0, rvol=2.5, oi_1h=0.02),
             ]
             orders = await orch.process_anomalies_batch(batch)
 
@@ -881,11 +887,11 @@ async def test_v212_parallel_gate2_semaphore3_live_requote_honest_fill_and_spike
             sol_trade = next(
                 t for t in await orch.trade_repo.list_open_trades() if t.symbol_or_market_id == "SOL"
             )
-            # Honest Paper Fill at 100.80 with rebased SL (100.80 - 4.80 = 96.0) and TP (100.80 + 19.20 = 120.0)
+            # Honest Paper Fill at 100.80 with rebased SL (100.80 - 2.40 = 98.4) and TP (100.80 + 9.60 = 110.4)
             assert sol_trade.entry_price == Decimal("100.8")
-            assert sol_trade.stop_loss_price == Decimal("96")
-            assert sol_trade.initial_stop_loss_price == Decimal("96")
-            assert sol_trade.take_profit_price == Decimal("120")
+            assert sol_trade.stop_loss_price == Decimal("98.4")
+            assert sol_trade.initial_stop_loss_price == Decimal("98.4")
+            assert sol_trade.take_profit_price == Decimal("110.4")
             assert sol_trade.quote_drift_pct == pytest.approx(0.8, abs=0.01)
             assert sol_trade.total_exec_delay_ms is not None and sol_trade.total_exec_delay_ms >= 50
 

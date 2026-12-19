@@ -89,7 +89,7 @@ def test_hyperliquid_price_5_sig_fig_and_sz_decimals_zero_precision() -> None:
     engine = Gate3RiskEngine()
     doge_anom = _make_hl_anomaly(
         price=Decimal("0.213456"),
-        atr_14=Decimal("0.012345"),
+        atr_14=Decimal("0.002000"),
         sz_decimals=0,
         symbol="DOGE",
     )
@@ -106,34 +106,36 @@ def test_hyperliquid_atr_sizing_and_2x_leverage_cap() -> None:
     engine = Gate3RiskEngine()
     equity = Decimal("10000.0")
 
-    anom = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("2.0"))
+    # v2.1.3: SL distance within [0.5%, 3.5%] (2.4 * 1.40 / 100 = 3.36%), TIER_2_FULL risk = 1.50% ($150)
+    anom = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("1.40"))
     verif = _make_verification(prob=0.65, score=82)
     order = engine.size_hyperliquid_order(anom, verif, account_equity_usd=equity)
 
     assert order is not None
-    # v2.0 calibrated: SL = entry - 2.4 * ATR_14 = 100.0 - 4.8 = 95.2
-    assert order.stop_loss_price == Decimal("95.2")
-    # v2.1.2 Engine A protective upper TP ceiling = entry + 4.0 * 4.8 = 119.2 while EV stays anchored to 2.0R
-    assert order.take_profit_price == Decimal("119.2")
+    # v2.0 calibrated: SL = entry - 2.4 * ATR_14 = 100.0 - 3.36 = 96.64
+    assert order.stop_loss_price == Decimal("96.64")
+    # v2.1.2 Engine A protective upper TP ceiling = entry + 4.0 * 3.36 = 113.44 while EV stays anchored to 2.0R
+    assert order.take_profit_price == Decimal("113.44")
     assert order.expected_value_ratio == pytest.approx(0.65 * 2.0 - 0.35 * 1.0)
-    assert order.position_size_units == Decimal("41.66")
-    assert order.position_size_usd == Decimal("4166.00")
-    assert order.risk_amount_usd <= Decimal("200.00")
+    assert order.position_size_units == Decimal("44.64")
+    assert order.position_size_usd == Decimal("4464.00")
+    assert order.risk_amount_usd <= Decimal("150.00")
 
-    # Symmetric SHORT Engine A 4.0R TP ceiling = 100.0 - 19.2 = 80.8
+    # Symmetric SHORT Engine A 4.0R TP ceiling = 100.0 - 13.44 = 86.56
     anom_short = _make_hl_anomaly(
-        price=Decimal("100.0"), atr_14=Decimal("2.0"), direction=SignalDirection.SHORT
+        price=Decimal("100.0"), atr_14=Decimal("1.40"), direction=SignalDirection.SHORT
     )
     order_short = engine.size_hyperliquid_order(anom_short, verif, account_equity_usd=equity)
     assert order_short is not None
-    assert order_short.stop_loss_price == Decimal("104.8")
-    assert order_short.take_profit_price == Decimal("80.8")
+    assert order_short.stop_loss_price == Decimal("103.36")
+    assert order_short.take_profit_price == Decimal("86.56")
 
     # EV guard calibrated to 2R: p_win = 0.30 -> EV = 0.30*2.0 - 0.70 = -0.10 <= 0 -> REJECT!
     verif_neg_ev = _make_verification(prob=0.30, score=84)
     assert engine.size_hyperliquid_order(anom, verif_neg_ev, account_equity_usd=equity) is None
 
-    anom_tight = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("0.10"))
+    # Tight ATR (2.4 * 0.25 = 0.60% >= 0.50% min SL bound) hits margin & 2x leverage caps
+    anom_tight = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("0.25"))
     order_capped = engine.size_hyperliquid_order(
         anom_tight, verif, account_equity_usd=equity
     )
@@ -157,19 +159,20 @@ def test_hyperliquid_atr_sizing_and_2x_leverage_cap() -> None:
     assert order_2x_global.position_size_usd == Decimal("20000.00")
     assert order_2x_global.position_size_units == Decimal("200.00")
 
-    # Small account floor scale-up allowed when risk <= 3.0% ($3.00): 0.10 units * (2.4 * 10.0) = $2.40
+    # Small account floor scale-up allowed when risk <= 2.5% ($2.50): 0.10 units * (2.4 * 10.0) = $2.40
+    engine_wide_sl = Gate3RiskEngine(hl_max_sl_distance_pct=Decimal("0.50"))
     anom_floor_ok = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("10.0"))
-    order_floor_ok = engine.size_hyperliquid_order(
+    order_floor_ok = engine_wide_sl.size_hyperliquid_order(
         anom_floor_ok, verif, account_equity_usd=Decimal("100.00")
     )
     assert order_floor_ok is not None
     assert order_floor_ok.position_size_usd == Decimal("10.00")
     assert order_floor_ok.risk_amount_usd == Decimal("2.40")
 
-    # Reject when floor scale-up would risk > 3.0% (0.10 * 2.4 * 15.0 = $3.60 > $3.00)
-    anom_floor_reject = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("15.0"))
+    # Reject when floor scale-up would risk > 2.5% (0.10 * 2.4 * 11.0 = $2.64 > $2.50)
+    anom_floor_reject = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("11.0"))
     assert (
-        engine.size_hyperliquid_order(
+        engine_wide_sl.size_hyperliquid_order(
             anom_floor_reject, verif, account_equity_usd=Decimal("100.00")
         )
         is None
@@ -245,23 +248,23 @@ def test_polymarket_dual_sided_quarter_kelly_tick_and_strict_5pct_cap() -> None:
         proposed_direction=SignalDirection.BUY_YES,
     )
 
-    verif_yes = _make_verification(anomaly_id="anom-pm-kelly", prob=0.66, score=85)
+    verif_yes = _make_verification(anomaly_id="anom-pm-kelly", prob=0.72, score=85)
     order_yes = engine.size_polymarket_order(
         pm_anomaly, verif_yes, account_equity_usd=equity
     )
     assert order_yes is not None
     assert order_yes.direction == SignalDirection.BUY_YES
     assert order_yes.target_token_id == "yes-tok-500"
-    # v2.1.2 Risk-based PM sizing: 2% equity ($200) / 0.76 wide SL distance = $263.15 <= 3% ($300)
+    # v2.1.2/v2.1.3 Risk-based PM sizing: 2% equity ($200) / 0.76 wide SL distance = $263.15 <= 3% ($300)
     assert order_yes.position_size_usd == Decimal("263.15")
     assert order_yes.risk_amount_usd <= Decimal("200.00")
-    # MED-02: Fair-value convergence TP = 0.50 + 0.85 * 0.16 = 0.636 -> 0.63; wide SL = 0.50 * 0.25 = 0.125 -> 0.12
-    assert order_yes.take_profit_price == Decimal("0.63")
+    # Fair-value convergence TP = 0.50 + 0.85 * 0.22 = 0.687 -> 0.68 (RR = 0.18/0.38 = 0.474 >= 0.45); wide SL = 0.12
+    assert order_yes.take_profit_price == Decimal("0.68")
     assert order_yes.stop_loss_price == Decimal("0.12")
 
-    # BUY_NO with valid no_token_id (NO entry = 0.30 <= 0.65 -> passes sanity floor!)
+    # BUY_NO with valid no_token_id (NO entry = 0.30 <= 0.58 -> passes sanity floor!)
     pm_anomaly_no = pm_anomaly.model_copy(update={"current_price": Decimal("0.70")})
-    verif_no = _make_verification(anomaly_id="anom-pm-kelly", prob=0.574, score=84)
+    verif_no = _make_verification(anomaly_id="anom-pm-kelly", prob=0.56, score=84)
     order_no = engine.size_polymarket_order(
         pm_anomaly_no, verif_no, account_equity_usd=equity
     )
@@ -271,11 +274,11 @@ def test_polymarket_dual_sided_quarter_kelly_tick_and_strict_5pct_cap() -> None:
     # v2.1.2 Risk-based PM sizing: NO entry=0.30, SL=0.07 (sl_dist=0.23/0.30) -> $200 / (0.23/0.30) = $260.86 <= $300
     assert order_no.position_size_usd == Decimal("260.86")
     assert order_no.risk_amount_usd <= Decimal("200.00")
-    # MED-02: NO entry=0.30, edge=0.126 -> TP=0.30 + 0.85*0.126 = 0.4071 -> 0.40; SL=0.30*0.25=0.075 -> 0.07
-    assert order_no.take_profit_price == Decimal("0.40")
+    # NO entry=0.30, edge=0.14 -> TP=0.30 + 0.85*0.14 = 0.419 -> 0.41 (RR=0.11/0.23=0.478 >= 0.45); SL=0.07
+    assert order_no.take_profit_price == Decimal("0.41")
     assert order_no.stop_loss_price == Decimal("0.07")
 
-    # v2.1.2 Entry > 0.65 rejected by default PM_MAX_ENTRY_PRICE=0.65; MED-02 0.98 TP cap verified with relaxed override
+    # v2.1.3 Entry > 0.58 rejected by default PM_MAX_ENTRY_PRICE=0.58; MED-02 0.98 TP cap verified with relaxed override
     pm_high = pm_anomaly.model_copy(update={"current_price": Decimal("0.88")})
     verif_high = _make_verification(anomaly_id="anom-pm-kelly", prob=1.0, score=88)
     assert engine.size_polymarket_order(pm_high, verif_high, account_equity_usd=equity) is None
@@ -294,11 +297,11 @@ def test_polymarket_dual_sided_quarter_kelly_tick_and_strict_5pct_cap() -> None:
         is None
     )
 
-    # HIGH-10 regression: tick_size = 0.1 rounding & v2.1.2 risk-based cap
-    # On $100 equity, tick=0.1 forces SL=0.1 on 0.6 entry (-83.3% SL -> $2.00 risk cap allows $2.40 < $3.00 for 5 shares -> rejected)
+    # HIGH-10 regression: tick_size = 0.1 rounding & v2.1.3 risk-based cap
+    # Entry=0.55 rounds to 0.5 (SL=0.1, sl_dist=0.80); on $90 equity max_risk=$1.80 -> hard_cap=$2.25 < $2.50 (5 shares) -> rejected!
     pm_tick_01 = pm_anomaly.model_copy(
         update={
-            "current_price": Decimal("0.65"),
+            "current_price": Decimal("0.55"),
             "tick_size": Decimal("0.1"),
             "sz_decimals_or_tick": Decimal("0.1"),
         }
@@ -306,7 +309,7 @@ def test_polymarket_dual_sided_quarter_kelly_tick_and_strict_5pct_cap() -> None:
     verif_tick = _make_verification(anomaly_id="anom-pm-kelly", prob=0.82, score=85)
     assert (
         engine.size_polymarket_order(
-            pm_tick_01, verif_tick, account_equity_usd=Decimal("100.00")
+            pm_tick_01, verif_tick, account_equity_usd=Decimal("90.00")
         )
         is None
     )
@@ -314,7 +317,7 @@ def test_polymarket_dual_sided_quarter_kelly_tick_and_strict_5pct_cap() -> None:
         pm_tick_01, verif_tick, account_equity_usd=Decimal("150.00")
     )
     assert order_tick is not None
-    assert order_tick.entry_price_limit == Decimal("0.6")
+    assert order_tick.entry_price_limit == Decimal("0.5")
     assert order_tick.position_size_usd <= Decimal("4.50")  # <= 3% of $150 equity
     assert order_tick.risk_amount_usd <= Decimal("3.00")  # <= 2% of $150 equity
 
@@ -481,6 +484,7 @@ async def test_venue_70_30_capital_allocation_cap(tmp_path: Path) -> None:
             ledger_repo=ledger_repo,
             risk_state_repo=risk_repo,
             starting_daily_equity_usd=Decimal("100.00"),
+            enable_polymarket=True,
             hyperliquid_allocation_pct=Decimal("0.70"),
             polymarket_allocation_pct=Decimal("0.30"),
             max_concurrent_open_positions=5,
@@ -488,7 +492,9 @@ async def test_venue_70_30_capital_allocation_cap(tmp_path: Path) -> None:
 
         # Lock $70 margin across two HL trades (100% of the 70% HL cap on $100 equity)
         for idx, sym in enumerate(("BTC", "ETH")):
-            a = _make_hl_anomaly(symbol=sym).model_copy(update={"anomaly_id": f"alloc-hl-{idx}"})
+            a = _make_hl_anomaly(symbol=sym, atr_14=Decimal("1.0")).model_copy(
+                update={"anomaly_id": f"alloc-hl-{idx}"}
+            )
             await anom_repo.save_anomaly(a, passed_gate2=True)
             await ledger_repo.lock_margin_and_deduct_entry_fee(
                 margin_to_lock_usd=Decimal("35.00"),
@@ -505,8 +511,8 @@ async def test_venue_70_30_capital_allocation_cap(tmp_path: Path) -> None:
                     direction=SignalDirection.LONG,
                     status=OrderStatus.OPEN,
                     entry_price=Decimal("100.0"),
-                    stop_loss_price=Decimal("96.4"),
-                    take_profit_price=Decimal("110.8"),
+                    stop_loss_price=Decimal("98.0"),
+                    take_profit_price=Decimal("108.0"),
                     position_size_usd=Decimal("70.00"),
                     position_size_units=Decimal("0.70"),
                     opened_at_utc=now,
@@ -515,7 +521,9 @@ async def test_venue_70_30_capital_allocation_cap(tmp_path: Path) -> None:
             )
 
         # 3rd Hyperliquid trade MUST be blocked by 70% HL allocation cap despite $30 available margin!
-        hl_third = _make_hl_anomaly(symbol="SOL").model_copy(update={"anomaly_id": "alloc-hl-3"})
+        hl_third = _make_hl_anomaly(symbol="SOL", atr_14=Decimal("1.0")).model_copy(
+            update={"anomaly_id": "alloc-hl-3"}
+        )
         verif_hl = _make_verification(anomaly_id="alloc-hl-3", prob=0.72, score=85)
         blocked_hl = await engine.evaluate_and_size(hl_third, verif_hl, now_utc=now)
         assert blocked_hl is None
@@ -537,7 +545,7 @@ async def test_venue_70_30_capital_allocation_cap(tmp_path: Path) -> None:
             bid_ask_spread=Decimal("0.01"),
             proposed_direction=SignalDirection.BUY_YES,
         )
-        verif_pm = _make_verification(anomaly_id="alloc-pm-1", prob=0.70, score=85)
+        verif_pm = _make_verification(anomaly_id="alloc-pm-1", prob=0.74, score=85)
         approved_pm = await engine.evaluate_and_size(pm_anom, verif_pm, now_utc=now)
         assert approved_pm is not None
         assert approved_pm.venue == VenueType.POLYMARKET
@@ -606,7 +614,7 @@ async def test_v112_breakeven_scratch_immunity_and_paper_be_nonnegative_pnl(
         now = datetime(2026, 11, 20, 10, 0, 0, tzinfo=timezone.utc)
 
         await ledger_repo.initialize_ledger(Decimal("100.00"), now_utc=now)
-        base_anom = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("2.0"))
+        base_anom = _make_hl_anomaly(price=Decimal("100.0"), atr_14=Decimal("1.0"))
         await anom_repo.save_anomaly(base_anom, passed_gate2=True)
 
         # 1. Insert 3 tiny breakeven scratches (-$0.05 each on $100 equity; threshold is -$0.20)
@@ -662,19 +670,19 @@ async def test_v112_breakeven_scratch_immunity_and_paper_be_nonnegative_pnl(
             assert order is not None
             opened = await pmgr.execute_approved_order(order, verification=verif, now_utc=now)
 
-            # v2.1.2 Stage 1 ratchet triggers at +1.00R ($104.80) -> locks SL at entry + 0.10R ($100.48)
+            # v2.1.3 Stage 1 ratchet triggers at +1.00R ($102.40) -> locks SL at entry + max(0.15R, 20 bps) = $100.36
             await pmgr.reconcile_open_positions(
-                live_prices={"SOL": Decimal("104.80")},
+                live_prices={"SOL": Decimal("102.40")},
                 now_utc=now + timedelta(minutes=5),
             )
             after_be = await trade_repo.get_trade(opened.order_id)
             assert after_be is not None and after_be.trailing_be_activated is True
             assert after_be.ratchet_stage == 1
-            assert after_be.stop_loss_price == Decimal("100.48")
+            assert after_be.stop_loss_price == Decimal("100.36")
 
-            # Stop out right at the Stage 1 BE stop ($100.48) -> closes as CLOSED_BE with net PnL >= 0!
+            # Stop out right at the Stage 1 BE stop ($100.36) -> closes as CLOSED_BE with net PnL >= 0!
             await pmgr.reconcile_open_positions(
-                live_prices={"SOL": Decimal("100.48")},
+                live_prices={"SOL": Decimal("100.36")},
                 now_utc=now + timedelta(minutes=10),
             )
             closed_be = await trade_repo.get_trade(opened.order_id)
